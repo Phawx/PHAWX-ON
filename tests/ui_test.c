@@ -67,7 +67,16 @@ int ph_snprintf(char *b, int n, const char *f, ...)
     return r;
 }
 
+int jr_get(int b, const wchar_t *n, void *d, DWORD z) { (void)b; (void)n; (void)d; (void)z; return 0; }
+void jr_put(int b, const wchar_t *n, const void *d, DWORD z) { (void)b; (void)n; (void)d; (void)z; }
+void jr_flush(void) {}
+void ph_lock(CRITICAL_SECTION *c) { EnterCriticalSection(c); }
+int testclk_running(void) { return 0; }
+
 /* ---------- rows ---------- */
+static int uv_mv;
+static int put_uv(ph_uv *u, int v) { (void)u; uv_mv = v; return 0; }
+static ph_uv k_uv = { .key = "t.uv", .label = L"CPU undervolt", .unit = L"mV", .deepest = -200, .step = 5, .stage = 25, .put = put_uv, .order = 9 };
 static int32_t hw_tdp = 15;
 static int get_tdp(ph_ctl *c, int32_t *o) { (void)c; *o = hw_tdp; return 0; }
 static int set_tdp(ph_ctl *c, int32_t v) { (void)c; if (refuse) return -1; hw_tdp = v; return 0; }
@@ -161,6 +170,25 @@ int main(void)
     printf("a list stops at its ends\n");
     sel = row(&t[4]); t[4].val = 2; t[4].active = 1;
     activate(); CHECK(t[4].val == 2); adjust(-1); CHECK(t[4].val == 1);
+
+    printf("an undervolt goes down one stage at a time, and only stays if it is kept\n");
+    uv_register(&k_uv); rebuild();
+    ph_ctl *u = &k_uv.row;
+    sel = row(u); CHECK(sel >= 0);
+    set_pending(u, -200, 1); commit_pending();                          /* a drag to the far end */
+    CHECK(conf == u && conf_v == -25 && !uv_mv && !u->active);          /* asks, and for one stage */
+    confirm_close(0); CHECK(!uv_mv && !conf);
+    set_pending(u, -200, 1); commit_pending(); confirm_close(1);
+    CHECK(uv_mv == -25 && trial.c == u && conf_kind == CK_MODE && ui_mode_trial());
+    trial.end = 0; wndproc(hw, WM_TIMER, TM_TRIAL, 0);                  /* no answer */
+    CHECK(!uv_mv && !u->active && !trial.c);
+    set_pending(u, -10, 0); commit_pending(); CHECK(uv_mv == -10 && trial.c); confirm_close(1);
+    CHECK(uv_mv == -10 && u->val == -10 && !trial.c && !conf);          /* the first question is answered */
+    set_pending(u, -15, 0); commit_pending(); CHECK(uv_mv == -15 && trial.c); trial_end(0); CHECK(uv_mv == -10 && u->val == -10);
+    set_pending(u, -120, 1); commit_pending(); CHECK(conf == u && conf_v == -35 && uv_mv == -10); confirm_close(0);
+    set_pending(u, -5, 0); commit_pending(); CHECK(uv_mv == -5 && !trial.c && !conf);                   /* the other way needs nothing */
+    ph_ctl_reset(u); uv_forget(); set_pending(u, -5, 0); commit_pending(); CHECK(conf == u && !uv_mv);  /* Revert everything: asked again */
+    confirm_close(0);
 
     printf("whose settings they are\n");
     set_line(b, 128); TEXT_IS(b, L"Settings for all games");

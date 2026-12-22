@@ -1,16 +1,26 @@
 # Test clocks on the running program: it asks, covers the screen, and leaves nothing behind
 intel || return 0
 stay_up
-testclk() { ctl toggle; sleep 1; ctl nav 7; sleep 0.3; for i in $(seq 12); do ctl nav 1; done; ctl nav 4; sleep 0.5; }   # to its row on the CPU page, and press it
+testclk() { ctl toggle; sleep 1; ctl nav 7; sleep 0.3; for i in $(seq ${1:-14}); do ctl nav 1; done; ctl nav 4; sleep 0.5; }   # to its row on the CPU page, and press it
 log() { grep -c "$1" "$APP/phawx.log"; }
 echo "Test clocks, stopped by the gamepad's B"
-set_hw tune 1; ini "[global]" "app.migrated=1" "app.advanced=1" "cpu.tdp=9000"
+set_hw tune 1; ini "[global]" "app.migrated=1" "cpu.tdp=9000"
 start; testclk; shot ask; is "nothing before the yes" "$(log 'test clocks')" 0
 ctl nav 3; ctl nav 4; sleep 4; shot run; is "it runs" "$(log 'test clocks: CPU')" 1
-ok "with the TDP out of the way" [ "$(pl1)" -gt 9 ]; ok "and the CPU's clock limit in use" [ "$(freqcap)" -gt 0 ]
+ok "with the TDP out of the way" [ "$(pl1)" -gt 9 ]; for i in $(seq 60); do [ "$(freqcap)" -gt 0 ] && break; sleep 0.25; done; ok "and the CPU's clock limit in use" [ "$(freqcap)" -gt 0 ]
 ctl hk 3; sleep 0.3; ok "hotkeys do nothing" [ "$(pl1)" -gt 9 ]
 ctl nav 5; sleep 2; shot stopped; is "it ended" "$(log 'test clocks: ended')" 1; is "TDP" "$(pl1)" 9; is "clock limit" "$(freqcap)" 0
 ctl nav 5; sleep 0.5; quit; is "no floor was saved" "$(cfg global auto.cpufloor)" ""; is "journal keys left" "$(journal)" 0
 echo "killed in the middle"
 start; testclk; ctl nav 3; ctl nav 4; sleep 4; kill_app; ok "left behind" [ "$(pl1)" -gt 9 ]
 start; is "clock limit after the next start" "$(freqcap)" 0; is "TDP" "$(pl1)" 9; quit; is "TDP after exit" "$(pl1)" 15; is "journal keys left" "$(journal)" 0
+echo "looking for an undervolt: a mailbox that takes anything, and a CPU that computes right with all of it"
+uv() { local v; v=$(get_hw uv_0 0); [ "$v" -ge 1024 ] && v=$((v - 2048)); echo "$v"; }
+factory; set_hw tune 1; ini "[global]" "app.migrated=1" "cpu.tdp=9000" "cpu.uv=-5" "ask.cpu.uv=1"
+start; is "its own undervolt" "$(uv)" -5; testclk 7; shot uvask; ctl nav 3; ctl nav 4; sleep 7; shot uvrun
+ok "one step down" [ "$(uv)" = -10 ]; ok "what it tries is on disk" [ -n "$(wine reg query 'HKLM\Software\PhawxON' /v UndervoltTest 2>/dev/null | grep BINARY)" ]
+echo "Windows goes down in the middle"
+kill_app; wineserver -k; sleep 1; for p in 0 1 2 3 4 5; do set_hw uv_$p 0; done; set_hw msr_610 "$(printf %x $(( (0xc8 << 32) | 0x78 | 0x8000 | (1 << 47) )))"; wineserver -p
+start; is "its own undervolt again, which is above it" "$(uv)" -5; ok "said in the log" [ "$(log 'Windows went down during the test of cpu.uv at -10')" -gt 0 ]; quit
+echo "stopped"
+start; testclk 7; ctl nav 3; ctl nav 4; sleep 6; ctl nav 5; sleep 3; shot uvstop; is "its own undervolt" "$(uv)" -5; is "TDP" "$(pl1)" 9; ctl nav 5; sleep 0.5; quit; is "after exit" "$(uv)" 0; is "journal keys left" "$(journal)" 0

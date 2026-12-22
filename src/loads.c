@@ -1,11 +1,14 @@
 #define COBJMACROS
 #include "phawx.h"
-#include <emmintrin.h>
+#include <immintrin.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
 
 /* Loads for Test clocks: work that is done as fast as the CPU, the memory or the GPU can,
    and a counter that says how much of it is done. Nothing here changes a setting.
+
+   For undervolts the same with every result checked (LD_V...): the work is a chaotic map, where
+   one wrong bit changes everything after it, and all of it has to end at the same numbers each time.
 
    The Direct3D libraries are looked for at run time in System32, and what they load for a
    moment is let go again: Phawx ON holds no graphics device otherwise. */
@@ -21,7 +24,7 @@ typedef struct {
 static _Alignas(64) slot slots[MAX_T];
 static HANDLE th[MAX_T];
 static int nth;
-static volatile LONG stop;
+static volatile LONG stop, wrong;
 
 static HANDLE spawn(LPTHREAD_START_ROUTINE f, int i, int cpu)
 {
@@ -115,6 +118,128 @@ static DWORD WINAPI walk_thread(LPVOID p)
     return at == 0xFFFFFFFFu;
 }
 
+/* ---------- the cores, checked ----------
+   Arithmetic as wide as the CPU has it, on data in its first cache, then a round through the
+   second one, all folded into one number. A pause now and then, because a load that begins is
+   when the voltage dips. */
+
+#define VEC_D  4096                     /* doubles: 32 KB */
+#define FAR_Q  49152                    /* 384 KB */
+#define VEC_KB ((VEC_D + FAR_Q) * 8)
+typedef uint64_t (*block_fn)(double *);
+
+static uint64_t fold(double *buf)
+{
+    const uint64_t *b = (const uint64_t *)(void *)buf;
+    uint64_t *f = (uint64_t *)(void *)(buf + VEC_D), h = 0x9E3779B97F4A7C15ull;
+    for (int i = 0; i < VEC_D; i++) { h = (h ^ b[i]) * 0x100000001B3ull; h ^= h >> 29; }
+    for (int i = 0; i < FAR_Q; i++) f[i] = h * (uint64_t)(i | 1) ^ (uint64_t)i;
+    for (int i = FAR_Q - 1; i >= 0; i--) h = (h << 7 | h >> 57) + f[i];
+    return h;
+}
+
+static void block_seed(double *b) { for (int i = 0; i < VEC_D; i++) b[i] = 0.05 + 0.9 * ((i * 2654435761u >> 8 & 0xFFFF) / 65536.0); }
+
+/* by hand, since the exe is built for size: eight at a time keeps the multipliers busy */
+#define ALL8(X) X(a, 0) X(b, 1) X(c, 2) X(d, 3) X(e, 4) X(f, 5) X(g, 6) X(h, 7)
+
+static uint64_t block_sse(double *m)
+{
+    const __m128d r = _mm_set1_pd(3.99);
+    block_seed(m);
+    for (int p = 0; p < 300; p++)
+        for (double *q = m; q < m + VEC_D; q += 16) {
+#define X(v, k) __m128d v = _mm_load_pd(q + 2 * k);
+            ALL8(X)
+#undef X
+#define X(v, k) v = _mm_mul_pd(r, _mm_sub_pd(v, _mm_mul_pd(v, v)));
+            for (int j = 0; j < 4; j++) { ALL8(X) }
+#undef X
+#define X(v, k) _mm_store_pd(q + 2 * k, v);
+            ALL8(X)
+#undef X
+        }
+    return fold(m);
+}
+
+__attribute__((target("avx2,fma"))) static uint64_t block_avx(double *m)
+{
+    const __m256d r = _mm256_set1_pd(3.99);
+    block_seed(m);
+    for (int p = 0; p < 600; p++)
+        for (double *q = m; q < m + VEC_D; q += 32) {
+#define X(v, k) __m256d v = _mm256_load_pd(q + 4 * k);
+            ALL8(X)
+#undef X
+#define X(v, k) v = _mm256_mul_pd(r, _mm256_fnmadd_pd(v, v, v));
+            for (int j = 0; j < 4; j++) { ALL8(X) }
+#undef X
+#define X(v, k) _mm256_store_pd(q + 4 * k, v);
+            ALL8(X)
+#undef X
+        }
+    _mm256_zeroupper();
+    return fold(m);
+}
+
+static block_fn block;
+static uint64_t block_sum;              /* what comes out, from before anything was undervolted where a search asks */
+
+static int block_ready(void)
+{
+    uint32_t a[4], b[4];
+    if (block) return 0;
+    cpuidex(1, 0, a);
+    cpuidex(7, 0, b);
+    /* 40: AVX2 that Windows saves too; from Windows 10 2004 on it says */
+    block_fn f = IsProcessorFeaturePresent(40) && (a[2] >> 12 & 1) && (b[1] >> 5 & 1) ? block_avx : block_sse;
+    double *m = VirtualAlloc(NULL, VEC_KB, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!m) return -1;
+    uint64_t x = f(m), y = f(m);
+    VirtualFree(m, 0, MEM_RELEASE);
+    if (x != y) { InterlockedIncrement(&wrong); return 0; }
+    block_sum = x;
+    block = f;
+    return 0;
+}
+
+static DWORD WINAPI check_thread(LPVOID p)
+{
+    slot *s = &slots[(intptr_t)p];
+    double *m = VirtualAlloc(NULL, VEC_KB, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE), n = 0;
+    if (!m) return 1;
+    for (int i = 1; !stop; i++) {
+        if (!block || block(m) != block_sum) InterlockedIncrement(&wrong);
+        s->done = n += 1.0;
+        if (i % 16 == 0 || !block) Sleep(1);
+    }
+    VirtualFree(m, 0, MEM_RELEASE);
+    return 0;
+}
+
+/* memory: a pattern written past the caches, copied, and read again */
+static DWORD WINAPI memory_thread(LPVOID p)
+{
+    slot *s = &slots[(intptr_t)p];
+    const int half = COPY_MB << 16;                     /* 64 bit words */
+    long long *m = VirtualAlloc(NULL, (SIZE_T)half * 16, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!m) return 1;
+    double n = 0;
+    for (long long k = (intptr_t)p * 977 + 1; !stop; k += 2) {
+        const long long mul = k * 0x5851F42D4C957F2Dll;
+        for (int i = 0; i < half; i++) _mm_stream_si64(m + i, i * mul ^ k);
+        _mm_sfence();
+        for (int i = 0; i < half; i += 2) _mm_stream_si128((__m128i *)(void *)(m + half + i), _mm_load_si128((const __m128i *)(const void *)(m + i)));
+        _mm_sfence();
+        long long bad = 0;
+        for (int i = 0; i < half; i++) bad |= m[half + i] ^ i * mul ^ k;
+        if (bad) InterlockedIncrement(&wrong);
+        s->done = n += (double)half * 32;
+    }
+    VirtualFree(m, 0, MEM_RELEASE);
+    return 0;
+}
+
 /* ---------- the GPU: a compute shader that is nothing but arithmetic ---------- */
 
 typedef HRESULT (WINAPI *create_fn)(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL *, UINT, UINT,
@@ -123,36 +248,46 @@ typedef HRESULT (WINAPI *factory_fn)(REFIID, void **);
 typedef HRESULT (WINAPI *compile_fn)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *, ID3DInclude *, LPCSTR, LPCSTR, UINT, UINT,
                                      ID3DBlob **, ID3DBlob **);
 
+/* the chaotic map again: v = 3.99 v (1 - v), and whole numbers beside it */
 static const char shader[] =
     "RWBuffer<float> o : register(u0);\n"
     "cbuffer c : register(b0) { uint n; uint3 pad; };\n"
     "[numthreads(64, 1, 1)] void main(uint3 id : SV_DispatchThreadID)\n"
     "{\n"
-    "    float4 v = float4(id.x, id.x + 1, id.x + 2, id.x + 3) * 0.001;\n"
-    "    for (uint i = 0; i < n; i++) { v = v * 0.999 + v.wxyz * 0.0007; v = v.yzwx * 1.0007 - 0.0003; }\n"
-    "    o[id.x & 4095] = v.x + v.y + v.z + v.w;\n"
+    "    float4 v = frac(float4(id.x, id.x + 1, id.x + 2, id.x + 3) * 0.0137 + 0.21) * 0.9 + 0.05;\n"
+    "    uint2 s = uint2(id.x, id.x + 77) * 747796405 + 1;\n"
+    "    for (uint i = 0; i < n; i++) { v = 3.99 * v * (1 - v); v = v.yzwx; s = s * 1664525 + 1013904223; }\n"
+    "    o[id.x] = v.x + v.y + v.z + v.w + (float)((s.x ^ s.y) >> 16);\n"
     "}\n";
 
-enum { INFLIGHT = 4, GROUPS = 256 };
+#define VRAM_MB 64
+enum { INFLIGHT = 4, GROUPS = 256, OUT_N = GROUPS * 64 };
 
 static struct {
     HMODULE dxgi, d3d, comp;
     ID3D11Device *dev;
     ID3D11DeviceContext *ctx;
     ID3D11ComputeShader *cs;
-    ID3D11Buffer *buf, *cb;
-    ID3D11UnorderedAccessView *uav;
+    ID3D11Buffer *buf[INFLIGHT], *back[INFLIGHT], *cb;
+    ID3D11UnorderedAccessView *uav[INFLIGHT];
     ID3D11Query *q[INFLIGHT];
+    int kind;                           /* LD_GPU, LD_VGPU or LD_GCOPY */
 } g;
+static float *gpu_sum;                  /* what the shader gives, and for how much of it, on whose GPU */
+static UINT gpu_n;
+static int gpu_who;
 
 #define DROP(iface, p) do { if (p) { iface##_Release(p); p = NULL; } } while (0)
 
 static void gpu_free(void)
 {
-    for (int i = 0; i < INFLIGHT; i++) DROP(ID3D11Query, g.q[i]);
-    DROP(ID3D11UnorderedAccessView, g.uav);
+    for (int i = 0; i < INFLIGHT; i++) {
+        DROP(ID3D11Query, g.q[i]);
+        DROP(ID3D11UnorderedAccessView, g.uav[i]);
+        DROP(ID3D11Buffer, g.buf[i]);
+        DROP(ID3D11Buffer, g.back[i]);
+    }
     DROP(ID3D11Buffer, g.cb);
-    DROP(ID3D11Buffer, g.buf);
     DROP(ID3D11ComputeShader, g.cs);
     if (g.ctx) { ID3D11DeviceContext_ClearState(g.ctx); ID3D11DeviceContext_Flush(g.ctx); }
     DROP(ID3D11DeviceContext, g.ctx);
@@ -195,7 +330,12 @@ static int gpu_set_n(UINT n)
 
 static void gpu_kick(int i)
 {
-    ID3D11DeviceContext_Dispatch(g.ctx, GROUPS, 1, 1);
+    if (g.kind == LD_GCOPY) ID3D11DeviceContext_CopyResource(g.ctx, (ID3D11Resource *)g.buf[i & 1], (ID3D11Resource *)g.buf[~i & 1]);
+    else {
+        if (g.kind == LD_VGPU) ID3D11DeviceContext_CSSetUnorderedAccessViews(g.ctx, 0, 1, &g.uav[i], NULL);
+        ID3D11DeviceContext_Dispatch(g.ctx, GROUPS, 1, 1);
+        if (g.kind == LD_VGPU) ID3D11DeviceContext_CopyResource(g.ctx, (ID3D11Resource *)g.back[i], (ID3D11Resource *)g.buf[i]);
+    }
     ID3D11DeviceContext_End(g.ctx, (ID3D11Asynchronous *)g.q[i]);
     ID3D11DeviceContext_Flush(g.ctx);
 }
@@ -218,6 +358,17 @@ static int gpu_wait(int i)
     return r < 0 ? -1 : 0;
 }
 
+/* the results of piece i against the first ones; -1 where the driver has gone */
+static int gpu_check(int i)
+{
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (FAILED(ID3D11DeviceContext_Map(g.ctx, (ID3D11Resource *)g.back[i], 0, D3D11_MAP_READ, 0, &m))) return -1;
+    if (!gpu_sum && (gpu_sum = ph_alloc(OUT_N * sizeof *gpu_sum))) memcpy(gpu_sum, m.pData, OUT_N * sizeof *gpu_sum);
+    else if (gpu_sum && memcmp(gpu_sum, m.pData, OUT_N * sizeof *gpu_sum)) InterlockedIncrement(&wrong);
+    ID3D11DeviceContext_Unmap(g.ctx, (ID3D11Resource *)g.back[i], 0);
+    return 0;
+}
+
 /* a piece takes about 2 ms at full speed: nothing the user would see stall, and nothing
    Windows takes for a hung driver, at a tenth of the clock either */
 static int gpu_size(void)
@@ -230,15 +381,16 @@ static int gpu_size(void)
         double t = ph_qpc_ms();
         for (int j = 0; j < 4; j++) { gpu_kick(0); if (gpu_wait(0)) return -1; }
         t = (ph_qpc_ms() - t) / 4;
+        gpu_n = n;
         if (t >= 2.0) return 0;
         n = t < 0.5 ? n * 2 : (UINT)((double)n * 2.2 / t) + 1;
         if (n > 1u << 22) return 0;
-        gpu_set_n(n);
+        gpu_set_n(gpu_n = n);
     }
     return 0;
 }
 
-static int gpu_open(int vendor, int igpu)
+static int gpu_open(int vendor, int igpu, int kind)
 {
     const DWORD sys = LOAD_LIBRARY_SEARCH_SYSTEM32;
     ID3DBlob *code = NULL, *err = NULL;
@@ -260,18 +412,37 @@ static int gpu_open(int vendor, int igpu)
     r = ID3D11Device_CreateComputeShader(g.dev, ID3D10Blob_GetBufferPointer(code), ID3D10Blob_GetBufferSize(code), NULL, &g.cs);
     ID3D10Blob_Release(code);
     if (FAILED(r)) return -1;
-    D3D11_BUFFER_DESC bd = { .ByteWidth = 4096 * 4, .BindFlags = D3D11_BIND_UNORDERED_ACCESS };
-    if (FAILED(ID3D11Device_CreateBuffer(g.dev, &bd, NULL, &g.buf))) return -1;
+    D3D11_BUFFER_DESC bd = { .ByteWidth = OUT_N * 4, .BindFlags = D3D11_BIND_UNORDERED_ACCESS };
+    D3D11_BUFFER_DESC sd = { .ByteWidth = OUT_N * 4, .Usage = D3D11_USAGE_STAGING, .CPUAccessFlags = D3D11_CPU_ACCESS_READ };
     D3D11_UNORDERED_ACCESS_VIEW_DESC ud = { .Format = DXGI_FORMAT_R32_FLOAT, .ViewDimension = D3D11_UAV_DIMENSION_BUFFER };
-    ud.Buffer.NumElements = 4096;
-    if (FAILED(ID3D11Device_CreateUnorderedAccessView(g.dev, (ID3D11Resource *)g.buf, &ud, &g.uav))) return -1;
+    ud.Buffer.NumElements = OUT_N;
+    const int check = kind == LD_VGPU;
+    g.kind = kind;
+    for (int i = 0; i < (check ? INFLIGHT : 1); i++)
+        if (FAILED(ID3D11Device_CreateBuffer(g.dev, &bd, NULL, &g.buf[i])) ||
+            FAILED(ID3D11Device_CreateUnorderedAccessView(g.dev, (ID3D11Resource *)g.buf[i], &ud, &g.uav[i])) ||
+            (check && FAILED(ID3D11Device_CreateBuffer(g.dev, &sd, NULL, &g.back[i])))) return -1;
     D3D11_BUFFER_DESC cd = { .ByteWidth = 16, .BindFlags = D3D11_BIND_CONSTANT_BUFFER };
     if (FAILED(ID3D11Device_CreateBuffer(g.dev, &cd, NULL, &g.cb))) return -1;
     D3D11_QUERY_DESC qd = { .Query = D3D11_QUERY_EVENT };
     for (int i = 0; i < INFLIGHT; i++) if (FAILED(ID3D11Device_CreateQuery(g.dev, &qd, &g.q[i]))) return -1;
     ID3D11DeviceContext_CSSetShader(g.ctx, g.cs, NULL, 0);
-    ID3D11DeviceContext_CSSetUnorderedAccessViews(g.ctx, 0, 1, &g.uav, NULL);
+    ID3D11DeviceContext_CSSetUnorderedAccessViews(g.ctx, 0, 1, &g.uav[0], NULL);
     ID3D11DeviceContext_CSSetConstantBuffers(g.ctx, 0, 1, &g.cb);
+    if (kind == LD_GCOPY) {
+        for (int i = 0; i < 2; i++) DROP(ID3D11Buffer, g.buf[i]);
+        bd.ByteWidth = VRAM_MB << 20;
+        bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+        for (int i = 0; i < 2; i++) if (FAILED(ID3D11Device_CreateBuffer(g.dev, &bd, NULL, &g.buf[i]))) return -1;
+        return 0;
+    }
+    /* later results can only be compared for the same amount of work */
+    int who = vendor << 1 | igpu;
+    if (check && gpu_sum && gpu_who == who) return gpu_set_n(gpu_n);
+    ph_free(gpu_sum);
+    gpu_sum = NULL;
+    gpu_who = who;
     return gpu_size();
 }
 
@@ -285,14 +456,14 @@ static DWORD WINAPI gpu_thread(LPVOID p)
     for (int i = 0; i < INFLIGHT; i++) gpu_kick(i);
     while (!stop) {
         int r = gpu_done(at);
-        if (r < 0) break;
+        if (r < 0 || (r && g.kind == LD_VGPU && gpu_check(at))) { InterlockedIncrement(&wrong); break; }
         if (!r) {
             LARGE_INTEGER due = { .QuadPart = -5000 };              /* 0.5 ms */
             if (!tm || !SetWaitableTimer(tm, &due, 0, NULL, NULL, FALSE)) Sleep(0);
             else WaitForSingleObject(tm, 20);
             continue;
         }
-        slots[0].done = n += 1.0;
+        slots[0].done = n += g.kind == LD_GCOPY ? 2.0 * (VRAM_MB << 20) : 1.0;
         gpu_kick(at);
         at = (at + 1) % INFLIGHT;
     }
@@ -306,20 +477,25 @@ int ld_begin(int kind, int vendor, int igpu)
 {
     ld_end();
     stop = 0;
+    wrong = 0;
     for (int i = 0; i < MAX_T; i++) slots[i].done = 0;
-    if (kind == LD_GPU) {
-        if (gpu_open(vendor, igpu)) { gpu_free(); return -1; }
+    if (kind == LD_GPU || kind == LD_VGPU || kind == LD_GCOPY) {
+        if (gpu_open(vendor, igpu, kind)) { gpu_free(); return -1; }
         th[0] = spawn(gpu_thread, 0, -1);
         nth = th[0] != NULL;
         if (!nth) gpu_free();
         return nth ? 0 : -1;
     }
-    int n = kind == LD_CORES ? g_plat.ncores : kind == LD_COPY ? PH_CLAMP(g_plat.ncores, 1, 8) : 1;
+    if ((kind == LD_VCORE || kind == LD_VCORES) && block_ready()) return -1;
+    int all = kind == LD_CORES || kind == LD_VCORES;
+    int n = all ? g_plat.ncores : kind == LD_COPY || kind == LD_VMEM ? PH_CLAMP(g_plat.ncores, 1, 8) : 1;
     n = PH_CLAMP(n, 1, MAX_T);
     for (int i = 0; i < n; i++) {
         /* all cores: one thread on each. One core: Windows knows which is the fastest. */
-        int cpu = kind == LD_CORES ? ph_core_cpu(i) : -1;
-        HANDLE h = spawn(kind == LD_COPY ? copy_thread : kind == LD_WALK ? walk_thread : core_thread, nth, cpu);
+        int cpu = all ? ph_core_cpu(i) : kind == LD_VCORE ? ph_core_cpu(vendor) : -1;
+        static const LPTHREAD_START_ROUTINE f[] = { [LD_CORE] = core_thread, [LD_CORES] = core_thread, [LD_COPY] = copy_thread,
+            [LD_WALK] = walk_thread, [LD_VCORE] = check_thread, [LD_VCORES] = check_thread, [LD_VMEM] = memory_thread };
+        HANDLE h = spawn(f[kind], nth, cpu);
         if (h) th[nth++] = h;
     }
     return nth ? 0 : -1;
@@ -342,6 +518,33 @@ void ld_end(void)
     }
     nth = 0;
     gpu_free();
+}
+
+int ld_errors(void) { return wrong; }
+
+void ld_forget(void)
+{
+    ph_free(gpu_sum);
+    gpu_sum = NULL;
+    block = NULL;
+}
+
+/* how many processors the rest of the PC kept busy since the last call */
+double ld_others(void)
+{
+    static uint64_t last[4];
+    FILETIME f[4], x, no;
+    uint64_t t[4];
+    if (!GetSystemTimes(&f[0], &f[1], &f[2]) || !GetProcessTimes(GetCurrentProcess(), &no, &no, &f[3], &x)) return -1;
+    for (int i = 0; i < 3; i++) t[i] = (uint64_t)f[i].dwHighDateTime << 32 | f[i].dwLowDateTime;
+    t[3] = ((uint64_t)f[3].dwHighDateTime << 32 | f[3].dwLowDateTime) + ((uint64_t)x.dwHighDateTime << 32 | x.dwLowDateTime);
+    /* the kernel's time has the idle time in it, and all of them are sums over the processors */
+    double idle = (double)(t[0] - last[0]), all = (double)(t[1] - last[1] + t[2] - last[2]), own = (double)(t[3] - last[3]);
+    int first = !last[1];
+    memcpy(last, t, sizeof last);
+    if (first || all <= 0) return -1;
+    double o = (all - idle - own) / all * g_plat.nlogical;
+    return o > 0 ? o : 0;
 }
 
 /* the crash path: the cores are needed for something else */
