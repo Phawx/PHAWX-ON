@@ -312,7 +312,8 @@ static int fan_init(const dev_def *d)
         chk_old = j[0];
         fan_ok = j[1];
         fan_touched = 1;
-        if (!fan_write_auto()) ph_log("device: handed back the fan that an unclean exit left");
+        if (fan_write_auto()) return -1;
+        ph_log("device: handed back the fan that an unclean exit left");
     }
     fan_ok = !fan->unproven || cfg_get_int("global", "dev.fanok", 0) == 1;
     uint16_t fl = CF_OPTIONAL | CF_REAPPLY | CF_PROFILE | d->flags;
@@ -385,18 +386,30 @@ static int dv_probe(void)
     return 0;
 }
 
+static int dv_find(void)
+{
+    for (int i = 0; i < PH_ARRAY(devs) && !active; i++) {
+        const dev_def *d = &devs[i];
+        if (matches(d) && d->ops->init && d->ops->init(d) == 0) active = d;
+    }
+    if (!active) return -1;
+    ph_log("device: %ls", active->name);
+    return 0;
+}
+
+/* A fan that an ended run left in manual has to be handed back also while another program holds
+   the controller: as on exit, whoever does so for two seconds is stuck. */
 static int dv_init(void)
 {
-    for (int i = 0; i < PH_ARRAY(devs); i++) {
-        const dev_def *d = &devs[i];
-        if (!matches(d) || !d->ops->init) continue;
-        if (d->ops->init(d) == 0) {
-            active = d;
-            ph_log("device: %ls", d->name);
-            return 0;
-        }
+    uint8_t j[2];
+    for (int i = 0; i < 4; i++) {
+        if (!dv_find()) return 0;
+        if (jr_get(JR_BOOT, L"Fan", j, sizeof j) != sizeof j) return -1;
     }
-    return -1;
+    InterlockedExchange(&ph_force, 1);
+    int r = dv_find();
+    InterlockedExchange(&ph_force, 0);
+    return r;
 }
 
 static void dv_shutdown(void)

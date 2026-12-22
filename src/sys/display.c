@@ -22,6 +22,8 @@ static const wchar_t *rate_ch[MAX_RATES + 1];
 static const wchar_t *res_ch[MAX_RES + 1];
 static int applied_rate, applied_res;
 
+static int row_rate(void);      /* the Refresh rate row's choice in Hz, 0 = Default */
+
 static int cur_mode(DEVMODEW *dm)
 {
     ZeroMemory(dm, sizeof *dm);
@@ -54,6 +56,12 @@ static int best_rate(int w, int h, int want)
     return want > 0 ? best : top;
 }
 
+static void forget(void)
+{
+    applied_rate = applied_res = 0;
+    jr_put(JR_BOOT, L"Screen", NULL, 0);
+}
+
 static int change(int w, int h, int hz)
 {
     DEVMODEW cur;
@@ -64,15 +72,21 @@ static int change(int w, int h, int hz)
     dm.dmPelsHeight = h;
     dm.dmDisplayFrequency = hz;
     dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+    /* the mode outlives a run that is ended: the next one takes it back (d_init) */
+    jr_put(JR_BOOT, L"Screen", now.dev, sizeof now.dev);
     LONG r = ChangeDisplaySettingsExW(now.dev, &dm, NULL, 0, NULL);
-    if (r != DISP_CHANGE_SUCCESSFUL) { ph_log("display: change %dx%d@%d failed %ld", w, h, hz, r); return -1; }
+    if (r != DISP_CHANGE_SUCCESSFUL) {
+        ph_log("display: change %dx%d@%d failed %ld", w, h, hz, r);
+        if (!applied_rate && !applied_res) forget();
+        return -1;
+    }
     return 0;
 }
 
 static void restore(void)
 {
     ChangeDisplaySettingsExW(now.dev, NULL, NULL, 0, NULL);
-    applied_rate = applied_res = 0;
+    forget();
 }
 
 static int set_rate(ph_ctl *c, int32_t v)
@@ -106,10 +120,11 @@ static int set_res(ph_ctl *c, int32_t v)
 {
     (void)c;
     if (v < 0 || v >= now.nmodes) return -1;
-    DEVMODEW cur;
-    if (cur_mode(&cur)) return -1;
     int w = now.modes[v].w, h = now.modes[v].h;
-    int f = (int)cur.dmDisplayFrequency;
+    /* not the rate of the mode it leaves, which may have been the best of a small mode */
+    DEVMODEW reg = { .dmSize = sizeof reg };
+    int f = row_rate();
+    if (!f && EnumDisplaySettingsExW(now.dev, ENUM_REGISTRY_SETTINGS, &reg, 0)) f = (int)reg.dmDisplayFrequency;
     int hz = has_mode(w, h, f) ? f : best_rate(w, h, 0);
     if (!hz || change(w, h, hz)) return -1;
     applied_res = 1;
@@ -149,6 +164,8 @@ static ph_ctl ctls[K_N] = {
                 .release = rel_res, .by_text = 1 },
     [K_CUR] = { .key = NULL, .label = L"Current mode", .type = CT_INFO, .page = PG_DISPLAY, .order = 20, .fmt = fmt_cur },
 };
+
+static int row_rate(void) { const ph_ctl *r = &ctls[K_RATE]; return r->active ? now.rates[r->val] : 0; }
 
 /* back at Default: the monitor's own mode, then the other choice again */
 static void rel_rate(ph_ctl *c)
@@ -269,11 +286,11 @@ void display_use(const wchar_t *exe)
     int moved = lstrcmpW(next.dev, now.dev) != 0;
     /* a mode set on a monitor that is still there but no longer the primary one */
     if (moved && (applied_rate || applied_res)) restore();
-    if (moved || lstrcmpA(next.mon, now.mon)) applied_rate = applied_res = 0;
+    if (moved || lstrcmpA(next.mon, now.mon)) forget();
     use_lists();
     ph_ctl *c[] = { &ctls[K_RES], &ctls[K_RATE] };
+    for (int i = 0; i < PH_ARRAY(c); i++) cfg_load_row(c[i], exe);
     for (int i = 0; i < PH_ARRAY(c); i++) {
-        cfg_load_row(c[i], exe);
         if (!c[i]->active) c[i]->release(c[i]);
         else if (!(c[i]->flags & CF_HIDDEN)) c[i]->failed = c[i]->set(c[i], c[i]->val) != 0;
     }
@@ -297,6 +314,12 @@ static int d_probe(void)
 
 static int d_init(void)
 {
+    wchar_t dev[CCHDEVICENAME];
+    if (jr_get(JR_BOOT, L"Screen", dev, sizeof dev) == sizeof dev) {
+        ph_log("display: back to the mode from before an unclean exit");
+        ChangeDisplaySettingsExW(dev, NULL, NULL, 0, NULL);
+        forget();
+    }
     collect(&next);
     use_lists();
     ph_register_ctls(ctls, K_N);
