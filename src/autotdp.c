@@ -2000,6 +2000,7 @@ static const wchar_t *gpu_ch[9];
 
 #define QK (CF_PROFILE)
 #define TUNE (CF_ADVANCED | CF_PROFILE)
+#define RAIL CF_ADVANCED                /* what the chip can do is the same in every game */
 
 static ph_ctl ctls[K_COUNT] = {
     [K_ON] = { .key = "auto.on", .label = L"AutoTDP", .type = CT_TOGGLE, .page = PG_QUICK, .order = 1,
@@ -2037,17 +2038,17 @@ static ph_ctl ctls[K_COUNT] = {
     [K_SETTLE] = { .key = "auto.settle", .label = L"Settle time", .type = CT_SLIDER, .page = PG_CPU, .order = 404,
                    .flags = TUNE, .min = 500, .max = 10000, .step = 250, .def = 2000, .fmt = fmt_ms, .set = set_store },
     [K_CPUFLOOR] = { .key = "auto.cpufloor", .label = L"AutoTDP CPU floor", .type = CT_SLIDER, .page = PG_CPU,
-                     .order = 405, .flags = TUNE, .min = 0, .step = 100, .unit = L"MHz", .fmt = fmt_mhz, .set = set_store },
+                     .order = 405, .flags = RAIL, .min = 0, .step = 100, .unit = L"MHz", .fmt = fmt_mhz, .set = set_store },
     [K_CPUCEIL] = { .key = "auto.cpuceil", .label = L"AutoTDP CPU ceiling", .type = CT_SLIDER, .page = PG_CPU,
-                    .order = 406, .flags = TUNE, .min = 0, .step = 100, .unit = L"MHz", .fmt = fmt_mhz, .set = set_store },
+                    .order = 406, .flags = RAIL, .min = 0, .step = 100, .unit = L"MHz", .fmt = fmt_mhz, .set = set_store },
     [K_GPUFLOOR] = { .key = "auto.gpufloor", .label = L"AutoTDP GPU floor", .type = CT_SLIDER, .page = PG_CPU,
-                     .order = 407, .flags = TUNE, .min = 0, .step = 50, .unit = L"MHz", .fmt = fmt_mhz, .set = set_store },
+                     .order = 407, .flags = RAIL, .min = 0, .step = 50, .unit = L"MHz", .fmt = fmt_mhz, .set = set_store },
     [K_GPUCEIL] = { .key = "auto.gpuceil", .label = L"AutoTDP GPU ceiling", .type = CT_SLIDER, .page = PG_CPU,
-                    .order = 408, .flags = TUNE, .min = 0, .step = 50, .unit = L"MHz", .fmt = fmt_mhz, .set = set_store },
+                    .order = 408, .flags = RAIL, .min = 0, .step = 50, .unit = L"MHz", .fmt = fmt_mhz, .set = set_store },
     [K_UNCFLOOR] = { .key = "auto.uncfloor", .label = L"AutoTDP uncore floor", .type = CT_SLIDER, .page = PG_CPU,
-                     .order = 411, .flags = TUNE, .min = 0, .step = 100, .unit = L"MHz", .fmt = fmt_mhz, .set = set_store },
+                     .order = 411, .flags = RAIL, .min = 0, .step = 100, .unit = L"MHz", .fmt = fmt_mhz, .set = set_store },
     [K_UNCCEIL] = { .key = "auto.uncceil", .label = L"AutoTDP uncore ceiling", .type = CT_SLIDER, .page = PG_CPU,
-                    .order = 412, .flags = TUNE, .min = 0, .step = 100, .unit = L"MHz", .fmt = fmt_mhz, .set = set_store },
+                    .order = 412, .flags = RAIL, .min = 0, .step = 100, .unit = L"MHz", .fmt = fmt_mhz, .set = set_store },
     [K_CORES] = { .key = "auto.cores", .label = L"Find the fewest cores", .type = CT_TOGGLE, .page = PG_CPU,
                   .order = 409, .flags = TUNE, .def = 1, .fmt = fmt_onoff, .set = set_store },
     [K_EPP] = { .key = "auto.epp0", .label = L"EPP while active", .type = CT_CHOICE, .page = PG_CPU,

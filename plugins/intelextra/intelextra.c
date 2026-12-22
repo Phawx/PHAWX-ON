@@ -258,7 +258,9 @@ static void PHX_CALL fmt_shown(const phx_control *c, int32_t v, wchar_t *b, int 
 typedef struct { uint32_t msr; uint8_t shift, bits, all; } field;
 static const field F[V_N] = {
     [V_CPU] = { 0x63A, 0, 5, 0 }, [V_GPU] = { 0x642, 0, 5, 0 },         /* 0..31, the higher one goes first */
-    [V_RTH] = { 0x1FC, 19, 1, 1 }, [V_EE] = { 0x1FC, 20, 1, 1 },        /* 1 = off, on every core */
+    /* 1 = off, on every core. Bit 19 is energy efficiency: Intel's own intel_pstate in Linux switches it by that name.
+       Bit 20 is then race to halt. Manuals from about 2017 to 2019 had the two texts the other way round. */
+    [V_RTH] = { 0x1FC, 20, 1, 1 }, [V_EE] = { 0x1FC, 19, 1, 1 },
 };
 
 static int fld_rd(int i, int cpu, uint64_t *v)

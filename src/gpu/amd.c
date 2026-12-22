@@ -930,7 +930,18 @@ static int uv_apply(ph_uv *u, int v)
     return r;
 }
 
-static ph_uv uv = { .key = "amdgpu.uv", .label = L"GPU undervolt", .unit = L"mV", .step = 5, .put = uv_apply, .page = PG_GPU, .order = 109 };
+/* after a crash of its own the driver goes back to the card's voltage */
+static int uv_gone(ph_uv *u)
+{
+    adlx_int v = 0;
+    lk();
+    int r = !volt_written || volt_now == volt_orig || !have_volt || !x.mgt || x.mgt->pVtbl->GetGPUVoltage(x.mgt, &v) != ADLX_OK ? -1 : v == volt_orig;
+    ulk();
+    return r;
+}
+
+static ph_uv uv = { .key = "amdgpu.uv", .label = L"GPU undervolt", .unit = L"mV", .step = 5, .stage = 25, .put = uv_apply, .gone = uv_gone,
+                    .page = PG_GPU, .order = 109, .load = UL_GPU, .vendor = 0x1002 };
 
 static void amd_tick(void);
 static void release_hw(ph_ctl *c) { amd_tick(); }
@@ -1457,6 +1468,7 @@ static void amd_resume(void)
 static void amd_tick(void)
 {
     if (!cs_ok) return;
+    uv_check();
     lk();
     ensure_open();
     int changed = 0;

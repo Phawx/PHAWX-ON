@@ -89,10 +89,17 @@ $(GPT): tests/gpu_power_test.c src/gpu/amd.c src/gpu/intel.c src/power.c src/pha
 
 # Test clocks on made-up chips (tests/testclk_test.c)
 TCT = build/testclk_test.exe
-$(TCT): tests/testclk_test.c src/testclk.c src/phawx.h
+$(TCT): tests/testclk_test.c src/testclk.c src/undervolt.c src/phawx.h
 	@mkdir -p build
 	$(CC) -O1 -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type \
-		-DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc -o $@ $< -luser32 -lgdi32
+		-DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc -o $@ $< src/undervolt.c -luser32 -lgdi32
+
+# its loads and those of the undervolt test, for real (tests/loads_test.c)
+LDT = build/loads_test.exe
+$(LDT): tests/loads_test.c src/loads.c src/phawx.h
+	@mkdir -p build
+	$(CC) -Oz -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type \
+		-DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc -o $@ $< -luuid
 
 # the Radeon and Intel display settings on made-up drivers (tests/display_test.c)
 DPT = build/display_test.exe
@@ -104,10 +111,11 @@ $(DPT): tests/display_test.c src/gpu/amd_display.c src/gpu/intel_display.c src/p
 		-DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc -o $@ $< src/gpu/amd_display.c build/dpt.o -luser32 -lgdi32
 
 WINERUN = $(if $(filter Windows_NT,$(OS)),,WINEDEBUG=-all wine )
-sim: $(SIM) $(GPT) $(TCT) $(DPT)
+sim: $(SIM) $(GPT) $(TCT) $(LDT) $(DPT)
 	$(WINERUN)$(SIM) $(SIM_ARGS)
 	$(WINERUN)$(GPT)
 	$(WINERUN)$(TCT)
+	$(WINERUN)$(LDT)
 	$(WINERUN)$(DPT)
 
 # the overlay's logic and the HID gamepads, with the real code on Windows' own functions
@@ -116,7 +124,7 @@ $(UITEST): build/test/%_test.exe: tests/%_test.c $(wildcard src/*.c src/*.h)
 	@mkdir -p build/test
 	$(CC) -O1 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type \
 		-Wno-unused-function -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc -o $@ $< \
-		-luser32 -lgdi32 -lshell32 -ladvapi32 -lhid -lsetupapi
+		$(if $(findstring ui_test,$<),src/undervolt.c) -luser32 -lgdi32 -lshell32 -ladvapi32 -lhid -lsetupapi
 
 uitest: $(UITEST)
 	$(WINERUN)build/test/ui_test.exe

@@ -20,6 +20,9 @@ ctl toggle; sleep 0.7; ctl nav 7; sleep 0.5; shot cpu; ctl toggle
 echo "ended, and started again"
 kill_app; is "left behind" "$(a)" 28; start; is "in use again" "$(a)" 28; quit
 is "after exit" "$(u64 0x9a0)" "$before"; is "MSR 63a" "$(get_hw wr_63a)" 9; is "MSR 642" "$(get_hw wr_642)" 13; is "MSR 1fc" "$(printf %x $(get_hw wr_1fc))" 4005b
+echo "each of the two has its own bit: 20 is race to halt, 19 energy efficiency"
+fresh; ini "[global]" "app.migrated=1" "intelextra.halt=0" "[plugins]" "intelextra=1"; start; is "race to halt off" "$(printf %x $(get_hw wr_1fc))" 14005b; quit
+fresh; ini "[global]" "app.migrated=1" "intelextra.eeturbo=0" "[plugins]" "intelextra=1"; start; is "energy efficient turbo off" "$(printf %x $(get_hw wr_1fc))" c005b; quit
 echo "a lower TDP leaves it alone"
 fresh; ini "[global]" "app.migrated=1" "cpu.tdp=9000" "intelextra.limit2=1" "[plugins]" "intelextra=1"; start; is "PL1" "$(a)" 17; quit; is "PL1" "$(a)" 17
 echo "locked"

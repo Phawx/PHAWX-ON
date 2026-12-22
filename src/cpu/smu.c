@@ -69,8 +69,10 @@ static const smu_cmd cmds[] = {
     {S_GFX_CLK,        MB_PSMU, 0x89, G_MOB},
     {S_CO_ALL,         MB_MP1,  0x55, G_RN}, {S_CO_ALL, MB_MP1, 0x4C, G_VG | G_RMB | G_PHX | G_STX},
     {S_CO_ALL,         MB_PSMU, 0x07, G_DR},
+    {S_CO_PER,         MB_MP1,  0x54, G_RN}, {S_CO_PER, MB_MP1, 0x4B, G_VG | G_RMB | G_PHX},
     {S_CO_GFX,         MB_MP1,  0x64, G_RN}, {S_CO_GFX, MB_PSMU, 0xB7, G_VG | G_RMB | G_PHX},
     {S_VRMGFX_CUR,     MB_MP1,  0x1C, G_VG},
+    {S_MAX_FCLK,       MB_MP1,  0x4A, G_RV},
 };
 
 static int fam = AF_UNKNOWN;

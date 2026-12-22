@@ -13,7 +13,9 @@ enum {
     S_TCTL_TEMP, S_MAX_GFXCLK, S_MIN_GFXCLK, S_POWER_SAVING, S_MAX_PERF,
     S_GFX_CLK,                             /* the iGPU at one clock; nothing is known that lets go of it */
     S_CO_ALL, S_CO_GFX,                    /* Curve Optimizer counts of all cores / the iGPU, smu_co() */
+    S_CO_PER,                              /* one core's, smu_co() with the core in bits 20 and up */
     S_VRMGFX_CUR,                          /* Van Gogh: the iGPU's current limit, mA */
+    S_MAX_FCLK,                            /* Raven, Picasso, Dali: the memory's and the fabric's highest clock, MHz */
     S_COUNT
 };
 
