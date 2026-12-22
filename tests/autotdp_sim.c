@@ -10,7 +10,7 @@
    their own clock, so ten minutes of play take a moment.
 
    What it does not show: how a real chip shares a power limit or rates its clocks, heat,
-   real thread timing, generated frames.
+   real thread timing, how generated frames are really timed.
 
    The first 13 scenarios check that the frame rate holds, that the power ends close to the
    best the machine could do (found by trying every setting), that the core floor
@@ -39,6 +39,11 @@ static DWORD sim_waits(DWORD n, const HANDLE *h, BOOL all, DWORD ms);
 static FARPROC sim_gpa(HMODULE m, LPCSTR name);
 static HANDLE sim_thread(LPSECURITY_ATTRIBUTES a, SIZE_T s, LPTHREAD_START_ROUTINE f, LPVOID p, DWORD fl, LPDWORD id);
 static BOOL sim_close(HANDLE h);
+static void sim_sleep(DWORD ms);
+static UINT_PTR sim_timer(HWND h, UINT_PTR id, UINT ms, TIMERPROC f);
+static BOOL sim_untimer(HWND h, UINT_PTR id);
+static int fake_pm;                 /* 1 = PresentMon is not installed, 2 = its service does not answer, 3 = it works */
+static int sim_status(void) { return fake_pm ? fake_pm - 1 : fps_status(); }
 
 static DWORD sim_get_plan(HKEY r, GUID **g);
 static DWORD sim_plan_ac(HKEY r, const GUID *p, const GUID *sub, const GUID *g, DWORD v);
@@ -52,12 +57,20 @@ static DWORD sim_plan_dc(HKEY r, const GUID *p, const GUID *sub, const GUID *g, 
 #define GetProcAddress sim_gpa
 #define CreateThread sim_thread
 #define CloseHandle sim_close
+#define Sleep sim_sleep
+#define SetTimer sim_timer
+#define KillTimer sim_untimer
+#define fps_status sim_status
 #include "autotdp.c"               /* from -I: src, or an older version to compare with */
 #undef WaitForSingleObject
 #undef WaitForMultipleObjects
 #undef GetProcAddress
 #undef CreateThread
 #undef CloseHandle
+#undef Sleep
+#undef SetTimer
+#undef KillTimer
+#undef fps_status
 
 static HANDLE const fake_thr = (HANDLE)(intptr_t)0x5157;
 
@@ -120,7 +133,7 @@ void wp_park_rounds_up(void) {}
 static int has_profile;
 int cfg_has_profile(const wchar_t *exe) { return has_profile && !lstrcmpiW(exe, L"game.exe"); }
 
-static int cap_cpu, cap_gpu, no_gpu, clk_broken, broken_tries;
+static int cap_cpu, cap_gpu, no_gpu, clk_broken, gpu_broken, broken_tries;
 
 static int cpu_set_max(ph_clk *d, int mhz)
 {
@@ -129,9 +142,20 @@ static int cpu_set_max(ph_clk *d, int mhz)
     cap_cpu = mhz;
     return 0;
 }
-static int cpu_reset(ph_clk *d) { cap_cpu = d->max_mhz; return 0; }
-static int gpu_set_max(ph_clk *d, int mhz) { (void)d; cap_gpu = mhz; return 0; }
-static int gpu_reset(ph_clk *d) { cap_gpu = d->max_mhz; return 0; }
+static int cpu_reset(ph_clk *d)
+{
+    if (clk_broken) return -1;
+    cap_cpu = d->max_mhz;
+    return 0;
+}
+static int gpu_set_max(ph_clk *d, int mhz)
+{
+    (void)d;
+    if (gpu_broken) return -1;
+    cap_gpu = mhz;
+    return 0;
+}
+static int gpu_reset(ph_clk *d) { return gpu_set_max(d, d->max_mhz); }
 
 static ph_clk cpu_clk = { .name = L"CPU", .min_mhz = 400, .max_mhz = 4800, .step_mhz = 100, .set_max = cpu_set_max,
                           .reset = cpu_reset };
@@ -289,8 +313,11 @@ typedef struct {
     int   clobber;              /* Windows rewrites the CPU cap when a power setting changes (CPPC) */
     int   broken_s, broken_len; /* the CPU clock cannot be set */
     int   profile;              /* the game has a saved profile */
-    int   windowed;             /* the game runs in a window */
+    int   windowed;             /* the game runs in a window: SIM_* */
     int   uneven;               /* every so many frames one takes twice the GPU work */
+    float fg;                   /* generated frames: each is shown as two, the first for this part of its time */
+    int   target2_s, target2;   /* the user changes the target */
+    int   refuse;               /* both clocks refuse every change for so many s when the game quits, and again at the stop */
 
     /* its bounds over seconds from..to: power against the best setting for `like` fps (the target, or
        what a limiter allows), the average frame rate against AutoTDP off, the time short of 95 %
@@ -325,6 +352,7 @@ static int hitched, untold;
 /* over from..to, and the first ten seconds after a change */
 static int w_on;
 static double w_frames, w_p, w_f, w_n, w_short, w_gap, w_run, ch_short, w_cap, w_cores;
+static uint64_t refuse_end;
 static uint64_t back_t;             /* the game came back or appeared, and AutoTDP saw it */
 static int seen_ms = -1, was_game;
 
@@ -490,6 +518,17 @@ static void draw_frames(double now)
             if (S->wait_in_cpu) f->cpu = f->ft - 0.3;
             if (S->uneven && sim_nframes % (uint32_t)S->uneven == 0) { f->gpu *= 2; f->ft = fmax(f->ft, f->gpu); }
         }
+        if (S->fg > 0 && !other) {
+            double full = f->ft;
+            sim_frame *g = &sim_frames[++sim_nframes % SIM_FRAMES];
+            f->ft = full * S->fg;
+            *g = (sim_frame){ f->pid, next_f + f->ft, full - f->ft, f->cpu, f->gpu };
+            f->cpu = 0.2;
+            f->gpu = 1.0;
+            next_f += f->ft;
+            f = g;
+            w_frames += w_on;
+        }
         next_f += f->ft;
         sim_nframes++;
         w_frames += w_on;
@@ -508,6 +547,8 @@ static void plant(double dt)
     game_on = (!S->quit_s || tsec < S->quit_s) && !paused && sim_front == APP_GAME;
     if (S->plan_s && tsec >= S->plan_s) plan = 1;
     clk_broken = S->broken_s && tsec >= S->broken_s && tsec < S->broken_s + S->broken_len;
+    if (S->refuse) clk_broken = gpu_broken = (tsec >= S->quit_s && tsec < S->quit_s + S->refuse) || T < refuse_end;
+    if (S->target2_s && tsec >= S->target2_s) ctls[K_FPS].val = S->target2;
     if (S->user_s && tsec >= S->user_s && !rows[0].active) {
         /* as main.c loads a profile: a row AutoTDP holds is left alone */
         rows[0].val = S->user_p;
@@ -539,12 +580,12 @@ static void plant(double dt)
         e_acc = 0;
         bat_t = T;
     }
-    if (clk_broken && tsec > S->broken_s + 16) {     /* by then it has written it again */
+    if (S->broken_s && clk_broken && tsec > S->broken_s + 16) {     /* by then it has written it again */
         wchar_t t[128];
         fmt_status(NULL, 0, t, 128);
         if (!wcsstr(t, L"cannot be set") || st.cpu_mhz) untold++;
     }
-    int is_short = game_on && o->fps < S->target * 0.95;
+    int is_short = game_on && o->fps * (S->fg > 0 ? 2 : 1) < ctls[K_FPS].val * 0.95;
     if (tsec > 60 && game_on && (!changed || tsec > S->change_s + 30)) {
         stat_all += dt;
         if (is_short) stat_short += dt;
@@ -612,6 +653,27 @@ static HANDLE sim_thread(LPSECURITY_ATTRIBUTES a, SIZE_T s, LPTHREAD_START_ROUTI
 {
     (void)a; (void)s; (void)f; (void)p; (void)fl; (void)id;
     return fake_thr;
+}
+
+static void sim_sleep(DWORD ms) { for (DWORD t = 0; t < ms; t += 50) plant(50); }
+
+/* the main window's timer, run by timers() */
+static TIMERPROC timer_f;
+static uint64_t timer_t;
+static UINT_PTR sim_timer(HWND h, UINT_PTR id, UINT ms, TIMERPROC f)
+{
+    (void)h;
+    timer_f = f;
+    timer_t = T + ms;
+    return id;
+}
+static BOOL sim_untimer(HWND h, UINT_PTR id) { (void)h; (void)id; timer_t = 0; return TRUE; }
+static void timers(int ms)
+{
+    for (int t = 0; t < ms; t += 50) {
+        plant(50);
+        if (timer_t && T >= timer_t) timer_f(g_main, WM_TIMER, 1, 0);
+    }
 }
 
 static BOOL sim_close(HANDLE h) { return h == fake_thr ? TRUE : CloseHandle(h); }
@@ -782,6 +844,24 @@ static const scen scens[] = {
       .from = 270, .sht = 0.03f, .over = 0.12f },
     { "every 6th frame takes twice the GPU's time", 0, 9, 16, 14, 4, 60, 60, 2000, 1, 1, 0, 1, 0, 500, 1, .uneven = 6, .from = 60,
       .fmin = 58 },
+    { "6 s of loading at 8 fps about every 2 minutes", GAME45, 900, 1, .load_s = 120, .load_len = 6, .from = 240, .over = 0.16f },
+    { "20 s of loading at 8 fps about every 2 minutes", GAME45, 900, 1, .load_s = 120, .load_len = 20, .from = 240, .over = 0.2f },
+    { "GPU work x4.5 at 300 s, then out of reach", 0, 6, 16, 18, 4, 0, 60, 2000, 1, 1, 300, 4.5f, 0, 600, 0, .from = 300, .off = 0.97f },
+    { "the target goes from 60 to 61 at 300 s", 0, 6, 16, 18, 4, 0, 60, 2000, 1, 1, 0, 1, 0, 600, 1, .target2_s = 300, .target2 = 61,
+      .from = 300, .to = 420, .like = 61, .over = 0.15f },
+    { "the target goes from 60 to 50 at 300 s", 0, 6, 16, 18, 4, 0, 60, 2000, 1, 1, 0, 1, 0, 600, 1, .target2_s = 300, .target2 = 50,
+      .from = 300, .to = 420, .like = 50, .over = 0.15f },
+    { "the target goes from 45 to 60 at 300 s", 0, 6, 16, 18, 4, 0, 45, 2000, 1, 1, 0, 1, 0, 600, 1, .target2_s = 300, .target2 = 60,
+      .from = 300, .to = 420, .like = 60, .over = 0.15f, .gap_s = 2 },
+    { "generated frames, unevenly paced, GPU work x1.4 at 300 s", 1, 6, 12, 18, 4, 0, 120, 2000, 1, 1, 300, 1.4f, 0, 340, 1,
+      .fg = 0.2f, .from = 300, .to = 320, .sht = 0.05f, .gap_s = 1 },
+    { "generated frames, unevenly paced", 1, 6, 12, 18, 4, 0, 120, 2000, 1, 1, 0, 1, 0, 600, 1, .fg = 0.1f, .from = 240, .sht = 0.01f },
+    { "both clocks refuse for 5 s when the game quits and at the stop", 1, 6, 12, 18, 4, 60, 60, 2000, 1, 1, 0, 1, 200, 260, 1,
+      .refuse = 5 },
+    { "a game without a frame, 1080p on a 1200p screen", GAME45, 300, 1, .windowed = SIM_BARS, .from = 200, .over = 0.15f },
+    { "a game without a frame, a line short of its screen", GAME45, 300, 1, .windowed = SIM_LINE, .from = 200, .over = 0.15f },
+    { "a program without a frame, maximized", GAME45, 60, 1, .other_s = 1, .other_len = 59, .other_fps = 60, .other_kind = SIM_WORK, .no_game = 1 },
+    { "a program with a frame as wide as the screen", GAME45, 60, 1, .other_s = 1, .other_len = 59, .other_fps = 60, .other_kind = SIM_WIDE, .no_game = 1 },
 };
 
 static void machine(int hybrid)
@@ -896,9 +976,10 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
     game_on = 1;
     no_gpu = s->no_gpu;
     has_profile = s->profile;
-    clk_broken = broken_tries = 0;
+    clk_broken = gpu_broken = broken_tries = 0;
+    refuse_end = timer_t = 0;
     sim_front = was_game = hitched = untold = 0;
-    sim_apps[APP_GAME].kind = s->windowed ? SIM_WINDOW : SIM_FULL;
+    sim_apps[APP_GAME].kind = s->windowed;
     sim_apps[APP_OTHER].kind = s->other_kind;
     for (int i = 0; i < PH_ARRAY(rows); i++) rows[i].active = 0;
     next_f = (double)T;
@@ -910,8 +991,6 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
     seen_ms = -1;
     simfps_init();
 
-    static int registered;
-    if (!registered) { autotdp_register_ctls(); registered = 1; }
     ctls[K_TARGET].val = 2;
     ctls[K_FPS].val = s->target;
     ctls[K_CORES].val = cores;
@@ -979,6 +1058,20 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
                end_epp, simfps_wakes, s->dur_s);
         ok = 0;
     }
+    if (s->refuse) {
+        /* the drivers refused as the game quit, and do again as AutoTDP is turned off in a game */
+        if (cap_cpu != cpu_clk.max_mhz || cap_gpu != gpu_clk.max_mhz) { printf("    FAIL clock caps left on once the game quit\n"); ok = 0; }
+        dc.cur = 2000; dg.cur = 900;
+        dom_apply(&dc, 1); dom_apply(&dg, 1);
+        clk_broken = gpu_broken = 1;
+        refuse_end = T + (uint64_t)s->refuse * 1000;
+        g_main = (HWND)1;
+        autotdp_stop();
+        if (cap_cpu != 2000 || cap_gpu != 900) { printf("    FAIL the clocks did not refuse\n"); ok = 0; }
+        timers((s->refuse * 3 + 4) * 1000);
+        g_main = NULL;
+        if (timer_t) { printf("    FAIL it still tries to free the clocks\n"); ok = 0; }
+    }
     autotdp_stop();
     ok &= restored_all("after stop");
     if (cap_cpu != cpu_clk.max_mhz || cap_gpu != gpu_clk.max_mhz) {
@@ -1044,6 +1137,54 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
     return ok;
 }
 
+/* the longest lines of the Quick page beside their labels, at 100 % and 150 %: ui.c draws them in
+   Segoe UI 12 px between the pin column and the edge of its 380 px. The font that stands in for it
+   here is as wide within a few percent: 5 % to spare. */
+static int fit(int k)
+{
+    int bad = 0;
+    wchar_t t[128];
+    HDC d = CreateCompatibleDC(NULL);
+    ctls[k].fmt(&ctls[k], 0, t, PH_ARRAY(t));
+    for (int q = 96; q <= 144; q += 48) {
+        SIZE a, b;
+        HFONT f = CreateFontW(-12 * q / 96, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        HGDIOBJ o = SelectObject(d, f);
+        GetTextExtentPoint32W(d, ctls[k].label, lstrlenW(ctls[k].label), &a);
+        GetTextExtentPoint32W(d, t, lstrlenW(t), &b);
+        bad |= b.cx * 105 / 100 > (380 - 16 - 20 - 8 - 16) * q / 96 - a.cx;
+        DeleteObject(SelectObject(d, o));
+    }
+    DeleteDC(d);
+    if (bad) printf("    FAIL too long beside \"%ls\": \"%ls\"\n", ctls[k].label, t);
+    return !bad;
+}
+
+static int texts_fit(void)
+{
+    int ok = 1;
+    static scen none = { .target = 60 };
+    S = &none;
+    machine(1);
+    running = 1;
+    for (int trial = TK_NONE; trial <= TK_EPP; trial++)
+        for (int i = 0; i < 8; i++) {
+            st = (ph_auto_state){ .fps = 188, .target = 188, .cpu_mhz = 5800, .gpu_mhz = i & 1 ? 2800 : 0,
+                                  .bottleneck = i & 2 ? 1 : 2, .power_mw = i & 4 ? 88800 : 188000, .cores = 20, .cores_on = 20,
+                                  .cores_max = 24, .epp = 60, .trial = trial };
+            ok &= fit(K_POWER) & fit(K_STATUS);
+        }
+    for (int i = 0; i < 6; i++) {
+        /* no PresentMon, no service, no game; on and off */
+        running = i & 1;
+        memset(&st, 0, sizeof st);
+        fake_pm = 1 + i / 2;
+        ok &= fit(K_STATUS);
+    }
+    running = fake_pm = 0;
+    return ok;
+}
+
 int main(int argc, char **argv)
 {
     int only = -1, seeds = 1;
@@ -1053,6 +1194,10 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "-t")) in_table = 1;
         else only = atoi(argv[i]);
     }
+    setvbuf(stdout, NULL, _IONBF, 0);
+    S = &scens[0];
+    machine(S->hybrid);
+    autotdp_register_ctls();
     if (in_table) {
         /* for comparing two versions: the numbers of every scenario and seed */
         for (int i = 0; i < PH_ARRAY(scens); i++) {
@@ -1091,8 +1236,13 @@ int main(int argc, char **argv)
         }
         return fails ? 1 : 0;
     }
-    setvbuf(stdout, NULL, _IONBF, 0);
     int fails = 0;
+    if (only < 0) {
+        printf("the texts on the Quick page\n");
+        int ok = texts_fit();
+        printf("  %s\n", ok ? "ok" : "FAILED");
+        fails += !ok;
+    }
     for (int i = 0; i < (int)PH_ARRAY(scens); i++) {
         if (only >= 0 && i != only) continue;
         printf("[%d] %s\n", i, scens[i].name);

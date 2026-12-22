@@ -3,6 +3,7 @@
  * lost.dll  a thread it started ends up at an address with no code, 3 seconds after init
  * early.dll the same on one of Windows' own threads, while init is still running
  * hang.dll  init never returns
+ * clock.dll a CPU clock, plug_max in state.txt, that refuses every change while clk_fail is 1
  * Under any other name it behaves. C:\hw\log.txt says when it is loaded and started. */
 #include "hw.h"
 #include "../../plugins/sdk/phawx_plugin.h"
@@ -30,6 +31,16 @@ static DWORD WINAPI th_early(void *p)
     lost();
     return 0;
 }
+static int PHX_CALL set_max(phx_clock *c, int32_t mhz)
+{
+    unsigned long long v = 0;
+    if (st_get("clk_fail", &v) && v) return PHX_ERROR;
+    st_set("plug_max", mhz);
+    return PHX_OK;
+}
+static int PHX_CALL reset(phx_clock *c) { return set_max(c, 0); }
+static phx_clock clk = {.size = sizeof(phx_clock), .kind = PHX_CLOCK_CPU, .prio = 100, .name = L"Plugin CPU", .min_mhz = 400,
+                        .max_mhz = 5000, .step_mhz = 100, .set_max = set_max, .reset = reset};
 static char f[MAX_PATH];
 BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID p)
 {
@@ -52,5 +63,6 @@ PHX_EXPORT int PHX_CALL phx_plugin_init(const phx_host *h, phx_plugin *self, con
         Sleep(4000);
     }
     if (strstr(f, "hang")) Sleep(INFINITE);
+    if (strstr(f, "clock")) h->add_clock(self, &clk);
     return PHX_OK;
 }
