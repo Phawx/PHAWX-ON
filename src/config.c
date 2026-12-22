@@ -18,8 +18,9 @@ const wchar_t *cfg_dir(void)
 
 /* The profile functions write a file in the PC's code page unless it starts with a
    UTF-16 mark, and a game called ゲーム.exe would become [game:???.exe]. New files get
-   the mark. An older one is converted once, into a new file that then takes its
-   place, so whatever goes wrong the settings are still there. */
+   the mark. An older one, or one an editor saved in another encoding, is converted once,
+   into a new file that then takes its place, so whatever goes wrong the settings are
+   still there. */
 static void to_utf16(void)
 {
     wchar_t tmp[MAX_PATH + 8];
@@ -31,11 +32,15 @@ static void to_utf16(void)
     int ok = a && ReadFile(f, a, n, &w, NULL) && w == n;
     CloseHandle(f);
     if (!ok || (n >= 2 && !memcmp(a, "\xFF\xFE", 2))) { ph_free(a); return; }
-    int u8 = n >= 3 && !memcmp(a, "\xEF\xBB\xBF", 3), len = 0;      /* saved by an editor */
+    int u8 = n >= 3 && !memcmp(a, "\xEF\xBB\xBF", 3), len = 0;
+    int be = n >= 2 && !memcmp(a, "\xFE\xFF", 2);      /* UTF-16 the other way round */
     const char *t = u8 ? a + 3 : a;
     int tn = (int)n - (u8 ? 3 : 0);
     wchar_t *o = ph_alloc(((size_t)n + 1) * sizeof(wchar_t));
-    if (o) {
+    if (o && be) {
+        len = tn = (int)n / 2 - 1;
+        for (int i = 0; i <= tn; i++) o[i] = (wchar_t)((uint8_t)a[2 * i] << 8 | (uint8_t)a[2 * i + 1]);
+    } else if (o) {
         o[0] = 0xFEFF;
         len = tn ? MultiByteToWideChar(u8 ? CP_UTF8 : CP_ACP, 0, t, tn, o + 1, tn) : 0;
     }
