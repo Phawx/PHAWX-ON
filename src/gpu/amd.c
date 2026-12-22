@@ -303,6 +303,7 @@ enum { M_NONE, M_ADLX, M_ADL };
 
 #define MAX_GPUS 4
 #define MAX_KEYS 4
+#define MIN_REAL 300                /* MHz */
 #define CLK_GAP  100
 
 static CRITICAL_SECTION cs;
@@ -336,7 +337,11 @@ static struct {
 static int mode;
 static int have_clk, have_plim;
 static int max_lo, max_hi, min_lo, min_hi, def_min, def_max;
-static int plim_lo, plim_hi, plim_orig, plim_written;
+static int plim_lo, plim_hi, plim_orig, plim_now, plim_written;
+/* the clocks from before the first write, which may be the user's own Adrenalin tuning, and
+   for the ADL route every OD8 setting */
+static int orig_min, orig_max, have_orig;
+static int od8_orig[OD8_COUNT], have_od8;
 static int user_min, user_max, clk_min, clk_max;
 static int app_min = -1, app_max = -1, applied, pmode_set;
 static uint64_t reopen_at;
@@ -354,7 +359,17 @@ enum { C_HDR, C_NAME, C_MHZ, C_LOAD, C_PWR, C_TEMP, C_MAX, C_MIN, C_PLIM,
 
 static ph_ctl ctls[C_N];
 
-static void lk(void) { EnterCriticalSection(&cs); }
+/* The driver may keep tuning across restarts, so this counts in any later run. */
+typedef struct { int clk, mn, mx, plim_set, plim, plim_now; } saved;
+static saved left;                  /* what an ended run left, read once at start */
+
+static void journal(void)
+{
+    saved j = { applied, orig_min, orig_max, plim_written, plim_orig, plim_now };
+    jr_put(JR_ANY, L"RadeonTuning", &j, applied || plim_written ? sizeof j : 0);
+}
+
+static void lk(void) { ph_lock(&cs); }
 static void ulk(void) { LeaveCriticalSection(&cs); }
 
 /* ---------- vendor open/close ---------- */
@@ -385,6 +400,18 @@ static void set_name(const char *s)
 {
     if (!s || !*s || !MultiByteToWideChar(CP_UTF8, 0, s, -1, dev_name, PH_ARRAY(dev_name)))
         lstrcpynW(dev_name, L"AMD Radeon GPU", PH_ARRAY(dev_name));
+}
+
+/* the first open, before anything was written */
+static void clk_orig(int mn, int mx)
+{
+    if (mx > left.mx) left.clk = 0;                 /* a cap of ours is never above it: retuned since */
+    if (!have_orig) {
+        orig_min = left.clk ? left.mn : mn;
+        orig_max = left.clk ? left.mx : mx;
+        have_orig = 1;
+    }
+    if (orig_max > def_max) def_max = orig_max;     /* the user's own overclock is not cut */
 }
 
 static int adlx_open(void)
@@ -430,11 +457,12 @@ static int adlx_open(void)
         if (x.mgt) {
             ADLX_IntRange rmin = { 0 }, rmax = { 0 };
             adlx_int cmin = 0, cmax = 0, dmin = 0, dmax = 0;
+            /* a maximum below MIN_REAL is no clock but an offset (some newer cards): not for these sliders */
             if (x.mgt->pVtbl->GetGPUMinFrequencyRange(x.mgt, &rmin) == ADLX_OK &&
                 x.mgt->pVtbl->GetGPUMaxFrequencyRange(x.mgt, &rmax) == ADLX_OK &&
-                rmax.maxValue > rmax.minValue && rmin.maxValue > rmin.minValue) {
-                x.mgt->pVtbl->GetGPUMinFrequency(x.mgt, &cmin);
-                x.mgt->pVtbl->GetGPUMaxFrequency(x.mgt, &cmax);
+                rmax.maxValue > rmax.minValue && rmin.maxValue > rmin.minValue &&
+                x.mgt->pVtbl->GetGPUMinFrequency(x.mgt, &cmin) == ADLX_OK &&
+                x.mgt->pVtbl->GetGPUMaxFrequency(x.mgt, &cmax) == ADLX_OK && cmax >= MIN_REAL) {
                 if (itf->pVtbl->QueryInterface(itf, L"IADLXManualGraphicsTuning2_1", (void **)&m21) == ADLX_OK && m21) {
                     m21->pVtbl->GetGPUMinFrequencyDefault(m21, &dmin);
                     m21->pVtbl->GetGPUMaxFrequencyDefault(m21, &dmax);
@@ -448,6 +476,7 @@ static int adlx_open(void)
                 min_lo = rmin.minValue; min_hi = rmin.maxValue;
                 if (def_max <= 0 || def_max > max_hi) def_max = max_hi;
                 if (def_min < min_lo || def_min > min_hi) def_min = min_lo;
+                clk_orig(cmin, cmax);
                 have_clk = 1;
             } else {
                 REL(x.mgt);
@@ -467,7 +496,7 @@ static int adlx_open(void)
             x.mpt->pVtbl->GetPowerLimit(x.mpt, &cur) == ADLX_OK) {
             plim_lo = r.minValue;
             plim_hi = r.maxValue;
-            if (!plim_written) plim_orig = cur;
+            if (!plim_written) plim_orig = left.plim_set && cur == left.plim_now ? left.plim : cur;
             have_plim = 1;
         } else {
             REL(x.mpt);
@@ -530,6 +559,24 @@ static int adl_open(void)
     if (found < 0) { adl_close(); return -1; }
     a.idx = found;
 
+    if (!have_od8) {
+        ADLOD8CurrentSetting cur;
+        memset(&cur, 0, sizeof cur);
+        cur.count = OD8_COUNT;
+        if (a.cur(a.ctx, a.idx, &cur) != ADL_OK) { adl_close(); return -1; }
+        memcpy(od8_orig, cur.Od8SettingTable, sizeof od8_orig);
+        have_od8 = 1;
+        if (od8_orig[OD8_GFXCLK_FMAX] > left.mx) left.clk = 0;
+        /* some of it may be ours already: of an ended run, or written through ADLX */
+        if (left.clk || have_orig) {
+            od8_orig[OD8_GFXCLK_FMIN] = od8_orig[OD8_GFXCLK_FREQ1] = have_orig ? orig_min : left.mn;
+            od8_orig[OD8_GFXCLK_FMAX] = od8_orig[OD8_GFXCLK_FREQ3] = have_orig ? orig_max : left.mx;
+            od8_orig[OD8_OPTIMZED_POWER_MODE] = a.init.od8SettingTable[OD8_OPTIMZED_POWER_MODE].defaultValue;
+        }
+        if (plim_written) od8_orig[OD8_POWER_PERCENTAGE] = plim_orig;
+        else if (left.plim_set && od8_orig[OD8_POWER_PERCENTAGE] == left.plim_now) od8_orig[OD8_POWER_PERCENTAGE] = left.plim;
+    }
+
     ADLOD8SingleInitSetting *fx = &a.init.od8SettingTable[OD8_GFXCLK_FMAX];
     ADLOD8SingleInitSetting *fn = &a.init.od8SettingTable[OD8_GFXCLK_FMIN];
     if ((a.caps & (ADL_OD8_GFXCLK_LIMITS | ADL_OD8_GFXCLK_CURVE)) && fx->maxValue > fx->minValue) {
@@ -539,13 +586,14 @@ static int adl_open(void)
         def_min = fn->defaultValue > 0 ? fn->defaultValue : min_lo;
         def_max = PH_CLAMP(def_max, max_lo, max_hi);
         def_min = PH_CLAMP(def_min, min_lo, min_hi);
+        clk_orig(od8_orig[OD8_GFXCLK_FMIN], od8_orig[OD8_GFXCLK_FMAX]);
         have_clk = 1;
     }
     ADLOD8SingleInitSetting *pp = &a.init.od8SettingTable[OD8_POWER_PERCENTAGE];
     if (!have_plim && (a.caps & ADL_OD8_POWER_LIMIT) && pp->maxValue > pp->minValue) {
         plim_lo = pp->minValue;
         plim_hi = pp->maxValue;
-        if (!plim_written) plim_orig = pp->defaultValue;
+        if (!plim_written) plim_orig = od8_orig[OD8_POWER_PERCENTAGE];
         have_plim = 1;
     }
     return 0;
@@ -553,6 +601,7 @@ static int adl_open(void)
 
 static void vendor_close(void)
 {
+    if (ph_restoring()) return;     /* the thread that crashed may be inside one of them */
     adlx_close();
     adl_close();
     mode = M_NONE;
@@ -574,6 +623,7 @@ static int vendor_open(void)
 static int use_adl(void) { return a.ctx != NULL; }
 
 /* ---------- OD8 ---------- */
+/* reset: the setting from before the first write, as the driver's own default where it was that */
 static int od8_write(const int *ids, const int *vals, int n, int reset)
 {
     ADLOD8CurrentSetting cur;
@@ -587,9 +637,9 @@ static int od8_write(const int *ids, const int *vals, int n, int reset)
     for (int k = 0; k < n; k++) {
         int id = ids[k];
         if (id < 0 || id >= OD8_COUNT) continue;
-        s.od8SettingTable[id].value = reset ? a.init.od8SettingTable[id].defaultValue : vals[k];
+        s.od8SettingTable[id].value = reset ? od8_orig[id] : vals[k];
         s.od8SettingTable[id].requested = 1;
-        s.od8SettingTable[id].reset = reset;
+        s.od8SettingTable[id].reset = reset && od8_orig[id] == a.init.od8SettingTable[id].defaultValue;
     }
     return a.set(a.ctx, a.idx, &s, &cur) == ADL_OK ? 0 : -1;
 }
@@ -667,21 +717,29 @@ static int apply_clk(void)
     mn = clk_min > 0 ? clk_min : user_min;
     if (!mx && !mn) {
         if (!applied) return 0;
-        if (hw_clocks(def_min, def_max, 1)) return -1;
+        if (hw_clocks(orig_min, orig_max, 1)) return -1;
         applied = 0;
-        app_min = def_min;
-        app_max = def_max;
+        app_min = orig_min;
+        app_max = orig_max;
+        journal();
         return 0;
     }
-    if (!mx) mx = def_max;
+    if (!mx) mx = orig_max;
     mx = PH_CLAMP(mx, max_lo, def_max);
-    if (!mn) mn = def_min;
+    if (!mn) mn = orig_min;
     if (mn > mx - CLK_GAP) mn = mx - CLK_GAP;
     mn = PH_CLAMP(mn, min_lo, min_hi);
     if (mn > mx) mn = min_lo;
     if (applied && mn == app_min && mx == app_max) return 0;
-    if (hw_clocks(mn, mx, 0)) { app_min = app_max = -1; return -1; }
+    int was = applied;
     applied = 1;
+    if (!was) journal();
+    if (hw_clocks(mn, mx, 0)) {
+        app_min = app_max = -1;
+        applied = was;
+        if (!was) journal();
+        return -1;
+    }
     app_min = mn;
     app_max = mx;
     return 0;
@@ -767,15 +825,33 @@ static int set_clk(ph_ctl *c, int32_t v)
 static int set_plim(ph_ctl *c, int32_t v)
 {
     lk();
+    int was = plim_written, now = plim_now;
+    plim_written = 1;
+    plim_now = v;
+    journal();
     int r = hw_plim(v, 0);
-    if (!r) plim_written = 1;
+    if (r) {
+        plim_written = was;
+        plim_now = now;
+        journal();
+    }
     ulk();
     return r;
 }
 
+static void plim_back(void)
+{
+    if (!plim_written || hw_plim(plim_orig, 1)) return;
+    plim_written = 0;
+    journal();
+}
+
+static void amd_tick(void);
+static void release_hw(ph_ctl *c) { amd_tick(); }
+
 /* ---------- Radeon driver settings ---------- */
 enum { RS_CHILL, RS_CHILLMIN, RS_CHILLMAX, RS_FRTC, RS_FRTCFPS, RS_ANTILAG, RS_BOOST, RS_BOOSTRES,
-       RS_RSR, RS_RIS, RS_SHARP, RS_AFMF };
+       RS_RSR, RS_RIS, RS_SHARP, RS_AFMF, RS_FRTINIT, RS_N };
 
 static const wchar_t *const rs_val[] = {
     [RS_CHILL] = L"KMD_ChillEnabled", [RS_CHILLMIN] = L"KMD_ChillMinFps", [RS_CHILLMAX] = L"KMD_ChillMaxFps",
@@ -783,7 +859,7 @@ static const wchar_t *const rs_val[] = {
     [RS_ANTILAG] = L"KMD_DeLagEnabled", [RS_BOOST] = L"KMD_RadeonBoostEnabled",
     [RS_BOOSTRES] = L"KMD_RadeonBoostMinResolution", [RS_RSR] = L"Gmx_RSREnabled",
     [RS_RIS] = L"KMD_USUEnable", [RS_SHARP] = L"KMD_USUSharpeningDegree",
-    [RS_AFMF] = L"DrvFrameGenEnabled",
+    [RS_AFMF] = L"DrvFrameGenEnabled", [RS_FRTINIT] = L"KMD_FRTCInitialStatus",
 };
 
 /* the values are DWORDs, except AFMF's: REG_BINARY, 4 bytes little-endian 0 / 1 */
@@ -793,12 +869,6 @@ static int rs_read(const wchar_t *key, int id, DWORD *d)
     DWORD sz = sizeof *d;
     *d = 0;
     return RegGetValueW(HKEY_LOCAL_MACHINE, key, rs_val[id], RRF_RT_REG_BINARY, NULL, d, &sz) == ERROR_SUCCESS ? 0 : -1;
-}
-
-static int rs_write(const wchar_t *key, int id, DWORD d)
-{
-    if (id != RS_AFMF) return reg_set_dword(HKEY_LOCAL_MACHINE, key, rs_val[id], d);
-    return reg_set_bin(HKEY_LOCAL_MACHINE, key, rs_val[id], &d, sizeof d);
 }
 
 static const int boost_res[] = { 50, 67, 84 };
@@ -834,6 +904,14 @@ static int32_t rs_decode(int id, DWORD d)
     case RS_CHILL: case RS_FRTC: case RS_ANTILAG: case RS_BOOST: case RS_RIS: case RS_AFMF: return d ? 1 : 0;
     default: return (int32_t)d;
     }
+}
+
+/* the driver may write a setting in its own way once ADLX has it */
+static int rs_same(int id, DWORD a, DWORD b) { return rs_decode(id, a) == rs_decode(id, b); }
+
+static ph_rv rs_rv(const wchar_t *key, int id)
+{
+    return (ph_rv){ HKEY_LOCAL_MACHINE, key, rs_val[id], id == RS_AFMF, id, rs_same };
 }
 
 static int clamp_range(const ADLX_IntRange *r, int v)
@@ -957,19 +1035,55 @@ static int rs_set(ph_ctl *c, int32_t v)
     DWORD d = rs_encode(c->arg, v);
     for (int i = 0; i < nkeys; i++) {
         DWORD old;
+        ph_rv r = rs_rv(keys[i], c->arg), r1 = rs_rv(keys[i], RS_FRTINIT);
         int same = rs_read(keys[i], c->arg, &old) == 0 && old == d;
-        if (same || rs_write(keys[i], c->arg, d) == 0) {
-            n++;
-            if (!same && c->arg == RS_FRTC && v)
-                reg_set_dword(HKEY_LOCAL_MACHINE, keys[i], L"KMD_FRTCInitialStatus", 1);
-            if (!same) restart_pending = 1;
-        }
+        if (rv_set(&r, d)) continue;
+        n++;
+        if (same) continue;
+        if (c->arg == RS_FRTC && v) rv_set(&r1, 1);
+        restart_pending = 1;
     }
     lk();
     int live = rs_live(c->arg, v);
     ulk();
     if (live) restart_pending = 0;
     return n || live ? 0 : -1;
+}
+
+/* The driver's setting from before the first change: 1 = it was changed, *was what it is again,
+   -1 = failed. The driver is told separately, because that call may hang after a crash. */
+static int rs_back(int id, DWORD *was)
+{
+    int n = 0;
+    for (int i = 0; i < nkeys; i++) {
+        ph_rv r = rs_rv(keys[i], id), r1 = rs_rv(keys[i], RS_FRTINIT);
+        if (id == RS_FRTC) rv_back(&r1, NULL);
+        DWORD w;
+        int k = rv_back(&r, &w);
+        if (k < 0) return -1;
+        if (k && !n++) *was = w;
+    }
+    if (n) restart_pending = 1;
+    return n > 0;
+}
+
+/* a setting that was not there is off; one that is a number then does not matter */
+static void rs_back_live(int id, DWORD was)
+{
+    int number = id == RS_CHILLMIN || id == RS_CHILLMAX || id == RS_FRTCFPS || id == RS_BOOSTRES || id == RS_SHARP;
+    if (was == RV_NONE && number) return;
+    if (rs_live(id, was == RV_NONE ? 0 : rs_decode(id, was))) restart_pending = 0;
+}
+
+static void rs_release(ph_ctl *c)
+{
+    DWORD was;
+    int k = rs_back(c->arg, &was);
+    if (k < 0) c->flags |= CF_KEPT;
+    if (k <= 0) return;
+    lk();
+    rs_back_live(c->arg, was);
+    ulk();
 }
 
 static const GUID guid_display = { 0x4d36e968, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
@@ -1021,6 +1135,7 @@ static void fmt_restart(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 /* ---------- controls ---------- */
 #define GF (CF_OPTIONAL | CF_PROFILE)
 #define RF (CF_OPTIONAL | CF_PROFILE)
+#define RS_FN .get = rs_get, .set = rs_set, .release = rs_release
 
 static ph_ctl ctls[C_N] = {
     [C_HDR] = { .label = L"AMD Radeon GPU", .type = CT_HEADER, .page = PG_GPU, .order = 100 },
@@ -1030,44 +1145,45 @@ static ph_ctl ctls[C_N] = {
     [C_PWR] = { .label = L"GPU power", .type = CT_INFO, .page = PG_GPU, .get = get_mw, .fmt = fmt_watts_mw, .order = 104 },
     [C_TEMP] = { .label = L"GPU temperature", .type = CT_INFO, .page = PG_GPU, .get = get_temp, .fmt = fmt_temp, .order = 105 },
     [C_MAX] = { .key = "amdgpu.maxclk", .label = L"Max GPU clock", .type = CT_SLIDER, .page = PG_GPU,
-                .flags = GF | CF_AUTOTDP, .step = 25, .unit = L"MHz", .set = set_clk, .fmt = fmt_mhz,
-                .arg = 1, .order = 106 },
+                .flags = GF | CF_AUTOTDP, .step = 25, .unit = L"MHz", .set = set_clk,
+                .release = release_hw, .fmt = fmt_mhz, .arg = 1, .order = 106 },
     [C_MIN] = { .key = "amdgpu.minclk", .label = L"Min GPU clock", .type = CT_SLIDER, .page = PG_GPU,
                 .flags = GF | CF_AUTOTDP | CF_ADVANCED, .step = 25, .unit = L"MHz", .set = set_clk,
-                .fmt = fmt_mhz, .arg = 0, .order = 107 },
+                .release = release_hw, .fmt = fmt_mhz, .arg = 0, .order = 107 },
     [C_PLIM] = { .key = "amdgpu.power", .label = L"GPU power limit", .type = CT_SLIDER, .page = PG_GPU,
-                 .flags = GF | CF_SIGNED, .step = 1, .unit = L"%", .set = set_plim, .fmt = fmt_plim, .order = 108 },
+                 .flags = GF | CF_SIGNED, .step = 1, .unit = L"%", .set = set_plim,
+                 .release = release_hw, .fmt = fmt_plim, .order = 108 },
 
     [C_RHDR] = { .label = L"Radeon settings", .type = CT_HEADER, .page = PG_GPU, .order = 150 },
     [C_CHILL] = { .key = "radeon.chill", .label = L"Radeon Chill", .type = CT_TOGGLE, .page = PG_GPU,
-                  .flags = RF, .get = rs_get, .set = rs_set, .fmt = fmt_onoff, .arg = RS_CHILL, .order = 151 },
+                  .flags = RF, RS_FN, .fmt = fmt_onoff, .arg = RS_CHILL, .order = 151 },
     [C_CHILLMIN] = { .key = "radeon.chillmin", .label = L"Chill min FPS", .type = CT_SLIDER, .page = PG_GPU,
                      .flags = RF, .min = 30, .max = 300, .step = 1, .def = 30, .unit = L"FPS",
-                     .get = rs_get, .set = rs_set, .arg = RS_CHILLMIN, .order = 152 },
+                     RS_FN, .arg = RS_CHILLMIN, .order = 152 },
     [C_CHILLMAX] = { .key = "radeon.chillmax", .label = L"Chill max FPS", .type = CT_SLIDER, .page = PG_GPU,
                      .flags = RF, .min = 30, .max = 300, .step = 1, .def = 60, .unit = L"FPS",
-                     .get = rs_get, .set = rs_set, .arg = RS_CHILLMAX, .order = 153 },
+                     RS_FN, .arg = RS_CHILLMAX, .order = 153 },
     [C_FRTC] = { .key = "radeon.frtc", .label = L"Frame rate target", .type = CT_TOGGLE, .page = PG_GPU,
-                 .flags = RF, .get = rs_get, .set = rs_set, .fmt = fmt_onoff, .arg = RS_FRTC, .order = 154 },
+                 .flags = RF, RS_FN, .fmt = fmt_onoff, .arg = RS_FRTC, .order = 154 },
     [C_FRTCFPS] = { .key = "radeon.frtcfps", .label = L"Target FPS", .type = CT_SLIDER, .page = PG_GPU,
                     .flags = RF, .min = 30, .max = 300, .step = 1, .def = 60, .unit = L"FPS",
-                    .get = rs_get, .set = rs_set, .arg = RS_FRTCFPS, .order = 155 },
+                    RS_FN, .arg = RS_FRTCFPS, .order = 155 },
     [C_ANTILAG] = { .key = "radeon.antilag", .label = L"Radeon Anti-Lag", .type = CT_TOGGLE, .page = PG_GPU,
-                    .flags = RF, .get = rs_get, .set = rs_set, .fmt = fmt_onoff, .arg = RS_ANTILAG, .order = 156 },
+                    .flags = RF, RS_FN, .fmt = fmt_onoff, .arg = RS_ANTILAG, .order = 156 },
     [C_BOOST] = { .key = "radeon.boost", .label = L"Radeon Boost", .type = CT_TOGGLE, .page = PG_GPU,
-                  .flags = RF, .get = rs_get, .set = rs_set, .fmt = fmt_onoff, .arg = RS_BOOST, .order = 157 },
+                  .flags = RF, RS_FN, .fmt = fmt_onoff, .arg = RS_BOOST, .order = 157 },
     [C_BOOSTRES] = { .key = "radeon.boostres", .label = L"Boost min resolution", .type = CT_CHOICE, .page = PG_GPU,
                      .flags = RF | CF_ADVANCED, .choices = boost_choices, .def = 0,
-                     .get = rs_get, .set = rs_set, .arg = RS_BOOSTRES, .order = 158 },
+                     RS_FN, .arg = RS_BOOSTRES, .order = 158 },
     [C_RSR] = { .key = "radeon.rsr", .label = L"Radeon Super Resolution", .type = CT_TOGGLE, .page = PG_GPU,
-                .flags = RF, .get = rs_get, .set = rs_set, .fmt = fmt_onoff, .arg = RS_RSR, .order = 159 },
+                .flags = RF, RS_FN, .fmt = fmt_onoff, .arg = RS_RSR, .order = 159 },
     [C_RIS] = { .key = "radeon.ris", .label = L"Image Sharpening", .type = CT_TOGGLE, .page = PG_GPU,
-                .flags = RF, .get = rs_get, .set = rs_set, .fmt = fmt_onoff, .arg = RS_RIS, .order = 160 },
+                .flags = RF, RS_FN, .fmt = fmt_onoff, .arg = RS_RIS, .order = 160 },
     [C_SHARP] = { .key = "radeon.sharpness", .label = L"Sharpness", .type = CT_SLIDER, .page = PG_GPU,
                   .flags = RF | CF_ADVANCED, .min = 10, .max = 100, .step = 10, .def = 50, .unit = L"%",
-                  .get = rs_get, .set = rs_set, .fmt = fmt_pct, .arg = RS_SHARP, .order = 161 },
+                  RS_FN, .fmt = fmt_pct, .arg = RS_SHARP, .order = 161 },
     [C_AFMF] = { .key = "radeon.afmf", .label = L"AMD Fluid Motion Frames", .type = CT_TOGGLE, .page = PG_GPU,
-                 .flags = RF, .get = rs_get, .set = rs_set, .fmt = fmt_onoff, .arg = RS_AFMF, .order = 162 },
+                 .flags = RF, RS_FN, .fmt = fmt_onoff, .arg = RS_AFMF, .order = 162 },
     [C_RESTART] = { .key = "radeon.restart", .label = L"Restart GPU driver", .type = CT_ACTION, .page = PG_GPU,
                     .flags = CF_NOSAVE | CF_DANGER | CF_ADVANCED, .set = act_restart, .fmt = fmt_restart, .order = 163 },
 };
@@ -1141,7 +1257,11 @@ static int amd_init(void)
 {
     if (!cs_ok) { InitializeCriticalSection(&cs); cs_ok = 1; }
     lstrcpynW(dev_name, L"AMD Radeon GPU", PH_ARRAY(dev_name));
+    if (jr_get(JR_ANY, L"RadeonTuning", &left, sizeof left) != sizeof left) memset(&left, 0, sizeof left);
     vendor_open();
+    if (left.clk && have_clk) { applied = pmode_set = 1; apply_clk(); }
+    if (left.plim_set && have_plim && plim_orig == left.plim) { plim_written = 1; plim_back(); }
+    if (have_clk || have_plim) journal();
 
     int dgpu = (mode == M_ADLX && x.dgpu) || use_adl();
     if (!dgpu) {
@@ -1150,10 +1270,10 @@ static int amd_init(void)
         if (have_clk) {
             ctls[C_MAX].min = max_lo;
             ctls[C_MAX].max = def_max;
-            ctls[C_MAX].def = def_max;
+            ctls[C_MAX].def = orig_max;
             ctls[C_MIN].min = min_lo;
             ctls[C_MIN].max = PH_CLAMP(def_max - CLK_GAP, min_lo, min_hi);
-            ctls[C_MIN].def = PH_CLAMP(def_min, ctls[C_MIN].min, ctls[C_MIN].max);
+            ctls[C_MIN].def = PH_CLAMP(orig_min, ctls[C_MIN].min, ctls[C_MIN].max);
             clk.min_mhz = max_lo;
             clk.max_mhz = def_max;
             ph_register_gpu_clk(&clk);
@@ -1177,6 +1297,10 @@ static int amd_init(void)
     if (!nkeys)
         for (int i = C_RHDR; i < C_N; i++) ctls[i].flags |= CF_HIDDEN;
     else {
+        for (int i = 0; i < RS_FRTINIT; i++) {              /* left by a run that was ended */
+            DWORD was;
+            if (rs_back(i, &was) > 0) rs_back_live(i, was);
+        }
         /* AFMF needs an RDNA 2 or newer GPU: shown where the driver keeps the value or ADLX says it is supported */
         int32_t v;
         if (rs_get(&ctls[C_AFMF], &v) && !(mode == M_ADLX && x.s3d && afmf_live(-1))) ctls[C_AFMF].flags |= CF_HIDDEN;
@@ -1188,10 +1312,14 @@ static int amd_init(void)
 static void amd_shutdown(void)
 {
     if (!cs_ok) return;
+    DWORD was[RS_N];
+    int hit[RS_N];
+    for (int i = 0; i < RS_FRTINIT; i++) hit[i] = rs_back(i, &was[i]);
     lk();
     user_min = user_max = clk_min = clk_max = 0;
     if (applied) apply_clk();
-    if (plim_written && hw_plim(plim_orig, 1) == 0) plim_written = 0;
+    plim_back();
+    for (int i = 0; i < RS_FRTINIT; i++) if (hit[i] > 0) rs_back_live(i, was[i]);
     vendor_close();
     ulk();
 }
@@ -1219,7 +1347,7 @@ static void amd_tick(void)
     if (user_max && !ctls[C_MAX].active) { user_max = 0; changed = 1; }
     if (user_min && !ctls[C_MIN].active) { user_min = 0; changed = 1; }
     if (changed) apply_clk();
-    if (plim_written && !ctls[C_PLIM].active && hw_plim(plim_orig, 1) == 0) plim_written = 0;
+    if (!ctls[C_PLIM].active) plim_back();
     ulk();
 }
 
