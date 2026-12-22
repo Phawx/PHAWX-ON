@@ -494,7 +494,7 @@ static ph_ctl app_ctls[] = {
       .sub = sub_autostart, .flags = CF_NOSAVE, .order = 2 },
     { .key = "app.advanced", .label = L"Show advanced options", .type = CT_TOGGLE, .page = PG_SETTINGS, .set = set_adv, .order = 3 },
     { .key = "app.stepkeys", .label = L"TDP and GPU hotkeys", .type = CT_TOGGLE, .page = PG_SETTINGS, .def = 1,
-      .set = set_stepkeys, .sub = sub_stepkeys, .order = 5 },
+      .set = set_stepkeys, .sub = sub_stepkeys, .order = 7 },
     { .key = "app.uiscale", .label = L"UI scale", .type = CT_SLIDER, .page = PG_SETTINGS, .min = 75, .max = 200, .step = 5,
       .def = 100, .unit = L"%", .fmt = fmt_pct, .set = set_uiscale, .order = 4 },
     { .key = NULL, .label = L"Profiles", .type = CT_HEADER, .page = PG_SETTINGS, .order = 10 },
@@ -562,6 +562,7 @@ static void app_cleanup(void)
         KillTimer(m, TM_CHECK);
         UnregisterHotKey(m, HK_MENU);
         for (int i = HK_TDP_UP; i <= HK_GPU_DN; i++) UnregisterHotKey(m, i);
+        hotkeys_stop();
     }
     if (fg_hook) { UnhookWinEvent(fg_hook); fg_hook = NULL; }
     game_track(0);
@@ -571,6 +572,7 @@ static void app_cleanup(void)
     fps_stop();
     input_shutdown();
     app_save();
+    hwinfo_off();
     if (!InterlockedExchange(&hw_restored, 1)) {
         ph_backends_shutdown();
         drv_close();
@@ -665,6 +667,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         if (testclk_open()) return 0;
         if (w == HK_MENU) ui_toggle();
         else if (w >= HK_TDP_UP && w <= HK_GPU_DN) step_hotkey((int)w);
+        else if (w >= HK_USER) hotkeys_fire((int)w);
         return 0;
     case WM_INPUT: input_on_rawinput(h, l); return DefWindowProcW(h, m, w, l);
     case WM_INPUT_DEVICE_CHANGE: input_on_devchange(); return 0;
@@ -678,6 +681,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         else if (w == TM_TRAY) { KillTimer(h, TM_TRAY); tray_add(); }
         else if (w == TM_PROFILE) { KillTimer(h, TM_PROFILE); profile_check(); }
         else if (w == TM_FANS) fans_tick();
+        else if (w == TM_HOTKEY) hotkeys_tick();
+        else if (w == TM_HWINFO) hwinfo_tick();
         else if (w == TM_CHECK) { KillTimer(h, TM_CHECK); ph_backends_tick(); }
         else input_on_timer();
         return 0;
@@ -841,6 +846,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     autotdp_register_ctls();
     testclk_register_ctls();
     ph_register_ctls(app_ctls, PH_ARRAY(app_ctls));
+    hotkeys_register_ctls();
     if (tdp_needs_driver()) ph_register_ctl(&need_driver);
     if (!ph_exe_safe() && ph_exe_fixable()) ph_register_ctl(&secure_row);
     cfg_load();
@@ -879,6 +885,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     if (menu_taken) ph_log("hotkey Ctrl+Alt+P is taken (%lu)", GetLastError());
     ph_ctl *sk = ph_ctl_find("app.stepkeys");
     stepkeys_register(sk ? sk->val : 1);
+    hotkeys_start();
     fg_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, NULL, fg_proc, 0, 0,
                               WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     SetTimer(g_main, TM_PROFILE, 1500, NULL);       /* a game may be in front already */

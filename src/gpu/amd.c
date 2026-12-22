@@ -1273,6 +1273,21 @@ static ph_ctl ctls[C_N] = {
                     .flags = CF_NOSAVE | CF_DANGER | CF_ADVANCED, .set = act_restart, .fmt = fmt_restart, .order = 163 },
 };
 
+/* ---------- for gpu/amd_display.c ---------- */
+/* ADLX, locked until radeon_end; -1 without it */
+int radeon_begin(void **sys, void ***gpus, int *n)
+{
+    if (!cs_ok) return -1;
+    lk();
+    ensure_open();
+    if (!x.sys) { ulk(); return -1; }
+    *sys = x.sys;
+    *gpus = (void **)x.gpu;
+    *n = x.ngpu;
+    return 0;
+}
+void radeon_end(void) { ulk(); }
+
 /* ---------- clock domain ---------- */
 static int clk_set_max(ph_clk *d, int mhz)
 {
@@ -1397,6 +1412,7 @@ static int amd_init(void)
         uv.deepest = -(PH_CLAMP(volt_orig - volt_lo, 0, 200) / 5 * 5);
         uv_register(&uv);
     }
+    radeon_display_init();
     int m, p;
     if (igpu_read(&m, &p) == 0) ph_set_igpu_reader(igpu_read);
     return 0;
@@ -1406,6 +1422,7 @@ static void amd_shutdown(void)
 {
     if (!cs_ok) return;
     ph_set_igpu_reader(NULL);
+    radeon_display_shutdown();
     if (uv.now) uv_put(&uv, 0);
     DWORD was[RS_N];
     int hit[RS_N];

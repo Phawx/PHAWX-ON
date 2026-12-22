@@ -1,7 +1,7 @@
 #include "phawx.h"
 
 extern ph_backend bk_drv, bk_intel, bk_inteltune, bk_amd, bk_winpower, bk_nvidia, bk_amdgpu,
-    bk_intelgpu, bk_display, bk_tweaks, bk_devices, bk_hwinfo;
+    bk_intelgpu, bk_display, bk_tweaks, bk_wake, bk_devices, bk_hwinfo;
 
 ph_backend *const ph_backends[] = {
     &bk_drv,
@@ -14,6 +14,7 @@ ph_backend *const ph_backends[] = {
     &bk_intelgpu,
     &bk_display,
     &bk_tweaks,
+    &bk_wake,
     &bk_devices,
     &bk_plugins,    /* plugins may look at what the built-ins registered */
     &bk_hwinfo,     /* last: its table shows the sensors everyone else registered */

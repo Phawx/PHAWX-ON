@@ -129,6 +129,10 @@ int rv_back(const ph_rv *r, DWORD *was) { (void)r; (void)was; return 0; }
 int ph_restoring(void) { return 0; }
 void ph_set_igpu_reader(int (*fn)(int *mhz, int *pct)) { (void)fn; }
 void uv_register(ph_uv *u) { (void)u; }
+void radeon_display_init(void) {}
+void intel_display_init(HMODULE l, void *const *g, int n) { (void)l; (void)g; (void)n; }
+void intel_display_shutdown(void) {}
+void radeon_display_shutdown(void) {}
 int uv_put(ph_uv *u, int v) { (void)u; (void)v; return -1; }
 void ph_lock(CRITICAL_SECTION *c) { EnterCriticalSection(c); }
 int ph_exe_dir(wchar_t *o, int n) { (void)o; (void)n; return -1; }

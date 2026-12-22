@@ -93,11 +93,21 @@ $(TCT): tests/testclk_test.c src/testclk.c src/phawx.h
 	$(CC) -O1 -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type \
 		-DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc -o $@ $< -luser32 -lgdi32
 
+# the Radeon and Intel display settings on made-up drivers (tests/display_test.c)
+DPT = build/display_test.exe
+$(DPT): tests/display_test.c src/gpu/amd_display.c src/gpu/intel_display.c src/phawx.h
+	@mkdir -p build
+	$(CC) -O1 -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type \
+		-DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc -c -o build/dpt.o src/gpu/intel_display.c -DWIN32_LEAN_AND_MEAN -include windows.h -DGetProcAddress=fake_proc
+	$(CC) -O1 -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type \
+		-DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc -o $@ $< src/gpu/amd_display.c build/dpt.o -luser32 -lgdi32
+
 WINERUN = $(if $(filter Windows_NT,$(OS)),,WINEDEBUG=-all wine )
-sim: $(SIM) $(GPT) $(TCT)
+sim: $(SIM) $(GPT) $(TCT) $(DPT)
 	$(WINERUN)$(SIM) $(SIM_ARGS)
 	$(WINERUN)$(GPT)
 	$(WINERUN)$(TCT)
+	$(WINERUN)$(DPT)
 
 # the overlay's logic and the HID gamepads, with the real code on Windows' own functions
 UITEST = build/test/ui_test.exe build/test/input_test.exe

@@ -14,7 +14,9 @@ static struct {
           {0xea062031, 0x29, 100, 100}, {0x0cc5b647, 0x83, 10, 10}, {0x0cc5b647, 0x84, 10, 10},
           {0x75b0ae3f, 0, 0, 0},        {0x75b0ae3f, 1, 0, 0},      {0xbc5038f7, 0xec, 100, 100},
           {0x893dee8e, 0x4c, 5, 5},     {0xbe337238, 0xc7, 2, 2},   {0x93b8b6dc, 0x5d, 5, 5},
-          {0xbae08b81, 0x4b, 5, 5}};
+          {0xbae08b81, 0x4b, 5, 5},     {0x9d7815a6, 0x64, 0, 10800}, {0xbd3b718a, 0x6d, 1, 0},
+          {0x9fe527be, 0x90, 0, 5},     {0xf15576e8, 0xd9, 1, 1},   {0xee12f906, 0xf5, 1, 2},
+          {0xd639518a, 0x09, 200, 100}, {0xfc95af4d, 0x0e, 15, 50}};
 static int bat(void)
 {
     unsigned long long v = 0;
@@ -82,9 +84,48 @@ X BOOLEAN WINAPI GetPwrCapabilities(void *p)
     {
         SYSTEM_POWER_CAPABILITIES *q = p;
         q->spare2[2] = 1;
+        q->LidPresent = 1;
     }
     return TRUE;
 }
+/* four devices; "wake_<n> 1" = it may wake the PC, as the first two do at the start */
+static const wchar_t *const wk[] = {L"HID Keyboard Device", L"Realtek 2.5GbE", L"USB Root Hub", L"Mouse"};
+static unsigned long long wk_on(int i)
+{
+    char k[16];
+    unsigned long long v = i < 2;
+    sprintf(k, "wake_%d", i);
+    st_get(k, &v);
+    return v;
+}
+X BOOLEAN WINAPI DevicePowerOpen(ULONG d) { return TRUE; }
+X BOOLEAN WINAPI DevicePowerClose(void) { return TRUE; }
+X BOOLEAN WINAPI DevicePowerEnumDevices(ULONG n, ULONG interp, ULONG q, PBYTE b, PULONG sz)
+{
+    for (int i = 0; i < 4; i++) {
+        if ((interp & 0x08000000) && !wk_on(i)) continue;
+        if (n--) continue;
+        lstrcpyW((wchar_t *)b, wk[i]);
+        return TRUE;
+    }
+    SetLastError(ERROR_NO_MORE_ITEMS);
+    return FALSE;
+}
+X DWORD WINAPI DevicePowerSetDeviceState(LPCWSTR name, ULONG f, void *d)
+{
+    for (int i = 0; i < 4; i++)
+        if (!lstrcmpW(name, wk[i])) {
+            char k[16];
+            sprintf(k, "wake_%d", i);
+            st_set(k, f == 1);
+            hlog("WAKE %s = %d", k, f == 1);
+            return 0;
+        }
+    return 2;
+}
+X DWORD WINAPI PowerSettingRegisterNotification(const GUID *g, DWORD fl, HANDLE h, void **o) { *o = (void *)1; return 0; }
+X DWORD WINAPI PowerSettingUnregisterNotification(void *h) { return 0; }
+X BOOLEAN WINAPI SetSuspendState(BOOLEAN a, BOOLEAN b, BOOLEAN c) { hlog("SLEEP %d", a); return TRUE; }
 /* power mode ("overlay"), one per power source as Microsoft's page describes; 0 balanced 1 best efficiency 2 best
  * performance */
 X DWORD WINAPI PowerSetActiveOverlayScheme(GUID g)

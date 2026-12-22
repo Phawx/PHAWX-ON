@@ -1,7 +1,7 @@
 # Test clocks on the running program: it asks, covers the screen, and leaves nothing behind
 intel || return 0
 stay_up
-testclk() { ctl toggle; sleep 1; ctl nav 7; sleep 0.3; for i in $(seq 9); do ctl nav 1; done; ctl nav 4; sleep 0.5; }   # to its row on the CPU page, and press it
+testclk() { ctl toggle; sleep 1; ctl nav 7; sleep 0.3; for i in $(seq 12); do ctl nav 1; done; ctl nav 4; sleep 0.5; }   # to its row on the CPU page, and press it
 log() { grep -c "$1" "$APP/phawx.log"; }
 echo "Test clocks, stopped by the gamepad's B"
 set_hw tune 1; ini "[global]" "app.migrated=1" "app.advanced=1" "cpu.tdp=9000"

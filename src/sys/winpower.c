@@ -37,6 +37,19 @@ DG(G_LATUNPARK,      0x616cdaa5, 0x695e, 0x4545, 0x97, 0xad, 0x97, 0xdc, 0x2d, 0
 DG(G_LATUNPARK1,     0x616cdaa5, 0x695e, 0x4545, 0x97, 0xad, 0x97, 0xdc, 0x2d, 0x1b, 0xdd, 0x89);
 DG(G_PERFCHECK,      0x4d2b0152, 0x7d5c, 0x498b, 0x88, 0xe2, 0x34, 0x34, 0x53, 0x92, 0xa2, 0xc5);
 
+/* sleep, PCI Express and the SSD */
+DG(G_SUB_SLEEP,      0x238c9fa8, 0x0aad, 0x41ed, 0x83, 0xf4, 0x97, 0xbe, 0x24, 0x2c, 0x8f, 0x20);
+DG(G_HIBERNATE,      0x9d7815a6, 0x7ee4, 0x497e, 0x88, 0x88, 0x51, 0x5a, 0x05, 0xf0, 0x23, 0x64);
+DG(G_WAKETIMER,      0xbd3b718a, 0x0680, 0x4d9d, 0x8a, 0xb2, 0xe1, 0xd2, 0xb4, 0xac, 0x80, 0x6d);
+DG(G_SUB_PRESENCE,   0x8619b916, 0xe004, 0x4dd8, 0x9b, 0x66, 0xda, 0xe8, 0x6f, 0x80, 0x66, 0x98);
+DG(G_BUDGET,         0x9fe527be, 0x1b70, 0x48da, 0x93, 0x0d, 0x7b, 0xcf, 0x17, 0xb4, 0x49, 0x90);
+DG(G_STANDBYNET,     0xf15576e8, 0x98b7, 0x4186, 0xb9, 0x44, 0xea, 0xfa, 0x66, 0x44, 0x02, 0xd9);
+DG(G_SUB_PCIE,       0x501a4d13, 0x42af, 0x4429, 0x9f, 0xd1, 0xa8, 0x21, 0x8c, 0x26, 0x8e, 0x20);
+DG(G_ASPM,           0xee12f906, 0xd277, 0x404b, 0xb6, 0xda, 0xe5, 0xfa, 0x1a, 0x57, 0x6d, 0xf5);
+DG(G_SUB_DISK,       0x0012ee47, 0x9041, 0x4b5d, 0x9b, 0x77, 0x53, 0x5f, 0xba, 0x8b, 0x14, 0x42);
+DG(G_NVMEIDLE,       0xd639518a, 0xe56d, 0x4345, 0x8a, 0xf2, 0xb9, 0xf3, 0x2f, 0xb2, 0x61, 0x09);
+DG(G_NVMELAT,        0xfc95af4d, 0x40e7, 0x4b6d, 0x83, 0x5a, 0x56, 0xd1, 0x31, 0xdb, 0xc8, 0x0e);
+
 /* the Intel graphics driver's settings (gpu/intel.c) */
 const GUID GUID_SUB_IGFX_ = { 0x44f3beca, 0xa7c0, 0x460e, { 0x9d, 0xf2, 0xbb, 0x8b, 0x99, 0xe0, 0xcb, 0xa6 } };
 
@@ -339,7 +352,7 @@ int wp_set_freq_cap(int cls, int mhz)
 
 /* ---------- controls ---------- */
 
-typedef struct { const GUID *g0, *g1; } wpm;
+typedef struct { const GUID *g0, *g1, *sub; } wpm;       /* sub NULL: the processor settings */
 
 static wpm M_EPP = { &G_PERFEPP, &G_PERFEPP1 }, M_EPP0 = { &G_PERFEPP, NULL }, M_EPP1 = { &G_PERFEPP1, NULL };
 static wpm M_BOOST = { &G_BOOSTMODE, NULL }, M_BOOSTPOL = { &G_BOOSTPOL, NULL };
@@ -352,8 +365,13 @@ static wpm M_HC1 = { &G_HETC1INIT, NULL }, M_HC0 = { &G_HETC0FLOOR, NULL };
 static wpm M_AUTO = { &G_AUTONOMOUS, NULL }, M_AWIN = { &G_AUTOWINDOW, NULL }, M_DUTY = { &G_DUTYCYCLING, NULL };
 static wpm M_LATP = { &G_LATPERF, &G_LATPERF1 }, M_LATU = { &G_LATUNPARK, &G_LATUNPARK1 };
 static wpm M_PCHK = { &G_PERFCHECK, NULL };
+static wpm M_HIBER = { &G_HIBERNATE, NULL, &G_SUB_SLEEP }, M_WAKET = { &G_WAKETIMER, NULL, &G_SUB_SLEEP };
+static wpm M_BUDGET = { &G_BUDGET, NULL, &G_SUB_PRESENCE }, M_SBNET = { &G_STANDBYNET, NULL, &GUID_SUB_NONE_ };
+static wpm M_ASPM = { &G_ASPM, NULL, &G_SUB_PCIE };
+static wpm M_NVMEIDLE = { &G_NVMEIDLE, NULL, &G_SUB_DISK }, M_NVMELAT = { &G_NVMELAT, NULL, &G_SUB_DISK };
 
-enum { A_HYB = 1, A_EPP = 2, A_OV = 4, A_FLAT = 8 };   /* A_FLAT: only on CPUs with one kind of core */
+enum { A_HYB = 1, A_EPP = 2, A_OV = 4, A_FLAT = 8, A_OLD = 16 };
+/* A_FLAT: only on CPUs with one kind of core. A_OLD: not from Windows 11 24H2 on, which goes by its own rule there. */
 
 static void reapply_shared(const ph_ctl *c);
 
@@ -366,11 +384,12 @@ static int own_epp(int cls)
 
 static int gen_set(ph_ctl *c, int32_t v)
 {
-    const GUID *const *g = c->ctx;
+    const wpm *m = c->ctx;
+    const GUID *const *g = c->ctx, *sub = m->sub ? m->sub : SUBP;
     DWORD d = (DWORD)(v < 0 ? 0 : v);
     for (int i = 0; i < 2; i++) {
         if (!g[i] || (c->ctx == &M_EPP && own_epp(i))) continue;
-        if (write_ex(SUBP, g[i], d, d, c) && !i) return -1;
+        if (write_ex(sub, g[i], d, d, c) && !i) return -1;
     }
     return 0;
 }
@@ -379,8 +398,8 @@ static int gen_get(ph_ctl *c, int32_t *out)
 {
     const wpm *m = c->ctx;
     DWORD v;
-    if (wp_read(SUBP, m->g0, !g_plat.on_ac, &v)) return -1;
-    *out = (int32_t)v;
+    if (wp_read(m->sub ? m->sub : SUBP, m->g0, !g_plat.on_ac, &v)) return -1;
+    *out = v > INT32_MAX ? INT32_MAX : (int32_t)v;
     return 0;
 }
 
@@ -477,6 +496,19 @@ static void fmt_checks(const ph_ctl *c, int32_t v, wchar_t *b, int n)
     ph_swprintf(b, n, L"%d checks", v);
 }
 
+static void fmt_after(const ph_ctl *c, int32_t v, wchar_t *b, int n)
+{
+    (void)c;
+    int m = v / 60;
+    if (v <= 0) lstrcpynW(b, L"Never", n);
+    else if (m < 60) ph_swprintf(b, n, L"%d min", m);
+    else if (m % 60) ph_swprintf(b, n, L"%d h %d min", m / 60, m % 60);
+    else ph_swprintf(b, n, L"%d h", m / 60);
+}
+
+static const wchar_t *const net_ch[] = { L"Off", L"On", L"Managed by Windows", NULL };
+static const wchar_t *const timer_ch[] = { L"Off", L"On", L"Important only", NULL };
+static const wchar_t *const aspm_ch[] = { L"Off", L"Moderate", L"Maximum", NULL };
 static const wchar_t *const boost_ch[] = {
     L"Disabled", L"Enabled", L"Aggressive", L"Efficient enabled", L"Efficient aggressive",
     L"Aggressive at guaranteed", L"Efficient aggr. at guar.", NULL
@@ -549,6 +581,17 @@ static ph_ctl ctls[] = {
     HD(L"Power", PG_SYSTEM, 10, CF_SECTION, 0),
     SL("power.minstate", L"Min processor state", PG_SYSTEM, 11, OPT, 0, 100, 5, 5, L"%", fmt_pct, M_THRMIN, 0),
     SL("power.maxstate", L"Max processor state", PG_SYSTEM, 12, OPT, 0, 100, 5, 100, L"%", fmt_pct, M_THRMAX, 0),
+
+    HD(L"Sleep", PG_SYSTEM, 13, 0, 0),
+    SL("power.hibernate", L"Hibernate after sleeping", PG_SYSTEM, 14, CF_OPTIONAL, 0, 43200, 900, 0, NULL, fmt_after, M_HIBER, 0),
+    SL("power.budget", L"Hibernate after losing", PG_SYSTEM, 15, CF_OPTIONAL, 0, 50, 1, 5, L"%", fmt_pct, M_BUDGET, A_OLD),
+    CH("power.sleepnet", L"Network while asleep", PG_SYSTEM, 16, CF_OPTIONAL, net_ch, 1, M_SBNET, 0),
+    CH("power.waketimer", L"Timers that wake the PC", PG_SYSTEM, 17, CF_OPTIONAL, timer_ch, 1, M_WAKET, 0),
+
+    HD(L"Devices", PG_SYSTEM, 18, 0, 0),
+    CH("power.aspm", L"PCI Express power saving", PG_SYSTEM, 19, OPT, aspm_ch, 1, M_ASPM, 0),
+    SL("power.nvmeidle", L"SSD idle after", PG_SYSTEM, 19, ADV, 0, 2000, 50, 100, NULL, fmt_ms, M_NVMEIDLE, 0),
+    SL("power.nvmelat", L"SSD may take to wake", PG_SYSTEM, 19, ADV, 0, 500, 5, 50, NULL, fmt_ms, M_NVMELAT, 0),
 
     HD(L"Processor tuning", PG_SYSTEM, 20, CF_ADVANCED, 0),
     TG("power.autonomous", L"Autonomous mode", PG_SYSTEM, 21, ADV, 1, M_AUTO, 0),
@@ -784,6 +827,7 @@ static int wp_init(void)
             if (c->max < 2) hide = 1;       /* one core: nothing to choose */
         }
         if ((c->arg & A_EPP) && !g_plat.epp) hide = 1;
+        if ((c->arg & A_OLD) && ph_win_build() >= 26100) hide = 1;
         if (c->arg & A_OV) {
             ov_ctl = c;
             if (!p_set_ov && !p_set_src[0]) hide = 1;

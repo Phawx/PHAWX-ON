@@ -280,6 +280,7 @@ typedef struct ph_platform {
 extern ph_platform g_plat;
 void platform_detect(void);
 int  platform_on_ac(void);
+int  ph_win_build(void);                /* tweaks.c; 0 = not known */
 void cpuidex(uint32_t leaf, uint32_t sub, uint32_t r[4]);
 
 /* ---------- Windows power settings (sys/winpower.c) ---------- */
@@ -481,6 +482,30 @@ void ui_toast(const wchar_t *msg);
 int  ui_mode_trial(void);               /* "Keep this mode?" is open: nothing about it may be saved */
 void ui_mode_revert(void);              /* ... answer it with no */
 void ui_drop(void);                     /* other settings take over: close an open question, forget a value not applied yet */
+
+/* ---------- Radeon extras (gpu/amd_display.c, called by gpu/amd.c) ---------- */
+int  radeon_begin(void **sys, void ***gpus, int *n);
+void radeon_end(void);
+void radeon_display_init(void);
+void radeon_display_shutdown(void);
+
+/* ---------- Intel extras (gpu/intel_display.c, called by gpu/intel.c) ---------- */
+void igcl_lock(void);
+void igcl_unlock(void);
+void intel_display_init(HMODULE lib, void *const *gpus, int n);
+void intel_display_shutdown(void);
+
+/* ---------- presets, the user's hotkeys, HWiNFO (hotkeys.c) ---------- */
+#define HK_USER   10        /* WM_HOTKEY ids from here on */
+#define TM_HOTKEY 16        /* timers of the main window */
+#define TM_HWINFO 17
+void hotkeys_register_ctls(void);
+void hotkeys_start(void);               /* after cfg_load */
+void hotkeys_stop(void);
+void hotkeys_tick(void);
+void hotkeys_fire(int id);
+void hwinfo_tick(void);
+void hwinfo_off(void);
 
 /* ---------- pins on the Quick page (pins.c) ---------- */
 void pins_load(void);

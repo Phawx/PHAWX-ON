@@ -573,6 +573,10 @@ static int load_syms(void)
     return igcl.init && igcl.close && igcl.enumdev && igcl.devprops;
 }
 
+/* for gpu/intel_display.c */
+void igcl_lock(void) { lk(); }
+void igcl_unlock(void) { ulk(); }
+
 static void find_freq(igpu *g)
 {
     if (!igcl.enumfreq || !igcl.freqprops) return;
@@ -758,6 +762,9 @@ static int ig_init(void)
     }
     if (!ngpu) { unload(); return 0; }
     for (int i = 0; i < ngpu; i++) setup(gpus[i], i);
+    void *all[MAX_GPU];
+    for (int i = 0; i < ngpu; i++) all[i] = gpus[i]->dev;
+    intel_display_init(lib, all, ngpu);
     return 0;
 }
 
@@ -766,6 +773,7 @@ static void ig_shutdown(void)
     if (!api) { unload(); return; }
     for (int i = 0; i < ngpu; i++) if (gpus[i]->uv_on) uv_put(&gpus[i]->uv, gpus[i]->uv.orig);
     ph_drop_power_reader(PWR_GPU, read_power);
+    intel_display_shutdown();
     lk();
     for (int i = 0; i < ngpu; i++) {
         igpu *g = gpus[i];

@@ -17,9 +17,12 @@ typedef struct tweak {
     DWORD          absent;           /* value assumed when missing; UNK = unknown */
     int            build_min, build_max;
     int          (*avail)(void);
+    DWORD          also;             /* with it, the second value holds this whenever the first one is there */
 } tweak;
 
 static int ms_avail(void);
+static int smt_avail(void);
+#define MEMMAN L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management"
 
 static const wchar_t *const kbd_ch[] = { L"Never", L"No keyboard", L"Always", NULL };
 
@@ -46,6 +49,10 @@ static const tweak tweaks[] = {
     { "sys.nomodernstandby", L"Disable Modern Standby", CF_DANGER | CF_ADVANCED, 1,
       { { HKLM, L"SYSTEM\\CurrentControlSet\\Control\\Power", L"PlatformAoAcOverride" } },
       NULL, { DEL, 0 }, DEL, 0, 0, ms_avail },
+    /* Microsoft's own switch: it also turns on every protection that needs it */
+    { "sys.nosmt", L"One thread per core (no SMT)", CF_DANGER | CF_ADVANCED, 1,
+      { { HKLM, MEMMAN, L"FeatureSettingsOverride" }, { HKLM, MEMMAN, L"FeatureSettingsOverrideMask" } },
+      NULL, { DEL, 8264 }, DEL, 0, 0, smt_avail, 3 },
 };
 
 #define NT PH_ARRAY(tweaks)
@@ -60,7 +67,13 @@ static int ms_avail(void)
     return GetPwrCapabilities(&pc) && pc.spare2[2]; /* AoAc */
 }
 
-static int win_build(void)
+static int smt_avail(void)
+{
+    DWORD v;
+    return g_plat.nlogical > g_plat.ncores || (!reg_get_dword(HKLM, MEMMAN, L"FeatureSettingsOverride", &v) && v == 8264);
+}
+
+int ph_win_build(void)
 {
     wchar_t b[16];
     int n = 0;
@@ -86,6 +99,7 @@ static int t_get(ph_ctl *c, int32_t *out)
     if (v == UNK) return -1;
     for (int i = 0, n = npos(t); i < n; i++)
         if (t->vals[i] == v) { *out = i; return 0; }
+    if (t->also) { *out = 0; return 0; }        /* a choice of protections, with SMT as it is */
     if (!t->choices && v != DEL) { *out = v != t->vals[0]; return 0; }
     return -1;
 }
@@ -115,7 +129,15 @@ static int t_set(ph_ctl *c, int32_t pos)
     int32_t old = -1;
     t_get(c, &old);
     to_set = t->vals[pos];
-    if (each(t, put)) return -1;
+    /* off means as it was: another value there is somebody else's choice of protections */
+    if (t->also && !pos) { if (each(t, back) < 0) return -1; }
+    else {
+        ph_rv a = { t->rv[1].root, t->rv[1].path, t->rv[1].name, 0, 0, NULL };
+        if (t->also) {
+            ph_rv f = { t->rv[0].root, t->rv[0].path, t->rv[0].name, 0, 0, NULL };
+            if (rv_set(&f, to_set) || rv_set(&a, t->also)) { each(t, back); return -1; }
+        } else if (each(t, put)) return -1;
+    }
     if (old != pos && t->reboot) ui_toast(L"Restart Windows to apply");
     return 0;
 }
@@ -137,7 +159,7 @@ static int t_probe(void) { return 1; }
 
 static int t_init(void)
 {
-    int build = win_build(), n = 0;
+    int build = ph_win_build(), n = 0;
     ctls[n++] = (ph_ctl){ .key = NULL, .label = L"Windows", .type = CT_HEADER, .page = PG_SYSTEM, .order = 3000,
                           .flags = CF_SECTION };
     for (int i = 0; i < NT; i++) {

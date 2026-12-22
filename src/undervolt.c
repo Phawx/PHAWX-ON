@@ -159,8 +159,10 @@ void uv_allow(void)
 
 static int act_allow(ph_ctl *c, int32_t v) { (void)c; (void)v; uv_allow(); return 0; }
 
+static int wait_sub(const ph_ctl *c, wchar_t *b, int n) { (void)c; lstrcpynW(b, L"Windows went down. None is in use", n); return TONE_BAD; }
+
 static ph_ctl wait_row = {
-    .key = "uv.allow", .label = L"Use undervolts again", .type = CT_ACTION, .page = PG_QUICK, .order = 8, .set = act_allow,
+    .key = "uv.allow", .label = L"Use undervolts again", .type = CT_ACTION, .page = PG_QUICK, .order = 8, .set = act_allow, .sub = wait_sub,
     .flags = CF_NOSAVE | CF_NOPIN | CF_CONFIRM | CF_HIDDEN,
     .desc = L"Windows went down while an undervolt was in use, so none is in use now. If that was not a flat battery, "
             L"set a smaller undervolt on the CPU and GPU pages first. Use the ones that are set there now?"

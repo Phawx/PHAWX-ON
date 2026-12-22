@@ -19,7 +19,7 @@ ph_platform g_plat = { .vendor = VENDOR_AMD, .nlogical = 8, .ncores = 8, .ncores
 HWND g_main;
 extern ph_backend bk_amd, bk_inteltune, bk_winpower, bk_tweaks;
 static ph_backend none = { .id = "none" };
-ph_backend bk_drv, bk_intel, bk_nvidia, bk_amdgpu, bk_intelgpu, bk_display, bk_devices, bk_hwinfo, bk_plugins;
+ph_backend bk_drv, bk_intel, bk_nvidia, bk_amdgpu, bk_intelgpu, bk_display, bk_devices, bk_hwinfo, bk_plugins, bk_wake;
 static uint64_t now_ms = 100000;
 static wchar_t toast[128];
 uint64_t ph_ms(void) { return now_ms; }
@@ -859,7 +859,7 @@ static void test_fans(void)
 
 int main(void)
 {
-    bk_drv = bk_intel = bk_nvidia = bk_amdgpu = bk_intelgpu = bk_display = bk_devices = bk_hwinfo = bk_plugins = none;
+    bk_drv = bk_intel = bk_nvidia = bk_amdgpu = bk_intelgpu = bk_display = bk_devices = bk_hwinfo = bk_plugins = bk_wake = none;
     test_fans();
     test_amd();
     test_amd_source();
