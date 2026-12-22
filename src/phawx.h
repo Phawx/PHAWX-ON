@@ -414,6 +414,7 @@ void plugins_crash_note(EXCEPTION_POINTERS *ep);   /* crash filter, on the fault
 #define WM_PH_FGCHANGE (WM_APP + 5)
 #define WM_PH_HOLD     (WM_APP + 6)     /* wParam HOLD_* source, lParam 1 down / 0 up */
 #define WM_PH_UPDATE   (WM_APP + 7)     /* wParam plugin, lParam its phx_control */
+#define TM_FANS        13               /* timer of g_main, run by fans.c */
 extern HWND g_main;
 extern HINSTANCE g_inst;
 void app_tray_update(void);
@@ -459,10 +460,12 @@ int  ph_power_read(ph_power *p);                /* 0 if anything was read */
 int  ph_battery_mw(void);                       /* the battery's discharge rate alone, -1 on AC */
 int  ph_power_total(const ph_power *p, int *src);   /* battery, else package + GPU; -1 */
 
-/* ---------- fan curves (fans.c) ---------- */
-/* A fan whose owner (the GPD backend, the plugin host) offers a "Curve" mode. The
-   curve sets the duty from the CPU temperature about once a second on the main
-   thread; it hands the fan back to the firmware when the temperature cannot be read. */
+/* ---------- fans (fans.c) ---------- */
+/* The Fan mode of the GPD backend and of plugin fans. A curve sets the duty from the CPU
+   temperature about once a second on the main thread; it hands the fan back to the firmware
+   when the temperature cannot be read. A manual speed gives way to 100 % while the CPU is
+   too hot. Curve is last so saved modes from before it keep their meaning. */
+enum { FM_AUTO, FM_MANUAL, FM_FULL, FM_CURVE };
 #define FAN_PTS 7                           /* curve points at 30, 40 ... 90 °C */
 typedef struct ph_fan ph_fan;
 struct ph_fan {
@@ -471,21 +474,23 @@ struct ph_fan {
     int   min_pct;
     int  (*duty)(ph_fan *f, int pct);       /* manual duty; 0 = ok */
     int  (*autom)(ph_fan *f);               /* back to the firmware */
+    int  (*busy)(ph_fan *f);                /* optional, once a second: 1 = leave the fan alone now */
     void *ctx;
     /* fans.c */
     char     cfg_key[80];                   /* [global] key holding the curve, "20,25,..." */
     uint8_t  pt[FAN_PTS];                   /* duty % at each point */
-    int      on, cur, fails, firmware, temp;
+    int      on, fixed, hot, cur, fails, firmware, temp;
     uint64_t last_set;
     ph_ctl   row;                           /* the CT_CURVE row, shown in Curve mode */
 };
+int  fan_use(ph_fan *f, int mode, int pct); /* set of a Fan mode row; pct for Manual */
+void fan_release(ph_fan *f);                /* its release */
 int  fan_point_temp(int i);                 /* °C of point i */
 void fan_curve_add(ph_fan *f, const char *cfg_key, int16_t order, uint16_t flags);  /* registers f->row */
-void fan_curve_use(ph_fan *f, int on);      /* the owner's Fan mode went to Curve (1) or away (0) */
 int  fan_curve_eval(const ph_fan *f, int temp);
 void fan_curve_point(ph_fan *f, int i, int pct, int save);   /* an edit from the UI */
-void fans_tick(void);                       /* about once a second, main thread */
-void fans_stop(void);                       /* exit and crash: the curves never touch a fan again */
+void fans_tick(void);                       /* TM_FANS, about once a second while a fan needs it, main thread */
+void fans_stop(void);                       /* exit and crash: nothing here touches a fan again */
 void ph_set_cpu_temp_reader(int (*fn)(int *celsius));        /* by the CPU backend that can read it */
 int  ph_cpu_temp(int *celsius);             /* 0 = ok */
 

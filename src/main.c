@@ -23,7 +23,7 @@ static volatile LONG cleaned, hw_restored;
 #define HK_TDP_UP 2         /* ... HK_GPU_DN: the step hotkeys, in step_keys order */
 #define HK_GPU_DN 5
 
-enum { TM_SAVE = 10, TM_PROFILE = 11, TM_TRAY = 12, TM_FANS = 13, TM_CHECK = 14 };
+enum { TM_SAVE = 10, TM_PROFILE = 11, TM_TRAY = 12, TM_CHECK = 14 };   /* 13 is TM_FANS */
 #define WM_PH_DIRTY (WM_APP + 20)
 #define FIRMWARE_MS 5000    /* after resume or a new power source, firmware sets its own limits a moment later */
 
@@ -656,7 +656,6 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     if (auto_on) aon->active = 0;
     ph_apply_all(0);
     plugins_started();
-    SetTimer(g_main, TM_FANS, 1000, NULL);
 
     ui_init(hi);
     input_init(g_main);

@@ -1,18 +1,21 @@
 #include "phawx.h"
 #include <string.h>
 
-/* Fan curves. An owner (the GPD backend, the plugin host) registers a fan with a
-   "Curve" mode; while that mode is selected, fans_tick sets the duty from the CPU
-   temperature. Up at once, down in steps with a small dead band so the fan does
-   not hunt. No temperature for a few seconds: the fan goes back to the firmware,
-   and the curve takes over again when readings return. */
+/* What a Fan mode row does. An owner (the GPD backend, the plugin host) registers a fan.
+   In Curve mode fans_tick sets the duty from the CPU temperature: up at once, down in
+   steps with a small dead band so the fan does not hunt. No temperature for a few seconds:
+   the fan goes back to the firmware, and the curve takes over again when readings return.
+   In Manual mode it only watches for a hot CPU. The timer runs only while a fan needs it. */
 
 #define MAX_FANS   16
 #define LOST_TICKS 5         /* seconds without a temperature before the firmware takes over */
 #define DOWN_BAND  3         /* % the duty must drop by before the fan slows down */
 #define DOWN_STEP  5         /* % per second at most when slowing down */
 #define REMIND_MS  5000      /* some ECs go back to automatic unless the duty is written again */
-#define HOT_C      95        /* at or above this the fan runs at 100 %, whatever the curve says */
+#define HOT_C      95        /* at or above this the fan runs at 100 %, whatever the curve or the user says */
+#define COOL_C     88        /* Manual: below this it goes back to the user's speed */
+
+enum { F_OFF, F_FIXED, F_CURVE, F_BACK };   /* ph_fan.on; F_BACK: still to be handed to the firmware */
 
 static const uint8_t def_pts[FAN_PTS] = { 20, 25, 35, 50, 65, 85, 100 };
 
@@ -92,14 +95,33 @@ void fan_curve_point(ph_fan *f, int i, int pct, int save_now)
     if (save_now) save(f);
 }
 
+static void write_duty(ph_fan *f, int d)
+{
+    if (stopped || f->duty(f, d)) return;
+    f->cur = d;
+    f->last_set = ph_ms();
+}
+
 static void tick_one(ph_fan *f)
 {
-    int t, want, d;
+    int t = 0, want, d;
     if (stopped || !f->on) return;
-    if (ph_cpu_temp(&t)) {
+    if (f->on == F_BACK) {
+        if (f->autom(f) == 0) f->on = F_OFF;
+        return;
+    }
+    /* the owner is still finding out whether the fan follows */
+    if (f->busy && f->busy(f)) { f->cur = -1; return; }
+    int lost = ph_cpu_temp(&t);
+    if (f->on == F_FIXED) {
+        if (!lost) f->hot = t >= HOT_C || (f->hot && t >= COOL_C);
+        want = f->hot ? 100 : f->fixed;
+        if (want != f->cur) write_duty(f, want);
+        return;
+    }
+    if (lost) {
         f->temp = -1;
-        if (++f->fails >= LOST_TICKS && !f->firmware) {
-            f->autom(f);
+        if (++f->fails >= LOST_TICKS && !f->firmware && f->autom(f) == 0) {
             f->firmware = 1;
             f->cur = -1;
             ph_log("fans: no CPU temperature, %ls is back on the firmware", f->name ? f->name : L"fan");
@@ -113,13 +135,22 @@ static void tick_one(ph_fan *f)
     if (f->cur < 0 || want > f->cur) d = want;
     else if (f->cur - want >= DOWN_BAND) d = f->cur - want > DOWN_STEP ? f->cur - DOWN_STEP : want;
     else d = f->cur;
-    uint64_t now = ph_ms();
-    if (d == f->cur && now - f->last_set < REMIND_MS) return;
-    if (stopped) return;
-    if (f->duty(f, d) == 0) {
-        f->cur = d;
-        f->last_set = now;
+    if (d != f->cur || ph_ms() - f->last_set >= REMIND_MS) write_duty(f, d);
+}
+
+/* at full speed there is nothing to watch for */
+static void timer_sync(void)
+{
+    static int ticking;
+    int need = 0;
+    for (int i = 0; i < nfans; i++) {
+        const ph_fan *f = fans[i];
+        need |= f->on && !(f->on == F_FIXED && f->fixed >= 100 && f->cur >= 100 && !f->busy);
     }
+    if (need == ticking || !g_main) return;
+    ticking = need;
+    if (need) SetTimer(g_main, TM_FANS, 1000, NULL);
+    else KillTimer(g_main, TM_FANS);
 }
 
 static int row_set(ph_ctl *c, int32_t v)
@@ -139,7 +170,7 @@ void fan_curve_add(ph_fan *f, const char *cfg_key, int16_t order, uint16_t flags
     if (!f || nfans >= MAX_FANS) return;
     lstrcpynA(f->cfg_key, cfg_key, (int)sizeof f->cfg_key);
     load(f);
-    f->on = 0;
+    f->on = F_OFF;
     f->cur = f->temp = -1;
     f->row = (ph_ctl){ .label = L"Fan curve", .type = CT_CURVE, .page = PG_SYSTEM, .order = order,
                        .flags = (uint16_t)(flags | CF_HIDDEN | CF_NOSAVE | CF_NOPIN), .set = row_set, .ctx = f };
@@ -148,23 +179,49 @@ void fan_curve_add(ph_fan *f, const char *cfg_key, int16_t order, uint16_t flags
     ph_register_ctl(&f->row);
 }
 
-void fan_curve_use(ph_fan *f, int on)
+/* Nothing changes when the first write fails, so the row and the fan still agree. */
+int fan_use(ph_fan *f, int mode, int pct)
 {
-    if (!f || !f->cfg_key[0]) return;
-    on = on != 0;
-    if (on) f->row.flags &= (uint16_t)~CF_HIDDEN;
+    if (mode == FM_AUTO && f->autom(f)) return -1;
+    if (mode == FM_MANUAL || mode == FM_FULL) {
+        if (mode == FM_FULL) pct = 100;
+        if (f->on == F_FIXED && f->hot && pct < 100) {    /* the tick writes it, once it is cooler */
+            f->fixed = pct;
+            f->cur = -1;
+            return 0;
+        }
+        if (f->duty(f, pct)) return -1;
+        f->fixed = f->cur = pct;
+        f->hot = 0;
+    }
+    int on = mode == FM_CURVE ? F_CURVE : mode == FM_AUTO ? F_OFF : F_FIXED;
+    if (on == F_CURVE) f->row.flags &= (uint16_t)~CF_HIDDEN;
     else f->row.flags |= CF_HIDDEN;
-    if (on == f->on) return;
+    int was = f->on;
     f->on = on;
-    f->cur = -1;
-    f->fails = f->firmware = 0;
-    f->last_set = 0;
-    if (on) tick_one(f);
+    if (on == F_CURVE && was != on) {
+        f->cur = -1;
+        f->fails = f->firmware = 0;
+        tick_one(f);
+    }
+    timer_sync();
+    return f->on == on ? 0 : -1;
+}
+
+/* Default: a fan that was never used is left alone, one that cannot be handed back now is
+   tried again every second */
+void fan_release(ph_fan *f)
+{
+    if (!f->on || !fan_use(f, FM_AUTO, 0)) return;
+    f->row.flags |= CF_HIDDEN;
+    f->on = F_BACK;
+    timer_sync();
 }
 
 void fans_tick(void)
 {
     for (int i = 0; i < nfans; i++) tick_one(fans[i]);
+    timer_sync();
 }
 
 void fans_stop(void) { InterlockedExchange(&stopped, 1); }

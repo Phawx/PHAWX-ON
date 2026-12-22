@@ -38,7 +38,6 @@ typedef struct pclk {
 } pclk;
 
 enum { FC_HDR, FC_MODE, FC_SPEED, FC_RPM, FC_N };
-enum { FM_AUTO, FM_MANUAL, FM_FULL, FM_CURVE };
 typedef struct pfan {
     phx_fan *pub;
     struct phx_plugin *owner;
@@ -398,7 +397,7 @@ static int fan_apply(pfan *f, int mode, int pct)
         r = f->pub->set_auto(f->pub);
         if (!r) f->touched = 0;
     } else {
-        r = f->pub->set_duty(f->pub, mode == FM_FULL ? 100 : PH_CLAMP(pct, f->pub->min_pct, 100));
+        r = f->pub->set_duty(f->pub, PH_CLAMP(pct, f->pub->min_pct, 100));
         if (!r) f->touched = 1;
     }
     leave(f->owner);
@@ -408,18 +407,11 @@ static int fan_apply(pfan *f, int mode, int pct)
 static int fan_set_mode(ph_ctl *c, int32_t v)
 {
     pfan *f = c->ctx;
-    fan_curve_use(&f->curve, v == FM_CURVE);
-    if (v == FM_CURVE) return 0;      /* fans_tick sets the duty from here on */
-    return fan_apply(f, v, f->c[FC_SPEED].val);
+    return fan_use(&f->curve, v, f->c[FC_SPEED].val);
 }
 
 /* Default: back to the firmware at once, not only at the next tick */
-static void fan_release(ph_ctl *c)
-{
-    pfan *f = c->ctx;
-    fan_curve_use(&f->curve, 0);
-    if (f->touched) fan_apply(f, FM_AUTO, 0);
-}
+static void fan_default(ph_ctl *c) { fan_release(&((pfan *)c->ctx)->curve); }
 
 static int curve_duty(ph_fan *cf, int pct) { return fan_apply(cf->ctx, FM_MANUAL, pct); }
 static int curve_auto(ph_fan *cf) { return fan_apply(cf->ctx, FM_AUTO, 0); }
@@ -428,7 +420,7 @@ static int fan_set_speed(ph_ctl *c, int32_t v)
 {
     pfan *f = c->ctx;
     ph_ctl *m = &f->c[FC_MODE];
-    return m->active && m->val == FM_MANUAL ? fan_apply(f, FM_MANUAL, v) : 0;
+    return m->active && m->val == FM_MANUAL ? fan_use(&f->curve, FM_MANUAL, v) : 0;
 }
 
 static int fan_rpm(ph_ctl *c, int32_t *o)
@@ -472,7 +464,7 @@ static void fan_commit(pfan *f)
                              .order = (int16_t)base };
     f->c[FC_MODE] = (ph_ctl){ .key = f->kmode, .label = L"Fan mode", .type = CT_CHOICE, .page = PG_SYSTEM,
                               .order = (int16_t)(base + 1), .flags = CF_OPTIONAL | CF_REAPPLY | CF_PROFILE,
-                              .choices = fan_modes, .set = fan_set_mode, .release = fan_release, .ctx = f };
+                              .choices = fan_modes, .set = fan_set_mode, .release = fan_default, .ctx = f };
     f->c[FC_SPEED] = (ph_ctl){ .key = f->kspeed, .label = L"Manual fan speed", .type = CT_SLIDER, .page = PG_SYSTEM,
                                .order = (int16_t)(base + 2), .flags = CF_PROFILE, .min = lo, .max = 100, .step = 5,
                                .def = lo > 50 ? lo : 50, .unit = L"%", .fmt = fmt_pct, .set = fan_set_speed, .ctx = f };
