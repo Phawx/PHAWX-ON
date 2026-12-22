@@ -42,6 +42,7 @@ void app_tray_update(void) {}
 int ph_advanced(void) { return 0; }
 void plugins_page_opened(void) {}
 void wp_commit(void) {}
+void wp_sources(ph_ctl *c) { if (c->set) c->set(c, c->val); }
 void cfg_mark_dirty(void) {}
 int fan_point_temp(int i) { return 30 + 10 * i; }
 void fan_curve_point(ph_fan *f, int i, int p, int s) { (void)s; f->pt[i] = (uint8_t)p; }

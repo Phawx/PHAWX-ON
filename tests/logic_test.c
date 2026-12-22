@@ -30,6 +30,7 @@ ph_backend bk_drv, bk_inteltune, bk_amd, bk_winpower, bk_nvidia, bk_amdgpu, bk_i
 static int owned;
 int autotdp_owns(const ph_ctl *c) { (void)c; return owned; }
 void wp_commit(void) {}
+void wp_sources(ph_ctl *c) { if (c->set) c->set(c, c->val); }
 void ph_log(const char *fmt, ...) { (void)fmt; }
 void *ph_alloc(size_t n) { return calloc(1, n); }
 void ph_free(void *p) { free(p); }

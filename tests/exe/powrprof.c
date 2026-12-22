@@ -16,7 +16,9 @@ static struct {
           {0x893dee8e, 0x4c, 5, 5},     {0xbe337238, 0xc7, 2, 2},   {0x93b8b6dc, 0x5d, 5, 5},
           {0xbae08b81, 0x4b, 5, 5},     {0x9d7815a6, 0x64, 0, 10800}, {0xbd3b718a, 0x6d, 1, 0},
           {0x9fe527be, 0x90, 0, 5},     {0xf15576e8, 0xd9, 1, 1},   {0xee12f906, 0xf5, 1, 2},
-          {0xd639518a, 0x09, 200, 100}, {0xfc95af4d, 0x0e, 15, 50}};
+          {0xd639518a, 0x09, 200, 100}, {0xfc95af4d, 0x0e, 15, 50},
+          {0xd3d55efd, 0x10, 2000, 1000}, {0xdbc9e238, 0x72, 100, 100}, {0x51dea550, 0xc8, 100, 100}, {0x7bc4a2f9, 0xa0, 120, 120},
+          {0x4faab71a, 0x19, 0, 1},     {0x06cadf0e, 0x5d, 30, 60}, {0x619b7505, 0x71, 99, 99}, {0x616cdaa5, 0x88, 100, 50}};
 static int bat(void)
 {
     unsigned long long v = 0;
@@ -78,13 +80,20 @@ X DWORD WINAPI PowerGetActiveScheme(HKEY r, GUID **g)
     return 0;
 }
 X DWORD WINAPI PowerSetActiveScheme(HKEY r, const GUID *g) { return 0; }
+static int flag(const char *k)
+{
+    unsigned long long v = 0;
+    st_get(k, &v);
+    return v != 0;
+}
 X BOOLEAN WINAPI GetPwrCapabilities(void *p)
 {
     memset(p, 0, 76);
     {
         SYSTEM_POWER_CAPABILITIES *q = p;
         q->spare2[2] = 1;
-        q->LidPresent = 1;
+        q->LidPresent = !flag("nolid");
+        q->SystemBatteriesPresent = 1;
     }
     return TRUE;
 }
@@ -123,7 +132,32 @@ X DWORD WINAPI DevicePowerSetDeviceState(LPCWSTR name, ULONG f, void *d)
         }
     return 2;
 }
-X DWORD WINAPI PowerSettingRegisterNotification(const GUID *g, DWORD fl, HANDLE h, void **o) { *o = (void *)1; return 0; }
+/* Windows calls when a setting changes: here a thread looks at state.txt for the active plan, the lid ("lidshut 1") and
+ * the screen ("dark 1") */
+typedef struct { ULONG(CALLBACK *fn)(PVOID, ULONG, PVOID); PVOID ctx; } sub_t;
+static struct { GUID g; sub_t s; int last; } nt[8];
+static int nnt;
+static DWORD WINAPI notifier(void *p)
+{
+    for (;; Sleep(200))
+        for (int i = 0; i < nnt; i++) {
+            int v = nt[i].g.Data1 == 0x31f9f286 ? flag("planB") : nt[i].g.Data1 == 0xba3e0f4d ? !flag("lidshut") : !flag("dark");
+            if (v == nt[i].last) continue;
+            nt[i].last = v;
+            struct { GUID g; DWORD n; DWORD v; } d = {nt[i].g, 4, (DWORD)v};
+            nt[i].s.fn(nt[i].s.ctx, PBT_POWERSETTINGCHANGE, &d);
+        }
+}
+X DWORD WINAPI PowerSettingRegisterNotification(const GUID *g, DWORD fl, HANDLE h, void **o)
+{
+    if (nnt >= 8) return 8;
+    nt[nnt].g = *g;
+    nt[nnt].s = *(sub_t *)h;
+    nt[nnt].last = -1;
+    if (!nnt++) CloseHandle(CreateThread(NULL, 0, notifier, NULL, 0, NULL));
+    *o = (void *)1;
+    return 0;
+}
 X DWORD WINAPI PowerSettingUnregisterNotification(void *h) { return 0; }
 X BOOLEAN WINAPI SetSuspendState(BOOLEAN a, BOOLEAN b, BOOLEAN c) { hlog("SLEEP %d", a); return TRUE; }
 /* power mode ("overlay"), one per power source as Microsoft's page describes; 0 balanced 1 best efficiency 2 best

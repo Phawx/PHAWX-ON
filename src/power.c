@@ -25,6 +25,7 @@ static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
 static wchar_t *bat_path[MAX_BAT];
 static int nbat, bat_cache = -1;
 static uint64_t next_scan, bat_t;
+static ph_wear wear;                /* all batteries together, read with the scan */
 static int (*volatile readers[PWR_KINDS])(int *mw);
 
 static BOOL CALLBACK init_once(PINIT_ONCE o, PVOID p, PVOID *c)
@@ -50,6 +51,8 @@ void ph_drop_power_reader(int kind, int (*fn)(int *mw))
     InterlockedCompareExchangePointer((void *volatile *)&readers[kind], NULL, (void *)fn);
 }
 
+static void scan(void);
+
 static HANDLE open_bat(const wchar_t *path)
 {
     return CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
@@ -63,6 +66,25 @@ static ULONG bat_tag(HANDLE h)
     return DeviceIoControl(h, IOCTL_BATTERY_QUERY_TAG, &wait, sizeof wait, &t, sizeof t, &got, NULL) ? t : 0;
 }
 
+/* some firmware leaves out one of them, or gives a design below what a new battery took */
+static void wear_add(const BATTERY_INFORMATION *b)
+{
+    if (!b->DesignedCapacity || b->DesignedCapacity == BATTERY_UNKNOWN_CAPACITY || !b->FullChargedCapacity ||
+        b->FullChargedCapacity == BATTERY_UNKNOWN_CAPACITY || b->DesignedCapacity > 1000000) return;
+    wear.design_mwh += (int)b->DesignedCapacity;
+    wear.full_mwh += (int)(b->FullChargedCapacity < b->DesignedCapacity ? b->FullChargedCapacity : b->DesignedCapacity);
+    if ((int)b->CycleCount > wear.cycles && b->CycleCount < 20000) wear.cycles = (int)b->CycleCount;
+}
+
+int ph_battery_wear(ph_wear *w)
+{
+    L();
+    if (!next_scan) scan();
+    *w = wear;
+    U();
+    return w->design_mwh > 0 ? 0 : -1;
+}
+
 /* system batteries that report in mW (some report "relative" units only), not a
    UPS. Only their paths are kept: an open handle would stand in the way of the
    device being removed or updated. */
@@ -70,6 +92,7 @@ static void scan(void)
 {
     for (int i = 0; i < nbat; i++) ph_free(bat_path[i]);
     nbat = 0;
+    memset(&wear, 0, sizeof wear);
     next_scan = ph_ms() + SCAN_MS;
     HDEVINFO di = SetupDiGetClassDevsW(&bat_guid, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
     if (di == INVALID_HANDLE_VALUE) return;
@@ -99,6 +122,7 @@ static void scan(void)
                 if (p) {
                     lstrcpynW(p, det->DevicePath, n);
                     bat_path[nbat++] = p;
+                    wear_add(&bi);
                 }
             }
             CloseHandle(h);

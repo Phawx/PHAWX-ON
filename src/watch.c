@@ -10,6 +10,7 @@
 #define SLOW_MS  30000
 #define SOON_MS  400        /* after a power setting became active */
 #define IDLE_MS  120000
+#define PLAN_MS  4000       /* what AutoTDP held in the old plan: by then it has let go of it (plan_check) */
 
 static struct { void (*look)(void); volatile LONG on; } w[4];
 
@@ -32,6 +33,7 @@ static int any(void)
     return n;
 }
 
+void ph_watch_plan(void) { post(WT_PLAN); }
 void ph_watch_soon(void) { if (any()) post(WT_SOON); }
 
 static int covers_screen(void)
@@ -57,6 +59,11 @@ static UINT every(void)
 void ph_watch_tick(int why)
 {
     if (!g_main) return;
+    if (why == WT_PLAN) {
+        KillTimer(g_main, TM_WATCH + WT_PLAN);
+        if (wp_moved()) SetTimer(g_main, TM_WATCH + WT_PLAN, PLAN_MS, NULL);
+        return;
+    }
     if (why == WT_TIMER)
         for (int i = 0; i < PH_ARRAY(w); i++) if (w[i].look && w[i].on) w[i].look();
     /* Windows may put it together with other wake-ups */

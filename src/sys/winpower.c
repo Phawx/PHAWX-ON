@@ -35,6 +35,16 @@ DG(G_LATPERF,        0x619b7505, 0x003b, 0x4e82, 0xb7, 0xa6, 0x4d, 0xd2, 0x9c, 0
 DG(G_LATPERF1,       0x619b7505, 0x003b, 0x4e82, 0xb7, 0xa6, 0x4d, 0xd2, 0x9c, 0x30, 0x09, 0x72);
 DG(G_LATUNPARK,      0x616cdaa5, 0x695e, 0x4545, 0x97, 0xad, 0x97, 0xdc, 0x2d, 0x1b, 0xdd, 0x88);
 DG(G_LATUNPARK1,     0x616cdaa5, 0x695e, 0x4545, 0x97, 0xad, 0x97, 0xdc, 0x2d, 0x1b, 0xdd, 0x89);
+DG(G_INCTHR,         0x06cadf0e, 0x64ed, 0x448a, 0x89, 0x27, 0xce, 0x7b, 0xf9, 0x0e, 0xb3, 0x5d);
+DG(G_INCTHR1,        0x06cadf0e, 0x64ed, 0x448a, 0x89, 0x27, 0xce, 0x7b, 0xf9, 0x0e, 0xb3, 0x5e);
+DG(G_DECTHR,         0x12a0ab44, 0xfe28, 0x4fa9, 0xb3, 0xbd, 0x4b, 0x64, 0xf4, 0x49, 0x60, 0xa6);
+DG(G_DECTHR1,        0x12a0ab44, 0xfe28, 0x4fa9, 0xb3, 0xbd, 0x4b, 0x64, 0xf4, 0x49, 0x60, 0xa7);
+DG(G_INCTIME,        0x984cf492, 0x3bed, 0x4488, 0xa8, 0xf9, 0x42, 0x86, 0xc9, 0x7b, 0xf5, 0xaa);
+DG(G_INCTIME1,       0x984cf492, 0x3bed, 0x4488, 0xa8, 0xf9, 0x42, 0x86, 0xc9, 0x7b, 0xf5, 0xab);
+DG(G_DECTIME,        0xd8edeb9b, 0x95cf, 0x4f95, 0xa7, 0x3c, 0xb0, 0x61, 0x97, 0x36, 0x93, 0xc8);
+DG(G_DECTIME1,       0xd8edeb9b, 0x95cf, 0x4f95, 0xa7, 0x3c, 0xb0, 0x61, 0x97, 0x36, 0x93, 0xc9);
+DG(G_INCPOL,         0x465e1f50, 0xb610, 0x473a, 0xab, 0x58, 0x00, 0xd1, 0x07, 0x7d, 0xc4, 0x18);
+DG(G_INCPOL1,        0x465e1f50, 0xb610, 0x473a, 0xab, 0x58, 0x00, 0xd1, 0x07, 0x7d, 0xc4, 0x19);
 DG(G_PERFCHECK,      0x4d2b0152, 0x7d5c, 0x498b, 0x88, 0xe2, 0x34, 0x34, 0x53, 0x92, 0xa2, 0xc5);
 
 /* sleep, PCI Express and the SSD */
@@ -44,22 +54,30 @@ DG(G_WAKETIMER,      0xbd3b718a, 0x0680, 0x4d9d, 0x8a, 0xb2, 0xe1, 0xd2, 0xb4, 0
 DG(G_SUB_PRESENCE,   0x8619b916, 0xe004, 0x4dd8, 0x9b, 0x66, 0xda, 0xe8, 0x6f, 0x80, 0x66, 0x98);
 DG(G_BUDGET,         0x9fe527be, 0x1b70, 0x48da, 0x93, 0x0d, 0x7b, 0xcf, 0x17, 0xb4, 0x49, 0x90);
 DG(G_STANDBYNET,     0xf15576e8, 0x98b7, 0x4186, 0xb9, 0x44, 0xea, 0xfa, 0x66, 0x44, 0x02, 0xd9);
+DG(G_UNATTEND,       0x7bc4a2f9, 0xd8fc, 0x4469, 0xb0, 0x7b, 0x33, 0xeb, 0x78, 0x5a, 0xac, 0xa0);
+DG(G_DEVIDLE,        0x4faab71a, 0x92e5, 0x4726, 0xb5, 0x31, 0x22, 0x45, 0x59, 0x67, 0x2d, 0x19);
 DG(G_SUB_PCIE,       0x501a4d13, 0x42af, 0x4429, 0x9f, 0xd1, 0xa8, 0x21, 0x8c, 0x26, 0x8e, 0x20);
 DG(G_ASPM,           0xee12f906, 0xd277, 0x404b, 0xb6, 0xda, 0xe5, 0xfa, 0x1a, 0x57, 0x6d, 0xf5);
 DG(G_SUB_DISK,       0x0012ee47, 0x9041, 0x4b5d, 0x9b, 0x77, 0x53, 0x5f, 0xba, 0x8b, 0x14, 0x42);
 DG(G_NVMEIDLE,       0xd639518a, 0xe56d, 0x4345, 0x8a, 0xf2, 0xb9, 0xf3, 0x2f, 0xb2, 0x61, 0x09);
 DG(G_NVMELAT,        0xfc95af4d, 0x40e7, 0x4b6d, 0x83, 0x5a, 0x56, 0xd1, 0x31, 0xdb, 0xc8, 0x0e);
+DG(G_NVMEIDLE2,      0xd3d55efd, 0xc1ff, 0x424e, 0x9d, 0xc3, 0x44, 0x1b, 0xe7, 0x83, 0x30, 0x10);
+DG(G_NVMELAT2,       0xdbc9e238, 0x6de9, 0x49e3, 0x92, 0xcd, 0x8c, 0x2b, 0x49, 0x46, 0xb4, 0x72);
+DG(G_DISKMAX,        0x51dea550, 0xbb38, 0x4bc4, 0x99, 0x1b, 0xea, 0xcf, 0x37, 0xbe, 0x5e, 0xc8);
+/* which plan is active */
+DG(G_PLAN,           0x31f9f286, 0x5084, 0x42fe, 0xb7, 0x20, 0x2b, 0x02, 0x64, 0x99, 0x37, 0x63);
 
 /* the Intel graphics driver's settings (gpu/intel.c) */
 const GUID GUID_SUB_IGFX_ = { 0x44f3beca, 0xa7c0, 0x460e, { 0x9d, 0xf2, 0xbb, 0x8b, 0x99, 0xe0, 0xcb, 0xa6 } };
 
 DG(OV_BEST_EFF,      0x961cc777, 0x2547, 0x4f9d, 0x81, 0x74, 0x7d, 0x86, 0x18, 0x1b, 0x8a, 0x7a);
 DG(OV_BALANCED,      0x00000000, 0x0000, 0x0000, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
+DG(OV_BETTER_PERF,   0x3af9b8d9, 0x7c97, 0x431d, 0xad, 0x78, 0x34, 0xa8, 0xbf, 0xea, 0x43, 0x9f);
 DG(OV_BEST_PERF,     0xded574b5, 0x45a0, 0x4f42, 0x87, 0x37, 0x46, 0x34, 0x5c, 0x09, 0xc2, 0x38);
 
 #define SUBP (&GUID_SUB_PROCESSOR_)
 #define COMMIT_GAP_MS 250
-#define MAX_TOUCH 64
+#define MAX_TOUCH 192            /* a setting takes one entry in the plan and one in each power mode */
 
 typedef DWORD (WINAPI *pfn_set_ov)(const GUID *);     /* the old one takes a GUID by value: the same call on x64 */
 typedef DWORD (WINAPI *pfn_get_ov)(GUID *);
@@ -107,6 +125,26 @@ static BOOL CALLBACK lock_init(PINIT_ONCE o, PVOID p, PVOID *ctx)
 
 static void LK(void) { InitOnceExecuteOnce(&wl_once, lock_init, NULL, NULL); ph_lock(&wl); }
 static void UL(void) { LeaveCriticalSection(&wl); }
+
+static int active_scheme(GUID *g);
+static int ov_get(int src, GUID *g);
+
+/* The power modes that are chosen, but for Balanced, which has no values of its own. A mode is a
+   small plan: Microsoft lets it hold settings of the processor (and of graphics) and offers the
+   same calls for it (powercfg's documentation: overlay schemes). Where it has a value, that one
+   counts, else the plan's. */
+static int modes(GUID m[2])
+{
+    int n = 0;
+    for (int src = 0; src < 2; src++)
+        if (!ov_get(src, &m[n]) && !IsEqualGUID(&m[n], &OV_BALANCED) && !(n && IsEqualGUID(&m[0], &m[n]))) n++;
+    return n;
+}
+
+static int is_mode(const GUID *g)
+{
+    return IsEqualGUID(g, &OV_BEST_EFF) || IsEqualGUID(g, &OV_BEST_PERF) || IsEqualGUID(g, &OV_BETTER_PERF);
+}
 
 static int active_scheme(GUID *g)
 {
@@ -176,18 +214,18 @@ static void arm_commit(void)
     SetThreadpoolTimer(ctimer, &ft, 0, 0);
 }
 
-static int write_ex(const GUID *sub, const GUID *set, DWORD ac, DWORD dc, ph_ctl *owner)
+/* one setting of one plan or power mode; under the lock */
+static int write_to(const GUID *sch, const GUID *sub, const GUID *set, DWORD ac, DWORD dc, ph_ctl *owner)
 {
-    GUID sch;
     DWORD cac, cdc;
-    int r = -1;
-    LK();
-    if (active_scheme(&sch) || read_pair(&sch, sub, set, &cac, &cdc)) goto out;
-    wtouch *t = find_touch(&sch, sub, set);
+    if (read_pair(sch, sub, set, &cac, &cdc)) return -1;
+    wtouch *t = find_touch(sch, sub, set);
     if (!t) {
-        if (ntt >= MAX_TOUCH) goto out;
-        t = &tt[ntt++];
-        t->r = (jrec){ .scheme = sch, .sub = *sub, .set = *set };
+        /* one that is not in use any more */
+        for (int i = 0; i < ntt && !t; i++) if (!tt[i].mod && !IsEqualGUID(&tt[i].r.scheme, sch)) t = &tt[i];
+        if (!t && ntt >= MAX_TOUCH) return -1;
+        if (!t) t = &tt[ntt++];
+        t->r = (jrec){ .scheme = *sch, .sub = *sub, .set = *set };
         t->mod = 0;
     }
     if (!t->mod) {
@@ -203,19 +241,52 @@ static int write_ex(const GUID *sub, const GUID *set, DWORD ac, DWORD dc, ph_ctl
             jdirty = 1;
             journal_sync();
         }
-        if (write_pair(&sch, sub, set, ac, dc)) goto out;
+        if (write_pair(sch, sub, set, ac, dc)) return -1;
         pending = 1;
         arm_commit();
     }
     t->owner = owner;
-    r = 0;
-out:
+    return 0;
+}
+
+static int sub_deaf(const ph_ctl *c, wchar_t *b, int n)
+{
+    lstrcpynW(b, L"Windows' power mode has its own value and keeps it", n);
+    return TONE_BAD;
+}
+
+/* The plan first. A power mode that has no value of its own then reads like the plan. */
+static int write_ex(const GUID *sub, const GUID *set, DWORD ac, DWORD dc, ph_ctl *owner)
+{
+    GUID sch, m[2];
+    DWORD cac, cdc;
+    LK();
+    int r = active_scheme(&sch) ? -1 : write_to(&sch, sub, set, ac, dc, owner);
+    for (int i = 0, n = !r && IsEqualGUID(sub, SUBP) ? modes(m) : 0; i < n; i++) {
+        wtouch *t = find_touch(&m[i], sub, set);
+        if (read_pair(&m[i], sub, set, &cac, &cdc) || (cac == ac && cdc == dc && !(t && t->mod))) continue;
+        int bad = write_to(&m[i], sub, set, ac, dc, owner) || read_pair(&m[i], sub, set, &cac, &cdc) || cac != ac || cdc != dc;
+        if (bad) ph_log("winpower: the power mode keeps its own value of %08x", (unsigned)set->Data1);
+        if (bad && owner && !owner->sub) owner->sub = sub_deaf;
+        else if (!bad && owner && owner->sub == sub_deaf) owner->sub = NULL;
+    }
     UL();
     return r;
 }
 
+/* the value that counts now, for the source in use */
+static int read_now(const GUID *set, DWORD *v)
+{
+    GUID g;
+    int src = !g_plat.on_ac;
+    if (!ov_get(src, &g) && !IsEqualGUID(&g, &OV_BALANCED) &&
+        !(src ? PowerReadDCValueIndex : PowerReadACValueIndex)(NULL, &g, SUBP, set, v)) return 0;
+    return wp_read(SUBP, set, src, v);
+}
+
 static void restore_touch(wtouch *t, const GUID *act)
 {
+    if (is_mode(&t->r.scheme)) act = &t->r.scheme;
     if (!t->mod) return;
     write_pair(&t->r.scheme, &t->r.sub, &t->r.set, t->r.ac, t->r.dc);
     t->mod = 0;
@@ -272,7 +343,7 @@ static void ov_back(void)
     }
 }
 
-static int deactivated(ph_ctl *o) { return o && !o->active; }
+static int deactivated(ph_ctl *o) { return o && !o->active && !(o->two_src && o->dc); }
 
 static void restore_deactivated(void)
 {
@@ -326,7 +397,7 @@ int wp_set_epp(int cls, int pct)
 int wp_get_epp(int cls)
 {
     DWORD v;
-    if (wp_read(SUBP, cls == 1 ? &G_PERFEPP1 : &G_PERFEPP, !g_plat.on_ac, &v)) return -1;
+    if (read_now(cls == 1 ? &G_PERFEPP1 : &G_PERFEPP, &v)) return -1;
     return (int)v;
 }
 
@@ -370,11 +441,16 @@ static wpm M_HIBER = { &G_HIBERNATE, NULL, &G_SUB_SLEEP }, M_WAKET = { &G_WAKETI
 static wpm M_BUDGET = { &G_BUDGET, NULL, &G_SUB_PRESENCE }, M_SBNET = { &G_STANDBYNET, NULL, &GUID_SUB_NONE_ };
 static wpm M_ASPM = { &G_ASPM, NULL, &G_SUB_PCIE };
 static wpm M_NVMEIDLE = { &G_NVMEIDLE, NULL, &G_SUB_DISK }, M_NVMELAT = { &G_NVMELAT, NULL, &G_SUB_DISK };
+static wpm M_NVMEIDLE2 = { &G_NVMEIDLE2, NULL, &G_SUB_DISK }, M_NVMELAT2 = { &G_NVMELAT2, NULL, &G_SUB_DISK };
+static wpm M_DISKMAX = { &G_DISKMAX, NULL, &G_SUB_DISK };
+static wpm M_UNATT = { &G_UNATTEND, NULL, &G_SUB_SLEEP }, M_DEVIDLE = { &G_DEVIDLE, NULL, &GUID_SUB_NONE_ };
 
-enum { A_HYB = 1, A_EPP = 2, A_OV = 4, A_FLAT = 8, A_OLD = 16 };
-/* A_FLAT: only on CPUs with one kind of core. A_OLD: not from Windows 11 24H2 on, which goes by its own rule there. */
+enum { A_HYB = 1, A_EPP = 2, A_OV = 4, A_FLAT = 8, A_OLD = 16, A_TWO = 32 };
+/* A_FLAT: only on CPUs with one kind of core. A_OLD: not from Windows 11 24H2 on, which goes by its own rule there.
+   A_TWO: a sleeping PC is unplugged without Phawx ON, so the values for the charger and the battery are both in the plan. */
 
 static void reapply_shared(const ph_ctl *c);
+static void restore_setting(const GUID *set);
 
 /* the EPP of all cores leaves out a kind of core whose own row is set */
 static int own_epp(int cls)
@@ -383,11 +459,57 @@ static int own_epp(int cls)
     return k && k->active && !(k->flags & CF_HIDDEN);
 }
 
+/* what a two_src row wants for each source; the one that is at Default keeps Windows' own */
+static int two_vals(ph_ctl *c, DWORD v[2], wtouch **pt)
+{
+    const wpm *m = c->ctx;
+    GUID sch;
+    DWORD own[2];
+    if (active_scheme(&sch)) return -1;
+    wtouch *t = *pt = find_touch(&sch, m->sub, m->g0);
+    if (t && t->mod) { own[0] = t->r.ac; own[1] = t->r.dc; }
+    else if (read_pair(&sch, m->sub, m->g0, &own[0], &own[1])) return -1;
+    int any = 0;
+    for (int s = 0; s < 2; s++) {
+        int32_t x;
+        int on = cfg_dc_get(c, s, &x);
+        v[s] = on ? (DWORD)PH_CLAMP(x, c->min, c->max) : own[s];
+        any |= on;
+    }
+    return any;
+}
+
+void wp_sources(ph_ctl *c)
+{
+    DWORD v[2];
+    wtouch *t;
+    LK();
+    int any = two_vals(c, v, &t);
+    if (any > 0 && !(t && t->owner == c && (t->mod ? t->r.now_ac == v[0] && t->r.now_dc == v[1] : t->r.ac == v[0] && t->r.dc == v[1])))
+        write_ex(((const wpm *)c->ctx)->sub, ((const wpm *)c->ctx)->g0, v[0], v[1], c);
+    else if (!any) {
+        restore_deactivated();
+        if (pending) arm_commit();
+    }
+    UL();
+}
+
 static int gen_set(ph_ctl *c, int32_t v)
 {
     const wpm *m = c->ctx;
     const GUID *const *g = c->ctx, *sub = m->sub ? m->sub : SUBP;
     DWORD d = (DWORD)(v < 0 ? 0 : v);
+    if (c->two_src) {
+        DWORD b[2];
+        wtouch *t;
+        LK();
+        int r = two_vals(c, b, &t);
+        b[cfg_dc_in()] = d;
+        if (!c->dc) b[0] = b[1] = d;
+        r = r < 0 ? -1 : write_ex(sub, g[0], b[0], b[1], c);
+        UL();
+        return r;
+    }
     for (int i = 0; i < 2; i++) {
         if (!g[i] || (c->ctx == &M_EPP && own_epp(i))) continue;
         if (write_ex(sub, g[i], d, d, c) && !i) return -1;
@@ -399,7 +521,7 @@ static int gen_get(ph_ctl *c, int32_t *out)
 {
     const wpm *m = c->ctx;
     DWORD v;
-    if (wp_read(m->sub ? m->sub : SUBP, m->g0, !g_plat.on_ac, &v)) return -1;
+    if (m->sub ? wp_read(m->sub, m->g0, !g_plat.on_ac, &v) : read_now(m->g0, &v)) return -1;
     *out = v > INT32_MAX ? INT32_MAX : (int32_t)v;
     return 0;
 }
@@ -436,7 +558,7 @@ static int cores_get(ph_ctl *c, int32_t *out)
     const wcores *w = c->ctx;
     int n = class_cores(w->cls);
     DWORD v;
-    if (n <= 0 || wp_read(SUBP, w->max, !g_plat.on_ac, &v)) return -1;
+    if (n <= 0 || read_now(w->max, &v)) return -1;
     int k = park_up ? (int)((v * (DWORD)n + 99) / 100) : (int)(v * (DWORD)n / 100);
     *out = PH_CLAMP(k, 1, n);
     return 0;
@@ -461,6 +583,7 @@ static int mode_set(ph_ctl *c, int32_t v)
             journal_sync();
         }
         r = ov_set(src, ov_list[v]);
+        if (!r) ph_watch_plan();
     }
     UL();
     return r;
@@ -507,6 +630,51 @@ static void fmt_after(const ph_ctl *c, int32_t v, wchar_t *b, int n)
     else ph_swprintf(b, n, L"%d h", m / 60);
 }
 
+/* ---------- a calmer CPU ----------
+   What makes Windows slow to raise the clocks and quick to lower them: settings that Microsoft
+   documents for its processor power management. One that has a row of its own here follows that. */
+
+static const struct { const GUID *g[2]; DWORD v; } calm[] = {
+    { { &G_INCTHR, &G_INCTHR1 }, 90 },          /* % busy before a higher clock */
+    { { &G_DECTHR, &G_DECTHR1 }, 70 },          /* % busy below which a lower one will do */
+    { { &G_INCTIME, &G_INCTIME1 }, 3 },         /* checks in a row before going up */
+    { { &G_DECTIME, &G_DECTIME1 }, 1 },
+    { { &G_INCPOL, &G_INCPOL1 }, 0 },           /* to the clock the load needs, not to the top */
+    { { &G_LATPERF, &G_LATPERF1 }, 0 },         /* no full speed for each input or app start */
+    { { &G_LATUNPARK, &G_LATUNPARK1 }, 0 },
+    { { &G_BOOSTMODE, NULL }, 3 },              /* efficient */
+    { { &G_AUTOWINDOW, NULL }, 100000 },        /* us that the CPU looks back at when it picks clocks by itself */
+};
+
+static int own_row(const GUID *g, const ph_ctl *but);
+
+static int calm_set(ph_ctl *c, int32_t on)
+{
+    GUID act;
+    if (on) {
+        for (int i = 0; i < PH_ARRAY(calm); i++)
+            for (int j = 0; j < 2; j++)     /* a setting this Windows does not have is left out */
+                if (calm[i].g[j] && !own_row(calm[i].g[j], c)) write_ex(SUBP, calm[i].g[j], calm[i].v, calm[i].v, c);
+        return 0;
+    }
+    LK();
+    int has = active_scheme(&act) == 0;
+    for (int i = 0; i < ntt; i++) if (tt[i].owner == c) restore_touch(&tt[i], has ? &act : NULL);
+    journal_sync();
+    if (pending) arm_commit();
+    UL();
+    return 0;
+}
+
+static int calm_get(ph_ctl *c, int32_t *out) { *out = c->active && c->val; return 0; }
+
+static int calm_sub(const ph_ctl *c, wchar_t *b, int n)
+{
+    lstrcpynW(b, L"Clocks go up late and come down early", n);
+    return TONE_DIM;
+}
+
+static const wchar_t *const devidle_ch[] = { L"Stay ready", L"Save power", NULL };
 static const wchar_t *const net_ch[] = { L"Off", L"On", L"Managed by Windows", NULL };
 static const wchar_t *const timer_ch[] = { L"Off", L"On", L"Important only", NULL };
 static const wchar_t *const aspm_ch[] = { L"Off", L"Moderate", L"Maximum", NULL };
@@ -544,6 +712,7 @@ void wp_release(ph_ctl *c)
     { .key = k, .label = l, .type = CT_TOGGLE, .page = pg, .order = o, .flags = fl, .def = dflt, \
       .fmt = fmt_onoff, .get = gen_get, .set = gen_set, .release = wp_release, .ctx = &m, .arg = a }
 #define HD(l, pg, o, fl, a) { .key = NULL, .label = l, .type = CT_HEADER, .page = pg, .order = o, .flags = fl, .arg = a }
+#define SLEEP (CF_OPTIONAL | CF_PROFILE)
 #define CO(k, l, o, w, a) \
     { .key = k, .label = l, .type = CT_SLIDER, .page = PG_QUICK, .order = o, .flags = OPTA, .min = 1, .max = 1, \
       .step = 1, .def = 1, .fmt = fmt_cores, .get = cores_get, .set = cores_set, .release = wp_release, .ctx = &w, .arg = a }
@@ -583,16 +752,24 @@ static ph_ctl ctls[] = {
     SL("power.minstate", L"Min processor state", PG_SYSTEM, 11, OPT, 0, 100, 5, 5, L"%", fmt_pct, M_THRMIN, 0),
     SL("power.maxstate", L"Max processor state", PG_SYSTEM, 12, OPT, 0, 100, 5, 100, L"%", fmt_pct, M_THRMAX, 0),
 
+    { .key = "power.calm", .label = L"Calm CPU", .type = CT_TOGGLE, .page = PG_SYSTEM, .order = 12, .flags = OPT, .fmt = fmt_onoff,
+      .get = calm_get, .set = calm_set, .sub = calm_sub, .release = wp_release },
+
     HD(L"Sleep", PG_SYSTEM, 13, 0, 0),
-    SL("power.hibernate", L"Hibernate after sleeping", PG_SYSTEM, 14, CF_OPTIONAL, 0, 43200, 900, 0, NULL, fmt_after, M_HIBER, 0),
-    SL("power.budget", L"Hibernate after battery loss", PG_SYSTEM, 15, CF_OPTIONAL, 0, 50, 1, 5, L"%", fmt_pct, M_BUDGET, A_OLD),
-    CH("power.sleepnet", L"Network while asleep", PG_SYSTEM, 16, CF_OPTIONAL, net_ch, 1, M_SBNET, 0),
-    CH("power.waketimer", L"Timers that wake the PC", PG_SYSTEM, 17, CF_OPTIONAL, timer_ch, 1, M_WAKET, 0),
+    SL("power.hibernate", L"Hibernate after sleeping", PG_SYSTEM, 14, SLEEP, 0, 43200, 900, 0, NULL, fmt_after, M_HIBER, A_TWO),
+    SL("power.budget", L"Hibernate after battery loss", PG_SYSTEM, 15, SLEEP, 0, 50, 1, 5, L"%", fmt_pct, M_BUDGET, A_OLD | A_TWO),
+    SL("power.unattend", L"Sleep again after waking by itself", PG_SYSTEM, 15, SLEEP, 60, 1800, 60, 120, NULL, fmt_after, M_UNATT, A_TWO),
+    CH("power.sleepnet", L"Network while asleep", PG_SYSTEM, 16, SLEEP, net_ch, 1, M_SBNET, A_TWO),
+    CH("power.waketimer", L"Timers that wake the PC", PG_SYSTEM, 17, SLEEP, timer_ch, 1, M_WAKET, A_TWO),
 
     HD(L"Devices", PG_SYSTEM, 18, 0, 0),
     CH("power.aspm", L"PCI Express power saving", PG_SYSTEM, 19, OPT, aspm_ch, 1, M_ASPM, 0),
+    CH("power.devidle", L"Idle devices", PG_SYSTEM, 19, OPT | CF_ADVANCED, devidle_ch, 0, M_DEVIDLE, 0),
     SL("power.nvmeidle", L"SSD idle after", PG_SYSTEM, 19, ADV, 0, 2000, 50, 100, NULL, fmt_ms, M_NVMEIDLE, 0),
     SL("power.nvmelat", L"SSD may take to wake", PG_SYSTEM, 19, ADV, 0, 500, 5, 50, NULL, fmt_ms, M_NVMELAT, 0),
+    SL("power.nvmeidle2", L"SSD deep idle after", PG_SYSTEM, 19, ADV, 0, 10000, 250, 2000, NULL, fmt_ms, M_NVMEIDLE2, 0),
+    SL("power.nvmelat2", L"SSD may take to wake from that", PG_SYSTEM, 19, ADV, 0, 1000, 10, 100, NULL, fmt_ms, M_NVMELAT2, 0),
+    SL("power.diskmax", L"SSD power limit", PG_SYSTEM, 19, OPT | CF_ADVANCED, 10, 100, 10, 100, L"%", fmt_pct, M_DISKMAX, 0),
 
     HD(L"Processor tuning", PG_SYSTEM, 20, CF_ADVANCED, 0),
     TG("power.autonomous", L"Autonomous mode", PG_SYSTEM, 21, ADV, 1, M_AUTO, 0),
@@ -605,6 +782,100 @@ static ph_ctl ctls[] = {
 };
 
 static ph_clk winclk;
+
+/* another row that is set has this processor setting */
+static int own_row(const GUID *g, const ph_ctl *but)
+{
+    for (int i = 0; i < PH_ARRAY(ctls); i++) {
+        const ph_ctl *k = &ctls[i];
+        const GUID *const *h = k->ctx;
+        if (k != but && h && k->active && !(k->flags & CF_HIDDEN) && (h[0] == g || h[1] == g)) return 1;
+    }
+    return 0;
+}
+
+static ph_ctl *calm_row(void)
+{
+    ph_ctl *c = ctls;
+    while (c->set != calm_set) c++;
+    return c;
+}
+
+/* AutoTDP wants the clocks where it put them. Windows raises every core on a hint such as an
+   input or an app that starts, which these two settings size. */
+static LONG hint_off;
+
+void wp_latency_hint(int off)
+{
+    static const GUID *const g[] = { &G_LATPERF, &G_LATPERF1, &G_LATUNPARK, &G_LATUNPARK1 };
+    if (off == hint_off) return;
+    hint_off = off;
+    for (int i = 0; i < PH_ARRAY(g); i++) {
+        if (own_row(g[i], NULL)) continue;
+        if (off) wp_write_both(SUBP, g[i], 0);
+        else restore_setting(g[i]);
+    }
+    ph_ctl *c = calm_row();
+    if (!off && c->active && c->val) calm_set(c, 1);
+}
+
+/* Another plan or power mode is active. The rows' values go back to what they were where they
+   are not used any more, and are written where they count now. What AutoTDP holds in the old
+   plan it puts back itself (plan_check) to what it found there, so the last of it goes a little later. */
+int wp_moved(void)
+{
+    static uint64_t moved;
+    static GUID seen, seen_m[2];
+    GUID act, m[2] = { OV_BALANCED, OV_BALANCED };
+    ph_ctl *todo[PH_ARRAY(ctls) + 4];
+    int n = 0, later = 0;
+    LK();
+    if (active_scheme(&act)) { UL(); return 0; }
+    int nm = modes(m), other = !IsEqualGUID(&act, &seen);
+    if (other) moved = ph_ms();
+    int ripe = ph_ms() - moved >= 3500;
+    if (nm < 2) m[1] = OV_BALANCED;
+    if (!nm) m[0] = OV_BALANCED;
+    /* Windows also calls after each write of ours: then there is nothing to do, or it would go on for ever */
+    other |= memcmp(m, seen_m, sizeof m) != 0;
+    seen = act;
+    memcpy(seen_m, m, sizeof m);
+    for (int i = 0; i < ntt; i++) {
+        wtouch *t = &tt[i];
+        ph_ctl *o = t->owner;
+        int mode = is_mode(&t->r.scheme), here = IsEqualGUID(&t->r.scheme, &act), held = !o || autotdp_owns(o);
+        for (int k = 0; k < nm; k++) here |= IsEqualGUID(&t->r.scheme, &m[k]);
+        if (other && o && !held && !deactivated(o)) {
+            int k = 0;
+            while (k < n && todo[k] != o) k++;
+            if (k == n && n < PH_ARRAY(todo)) todo[n++] = o;
+        }
+        if (here || !t->mod) continue;
+        if (held && !mode && autotdp_running() && !ripe) { later = 1; continue; }
+        restore_touch(t, &act);
+    }
+    /* a new mode has values of its own: what AutoTDP has set in the plan goes there too */
+    for (int i = 0, k = ntt; other && nm && i < k; i++) {
+        jrec r = tt[i].r;
+        DWORD ac, dc;
+        if (tt[i].mod && !tt[i].owner && IsEqualGUID(&r.scheme, &act) && !read_pair(&act, &r.sub, &r.set, &ac, &dc))
+            write_ex(&r.sub, &r.set, ac, dc, NULL);
+    }
+    journal_sync();
+    UL();
+    for (int i = 0; i < n; i++) {
+        if (todo[i]->two_src) wp_sources(todo[i]);
+        else todo[i]->set(todo[i], todo[i]->val);
+    }
+    /* the CPU max clock where it works through the frequency caps */
+    ph_ctl *x = ph_ctl_find("auto.cpumax");
+    if (other && x && x->active && x->val > 0 && ph_cpu_clk() == &winclk && !autotdp_owns(x)) x->set(x, x->val);
+    if (other && hint_off) { hint_off = 0; wp_latency_hint(1); }
+    LK();
+    if (pending) arm_commit();
+    UL();
+    return later;
+}
 
 static void reapply_shared(const ph_ctl *c)
 {
@@ -630,6 +901,7 @@ static void reapply_shared(const ph_ctl *c)
         k->set(k, k->val);
         if (n + 2 <= PH_ARRAY(hit)) { hit[n++] = g[0]; hit[n++] = g[1]; }
     }
+    if (calm_row()->active && calm_row()->val) calm_set(calm_row(), 1);
 }
 
 /* ---------- Windows frequency cap clock domain ---------- */
@@ -773,7 +1045,7 @@ static void journal_recover(void)
         if (read_pair(&r[i].scheme, &r[i].sub, &r[i].set, &ac, &dc)) continue;
         write_pair(&r[i].scheme, &r[i].sub, &r[i].set, r[i].now_ac == ANY || ac == r[i].now_ac ? r[i].ac : ac,
                    r[i].now_dc == ANY || dc == r[i].now_dc ? r[i].dc : dc);
-        if (has && IsEqualGUID(&r[i].scheme, &act)) hit = 1;
+        if ((has && IsEqualGUID(&r[i].scheme, &act)) || is_mode(&r[i].scheme)) hit = 1;
     }
     if (n) ph_log("winpower: restored %d settings left by an unclean exit", n);
     for (int i = 0; i < 2; i++) if (ov_theirs(i)) ov.mod &= ~(1u << i);
@@ -803,6 +1075,41 @@ void wp_cfg_loaded(void)
     migrate("cpu.parkmax", g_plat.hybrid ? "cpu.cores_e" : "cpu.cores", 0);
 }
 
+/* ---------- another plan or power mode ---------- */
+
+typedef ULONG (CALLBACK *plan_cb)(PVOID, ULONG, PVOID);
+typedef struct { plan_cb fn; PVOID ctx; } subscriber;       /* DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS */
+typedef DWORD (WINAPI *notify_fn)(LPCGUID, DWORD, HANDLE, PHPOWERNOTIFY);
+typedef DWORD (WINAPI *unnotify_fn)(HPOWERNOTIFY);
+typedef void (WINAPI *mode_cb)(int, PVOID);
+typedef HRESULT (WINAPI *mode_fn)(ULONG, mode_cb, PVOID, PVOID *);
+typedef HRESULT (WINAPI *unmode_fn)(PVOID);
+
+static ULONG CALLBACK on_plan(PVOID ctx, ULONG type, PVOID set) { ph_watch_plan(); return 0; }
+static void WINAPI on_mode(int mode, PVOID ctx) { ph_watch_plan(); }
+
+/* Windows calls when it happens: nothing to look at in between */
+static void listen(int on)
+{
+    static HPOWERNOTIFY h;
+    static PVOID hm;
+    static subscriber p = { on_plan, NULL };
+    HMODULE m = GetModuleHandleW(L"powrprof.dll");
+    if (on) {
+        notify_fn f = (notify_fn)(void *)GetProcAddress(m, "PowerSettingRegisterNotification");
+        mode_fn g = (mode_fn)(void *)GetProcAddress(m, "PowerRegisterForEffectivePowerModeNotifications");
+        if (f && !h && f(&G_PLAN, 2, &p, &h) != ERROR_SUCCESS) h = NULL;        /* DEVICE_NOTIFY_CALLBACK */
+        if (g && !hm && g(1, on_mode, NULL, &hm)) hm = NULL;                    /* EFFECTIVE_POWER_MODE_V1 */
+        return;
+    }
+    unnotify_fn f = (unnotify_fn)(void *)GetProcAddress(m, "PowerSettingUnregisterNotification");
+    unmode_fn g = (unmode_fn)(void *)GetProcAddress(m, "PowerUnregisterFromEffectivePowerModeNotifications");
+    if (f && h) f(h);
+    if (g && hm) g(hm);
+    h = NULL;
+    hm = NULL;
+}
+
 static int wp_init(void)
 {
     GUID sch;
@@ -827,6 +1134,7 @@ static int wp_init(void)
             c->max = class_cores(((const wcores *)c->ctx)->cls);
             if (c->max < 2) hide = 1;       /* one core: nothing to choose */
         }
+        c->two_src = (c->arg & A_TWO) != 0;
         if ((c->arg & A_EPP) && !g_plat.epp) hide = 1;
         if ((c->arg & A_OLD) && ph_win_build() >= 26100) hide = 1;
         if (c->arg & A_OV) {
@@ -849,12 +1157,16 @@ static int wp_init(void)
 
     winclk.max_mhz = maxmhz;
     ph_register_cpu_clk(&winclk);
+    listen(1);
     return 0;
 }
 
 static void wp_tick(void)
 {
     int need = 0;
+    /* a value for the battery only, from the settings or a profile that was loaded */
+    for (int i = 0; i < PH_ARRAY(ctls); i++)
+        if (ctls[i].two_src && ctls[i].dc && !(ctls[i].flags & CF_HIDDEN)) wp_sources(&ctls[i]);
     LK();
     for (int i = 0; i < ntt && !need; i++)
         if (tt[i].mod && deactivated(tt[i].owner)) need = 1;
@@ -865,6 +1177,8 @@ static void wp_tick(void)
 
 static void wp_shutdown(void)
 {
+    if (!ph_restoring()) listen(0);
+    hint_off = 0;
     if (ctimer && !ph_restoring()) {    /* its callback may be what crashed, or wait for the thread that did */
         SetThreadpoolTimer(ctimer, NULL, 0, 0);
         WaitForThreadpoolTimerCallbacks(ctimer, TRUE);

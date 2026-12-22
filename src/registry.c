@@ -21,8 +21,10 @@ ph_backend *const ph_backends[] = {
     NULL
 };
 
+#ifndef MAX_CTLS            /* the tests start the backends many times */
 #define MAX_CTLS 1024
 #define MAX_CLK  8
+#endif
 
 static ph_ctl *ctls[MAX_CTLS];
 static int nctls;

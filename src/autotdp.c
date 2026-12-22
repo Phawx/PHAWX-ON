@@ -786,6 +786,7 @@ static int park_pct(const knob *k)
 
 static void kn_apply(int game)
 {
+    wp_latency_hint(game);
     for (int i = KN_CORE0; i <= KN_CORE1; i++) {
         knob *k = &kn[i];
         if (!game || !k->on) k->cur = k->home;
@@ -802,6 +803,7 @@ static void kn_apply(int game)
 
 static void kn_restore(void)
 {
+    wp_latency_hint(0);
     plan_check();
     for (int i = 0; i < KN_N; i++) kn_put_back(i);
 }

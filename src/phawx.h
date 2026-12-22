@@ -89,6 +89,7 @@ struct ph_ctl {
     uint8_t            by_text : 1;
     uint8_t            old_index : 1; /* ... and a list position saved by 1.5 still means the same */
     uint8_t            held : 1;      /* ... and the file has a choice that is not offered now */
+    uint8_t            two_src : 1;   /* Windows keeps a value for each power source: the row writes both (wp_sources) */
     uint8_t            zero_top : 2;  /* a clock limit (1 CPU, 2 GPU, 3 uncore): 0 is "No limit", past the highest value */
     int32_t            ac_val;
     int32_t            dc_val;    /* while plugged in: the battery value */
@@ -194,6 +195,7 @@ int  ph_take(HANDLE mutex);                    /* 0 = go on; ReleaseMutex afterw
 enum { WT_TIMER, WT_START, WT_SOON, WT_PLAN };
 void ph_watch(void (*look)(void), int on);     /* look every few seconds while on; any thread */
 void ph_watch_soon(void);              /* a power setting became active: look as soon as Windows is done with it */
+void ph_watch_plan(void);              /* Windows says that another power plan or mode is active */
 void ph_watch_tick(int why);           /* main thread */
 
 /* ---------- undervolting (undervolt.c) ---------- */
@@ -309,6 +311,9 @@ int  wp_get_epp(int cls);                      /* -1 unknown */
 int  wp_set_cores(int cls, int min_pct, int max_pct); /* core parking CPMIN/CPMAXCORES(1) */
 int  wp_set_freq_cap(int cls, int mhz);        /* PROCFREQMAX(1), 0 = none */
 void wp_park_rounds_up(void);                  /* AutoTDP saw Windows round CPMAXCORES up to whole cores */
+void wp_sources(ph_ctl *c);           /* a two_src row's value for the power source not in use was changed */
+int  wp_moved(void);                  /* another power plan or power mode is active: the rows' values move there; 1 = again a little later */
+void wp_latency_hint(int off);        /* AutoTDP has a game: input and app starts no longer send every core to full speed */
 void wp_cfg_loaded(void);                      /* after cfg_load: carry over settings saved by older versions */
 
 /* ---------- display (sys/display.c) ---------- */
@@ -604,6 +609,8 @@ enum { PSRC_NONE, PSRC_PARTS, PSRC_SYSTEM };    /* where a total came from */
 void ph_set_power_reader(int kind, int (*fn)(int *mw));   /* the first one per kind stays */
 void ph_drop_power_reader(int kind, int (*fn)(int *mw));  /* if it is this one */
 int  ph_power_read(ph_power *p);                /* 0 if anything was read */
+typedef struct ph_wear { int design_mwh, full_mwh, cycles; } ph_wear;   /* what it held new, holds now; 0 cycles = not told */
+int ph_battery_wear(ph_wear *w);
 int  ph_battery_mw(void);                       /* the battery's discharge rate alone, -1 on AC */
 int  ph_power_total(const ph_power *p, int *src);   /* battery, else package + GPU; -1 */
 

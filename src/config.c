@@ -272,12 +272,14 @@ int cfg_dc_edit(ph_ctl *c, int set, int32_t v)
         if (fresh) { c->ac_val = c->val; c->ac_active = c->active; }
         int r = ph_ctl_apply(c, v);
         if (!r && fresh) c->dc = 1;
+        if (c->two_src) wp_sources(c);
         return r;
     }
     if (set) { c->dc_val = v; c->dc = 1; }                  /* plugged in: kept for battery */
     else if (c->dc) { c->ac_val = v; c->ac_active = 1; }    /* on battery, which has its own */
     else return ph_ctl_apply(c, v);                         /* on battery, the same value */
     c->dirty = 1;
+    if (c->two_src) wp_sources(c);
     return 0;
 }
 
@@ -288,14 +290,16 @@ void cfg_dc_clear(ph_ctl *c, int set)
         if (!c->dc) return;
         c->dc = 0;
         c->dirty = 1;
+        if (c->two_src && !dc_in) wp_sources(c);
         if (!dc_in) return;
         /* on battery: back to the plugged-in value */
         if (!c->ac_active) ph_ctl_reset(c);
         else if (ph_ctl_apply(c, c->ac_val)) c->val = c->ac_val;
         return;
     }
-    if (dc_in && c->dc) { c->ac_active = 0; c->ac_val = c->def; c->dirty = 1; return; }
-    ph_ctl_reset(c);
+    if (dc_in && c->dc) c->ac_active = 0, c->ac_val = c->def, c->dirty = 1;
+    else ph_ctl_reset(c);
+    if (c->two_src) wp_sources(c);
 }
 
 static void dc_sec_for(const wchar_t *exe, wchar_t *out, int n)
