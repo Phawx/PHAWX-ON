@@ -429,7 +429,8 @@ static int set_gfix(ph_ctl *c, int32_t on)
 
 static int sub_gfix(const ph_ctl *c, wchar_t *b, int n)
 {
-    lstrcpynW(b, wrote & (1u << S_GFX_CLK) ? L"Stays at a fixed clock until sleep or a restart" : L"For AutoTDP. Test clocks can check it", n);
+    lstrcpynW(b, wrote & (1u << S_GFX_CLK) ? autotdp_running() ? L"Stays at a fixed clock until sleep or a restart" :
+               L"At its top clock until sleep or a restart" : L"For AutoTDP. Test clocks can check it", n);
     return TONE_DIM;
 }
 

@@ -7,7 +7,8 @@
 
    What it moves:
    - the CPU and GPU clock caps: up at once when frames fall short, down a step at a
-     time while the frame rate holds;
+     time while the frame rate holds. Where there is no GPU clock to move, the TDP takes
+     its place (ph_tdp_clk): slowing only the CPU would hand its power to the GPU;
    - how many cores Windows may keep unparked, per core type (CPMAXCORES);
    - EPP, how eagerly the CPU clocks up inside the cap;
    - the uncore clock (Intel), which costs power that few games need.
@@ -24,7 +25,8 @@
    rate up. A game that limits itself is simply held where it is.
 
    Where the search stands (struct mark) is kept over a stutter, a check at full speed
-   and a minute in another program, to go straight back to it.
+   and a minute in another program, to go straight back to it. Where a game settled is also
+   kept in the settings file (struct memo), so that its next launch does not start from the top.
 
    Without a game the caps come off and core parking and a tuned EPP go back to the
    user's or Windows' own settings; everything does when AutoTDP stops, and after a
@@ -91,6 +93,9 @@ typedef struct {
     POS;
     ph_clk  *d;
     int      floor, ceil, step, fine;
+    int      base, low;                 /* the floor as set, and the lowest the hardware takes */
+    int      under;                     /* below the floor, as frames nobody asked for were left even there */
+    int      mw;                        /* it is the TDP, in mW */
     int      applied;                   /* -1 = not known, or it could not be set */
     int      failed;                    /* calls in a row that the driver refused */
     uint64_t fail_t;
@@ -98,11 +103,12 @@ typedef struct {
 } dom;
 
 static HANDLE thr, stop_ev;
-static volatile LONG running;
+static volatile LONG running, poke;
 static CRITICAL_SECTION cs, op;
 static INIT_ONCE cs_once = INIT_ONCE_STATIC_INIT;
 static ph_auto_state st;
 static dom dc, dg;
+static uint64_t tdp_t;              /* the TDP was moved: the chip follows it in seconds, not at once */
 static uint64_t last_change;        /* when AutoTDP last changed a cap or a setting */
 
 #define BAD_HOLD_MS   20000         /* a value that cost frames is not tried again for this long (doubling) */
@@ -115,8 +121,15 @@ static uint64_t last_change;        /* when AutoTDP last changed a cap or a sett
 #define COMMIT_MS     400           /* winpower has made a new power setting active by then */
 #define LOAD_MS       30000         /* a loading screen that draws slowly may last this long */
 #define FAIL_MS       3000          /* a drop this soon after a quick clock step is blamed on it */
+#define LITTLE        0.06f         /* this far below what is held, the clocks go up only by that much */
+#define LONE_MS       10000         /* a stutter this long after the last one is taken for one */
+#define SHORT_N       6             /* so many looks in a row, 50 ms apart, before a small shortfall counts */
+#define TDP_DOWN_MS   4000          /* the TDP goes down at most this often, */
+#define TURN_MS       25000         /* between two trials of Windows settings where the TDP is what moves */
+#define TDP_UP_MS     700           /* and up; the chip's firmware works with averages */
 #define CHECK_MS      1000          /* for Windows to park cores after a new limit */
-#define TM_CAPS       15            /* the main window's timer for caps_timer */
+#define TM_CAPS       15            /* the main window's timers: for caps_timer */
+#define TM_FOLLOW     19            /* and for follow_timer */
 #define EPP_STEP      20
 #define EPP_MAX       60
 
@@ -134,7 +147,7 @@ static void UL(void) { LeaveCriticalSection(&cs); }
 /* ---------- controls ---------- */
 
 enum {
-    K_ON, K_TARGET, K_FPS, K_STATUS, K_POWER, K_NOGPU, K_NOGPU2, K_CPUMAX, K_GPUMAX, K_GPUDOM,
+    K_ON, K_TARGET, K_FPS, K_STATUS, K_HINT, K_POWER, K_NOGPU, K_NOGPU2, K_CPUMAX, K_GPUMAX, K_GPUDOM,
     K_HDR, K_TOL, K_RAISE, K_LOWER, K_SETTLE, K_CPUFLOOR, K_CPUCEIL, K_GPUFLOOR, K_GPUCEIL, K_UNCFLOOR, K_UNCCEIL, K_CORES, K_EPP, K_UNC,
     K_COUNT
 };
@@ -171,17 +184,34 @@ static int dom_usable(ph_clk *d)
     return d && d->set_max && d->max_mhz > d->min_mhz && d->max_mhz > 0;
 }
 
+/* what slows the GPU: its clock, or without one the power limit */
+static ph_clk *gpu_side(void)
+{
+    ph_clk *g = ph_gpu_clk();
+    if (dom_usable(g)) return g;
+    g = ph_tdp_clk();
+    return dom_usable(g) ? g : NULL;
+}
+
+static int turbo_top;                /* the user's own turbo limit in MHz, 0 = none */
+
 static void dom_limits(dom *x, int floor_cfg, int ceil_cfg)
 {
+    if (ceil_cfg > 0 && !testclk_ceil_ok(x == &dg, ceil_cfg)) ceil_cfg = 0;
+    if (x == &dc && turbo_top > 0 && (ceil_cfg <= 0 || turbo_top < ceil_cfg)) ceil_cfg = turbo_top;
     ph_clk *d = x->d;
     int lo = d->min_mhz > 0 ? d->min_mhz : 100, hi = d->max_mhz;
     x->step = d->step_mhz > 0 ? d->step_mhz : 50;
     x->fine = d->fine_mhz > 0 && d->fine_mhz < x->step ? d->fine_mhz : x->step;
+    x->mw = d == ph_tdp_clk();
+    if (x->mw) floor_cfg = ceil_cfg = 0;        /* those are for a clock */
     x->ceil = ceil_cfg > 0 ? PH_CLAMP(ceil_cfg, lo, hi) : hi;
-    int af = lo + (hi - lo) / 4;
-    x->floor = floor_cfg > 0 ? floor_cfg : af;
-    x->floor = PH_CLAMP(x->floor, lo, x->ceil);
+    int af = x->mw ? lo : lo + (hi - lo) / 4;
+    x->low = lo;
+    x->base = PH_CLAMP(floor_cfg > 0 ? floor_cfg : af, lo, x->ceil);
     if (x->cur <= 0) x->cur = x->ceil;
+    if (x->cur >= x->base) x->under = 0;
+    x->floor = x->under ? lo : x->base;
     x->cur = PH_CLAMP(x->cur, x->floor, x->ceil);
 }
 
@@ -205,13 +235,16 @@ static void dom_apply(dom *x, int force)
     if (!force && x->cur == x->applied) return;
     int moved = x->cur != x->applied;
     if (x->failed && ph_ms() - x->fail_t < RETRY_MS) return;
-    if (x->d->set_max(x->d, x->cur) == 0) {
+    /* the whole TDP: the user's own limits, with the bursts they may allow */
+    int full = x->mw && x->cur >= x->ceil && x->d->reset;
+    if ((full ? x->d->reset(x->d) : x->d->set_max(x->d, x->cur)) == 0) {
         x->applied = x->cur;
         x->touched = 1;
         x->failed = 0;
         if (moved) last_change = ph_ms();
+        if (moved && x->mw) tdp_t = last_change;
     } else {
-        if (!x->failed) ph_log("autotdp: cannot set %ls to %d MHz", x->d->name ? x->d->name : L"the clock", x->cur);
+        if (!x->failed) ph_log("autotdp: cannot set %ls to %d %s", x->d->name ? x->d->name : L"the clock", x->cur, x->mw ? "mW" : "MHz");
         dom_failed(x);
     }
 }
@@ -259,8 +292,8 @@ static void dom_idle(dom *x, int force)
 static int dom_raise(dom *x, float factor, int min_steps)
 {
     if (!x->d || x->cur >= x->ceil) return 0;
-    int n = (int)((float)x->cur * factor);
-    if (n < x->cur + x->step * min_steps) n = x->cur + x->step * min_steps;
+    int n = (int)((float)x->cur * factor), st = min_steps > 0 ? x->step * min_steps : x->fine;
+    if (n < x->cur + st) n = x->cur + st;
     n = dom_q(x, n);
     if (n <= x->cur) n = x->ceil;
     x->cur = n;
@@ -287,9 +320,16 @@ static int finely;
 
 static int dom_step(const dom *x) { return finely ? x->fine : x->step; }
 
-static int dom_can_lower(dom *x, uint64_t now)
+/* A floor is where less clock no longer saves energy for the same work. A game above its target
+   does work that nobody asked for, so there the floor of the part that makes the frames gives way. */
+static int dom_can_lower(dom *x, uint64_t now, int surplus)
 {
-    if (!x->d || x->failed || x->cur <= x->floor) return 0;
+    if (!x->d || x->failed || x->cur <= x->low) return 0;
+    if (x->cur <= x->floor) {
+        if (!surplus) return 0;
+        x->under = 1;
+        x->floor = x->low;
+    }
     if (bad_active(x, now) && x->cur - dom_step(x) <= x->bad) return 0;
     return 1;
 }
@@ -407,14 +447,18 @@ static int act_max(int c)
 
 #define PW_N 192                    /* 250 ms apart: 48 s */
 
-typedef struct { uint64_t t; int sys, parts; } pw_s;
+typedef struct { uint64_t t; int sys, parts; float fps; } pw_s;
 typedef struct { int mean, sd, n; } pstat;
 
 static pw_s pw[PW_N];
 static int pw_i, pw_n, sys_prev = -1, sys_upd;
 static uint64_t pw_t, sys_t;
+/* Under a TDP the chip draws all of it whatever it does with it: something better shows as frames that
+   are done sooner. So there it is the power for the same speed that counts, this many frames a second
+   if none had to wait; 0 = the power itself. */
+static float pw_ref;
 
-static void pw_sample(uint64_t now)
+static void pw_sample(uint64_t now, float fps)
 {
     if (pw_t && now - pw_t < 250) return;
     pw_t = now;
@@ -434,7 +478,7 @@ static void pw_sample(uint64_t now)
         sys_t = now;
     }
     sys_prev = sys;
-    pw[pw_i] = (pw_s){ now, sys, parts };
+    pw[pw_i] = (pw_s){ now, sys, parts, fps };
     pw_i = (pw_i + 1) % PW_N;
     if (pw_n < PW_N) pw_n++;
 }
@@ -463,10 +507,11 @@ static int pw_stat(int sys, uint64_t a, uint64_t b, pstat *o)
         all++;
         int v = sys ? s->sys : s->parts;
         if (v < 0) continue;
-        sum += v;
-        sq += (int64_t)v * v;
         if (v != prev) chg++;
         prev = v;
+        if (pw_ref > 0.0f && s->fps > 1.0f) v = (int)((float)v * pw_ref / s->fps);
+        sum += v;
+        sq += (int64_t)v * v;
         n++;
     }
     if (n < 4 || n * 4 < all * 3) return -1;
@@ -510,6 +555,30 @@ static int pw_now(uint64_t now, int *src)
     return -1;
 }
 
+/* What the GPU side really uses, the most in two seconds, in its own unit: 0 = not known. In a
+   game that limits itself the chip runs far below a high cap, and steps up there change nothing. */
+#define USED_N 8
+static int used_v[USED_N], used_n;
+
+static void used_sample(void)
+{
+    int v = 0;
+    if (!dg.d || dg.d->fixed) { used_n = 0; return; }
+    if (dg.mw) v = pw_n ? pw[(pw_i - 1 + PW_N) % PW_N].parts : 0;
+    else if (!dg.d->cur || dg.d->cur(dg.d, &v)) v = 0;
+    if (v <= 0) { used_n = 0; return; }
+    used_v[used_n++ % USED_N] = v;
+    if (used_n >= 2 * USED_N) used_n = USED_N;
+}
+
+static int used_max(void)
+{
+    int m = 0;
+    if (used_n < USED_N) return 0;
+    for (int i = 0; i < USED_N; i++) m = IMAX(m, used_v[i]);
+    return m;
+}
+
 /* how long a trial lets things settle, then measures. The parts read fast; the
    battery's rate is often an average the firmware updates every few seconds. */
 static void trial_times(int sys, int parts, int structural, int *settle, int *meas)
@@ -541,6 +610,7 @@ typedef struct {
 
 static knob kn[KN_N];
 static ph_ctl *user[KN_N][3];           /* the user's rows for the same settings */
+static ph_ctl *tp_row;                  /* the turbo limit */
 static uint64_t kn_t;                   /* a power setting was written */
 
 static int kn_dir(const knob *k) { return k->limit < k->home ? -1 : 1; }
@@ -562,7 +632,8 @@ static void kn_mark_bad(knob *k, int v, uint64_t now)
 static void kn_miss(knob *k, uint64_t now)
 {
     k->miss++;
-    k->next_t = now + ((uint64_t)MISS_HOLD_MS << PH_CLAMP(k->miss - 1, 0, 3));
+    /* a slower uncore costs frames, and so clocks, for as long as it is tried: seldom again where it does not pay */
+    k->next_t = now + ((uint64_t)MISS_HOLD_MS << PH_CLAMP(k->miss - 1, 0, 3) << (k == &kn[KN_UNC] ? 2 : 0));
 }
 
 /* where the next trial goes: a step further, bigger after trials that saved nothing
@@ -599,6 +670,7 @@ static void kn_setup(void)
     for (int i = 0; i < KN_N; i++)
         for (int j = 0; j < 3; j++) user[i][j] = ph_ctl_find(keys[i][j]);
     if (!g_plat.hybrid) user[KN_CORE0][0] = ph_ctl_find("cpu.cores");
+    tp_row = ph_ctl_find("cpu.turbo_p");
     kn_t = 0;
     for (int i = KN_CORE0; i <= KN_CORE1; i++) {
         /* never more cores than the user's row allows (kn_sync), or the plan without one */
@@ -784,7 +856,7 @@ static int park_pct(const knob *k)
     return park_up && k->cur > k->limit ? k->cur * 100 / k->n : (k->cur * 100 + k->n - 1) / k->n;
 }
 
-static void kn_apply(int game)
+static void kn_apply(int game, int force)
 {
     wp_latency_hint(game);
     for (int i = KN_CORE0; i <= KN_CORE1; i++) {
@@ -798,7 +870,11 @@ static void kn_apply(int game)
     kn_write(KN_EPP, m == EPP_ZERO || (m == EPP_TUNE && game) ? e->cur : -1);
     knob *u = &kn[KN_UNC];
     if (!game || !u->on) u->cur = u->home;
-    if (u->n) kn_write(KN_UNC, u->cur < u->own ? u->cur : -1);
+    if (u->n) {
+        kn_write(KN_UNC, u->cur < u->own ? u->cur : -1);
+        ph_clk *d = ph_unc_clk();
+        if (force && u->applied > 0 && d) d->set_max(d, u->applied);    /* sleep resets it */
+    }
 }
 
 static void kn_restore(void)
@@ -822,6 +898,7 @@ static struct {
     pstat    bs, bp;                /* before: the battery, the parts */
     int      bs_ok, bp_ok;
     float    low1, avg;             /* 1% low and frame rate before */
+    float    ref;                   /* pw_ref */
     int      snap_c, snap_g;        /* clocks before, back if it fails */
     int      raises, act0;
 } tr;
@@ -831,6 +908,8 @@ static dom *lower_dom;              /* a quick clock step, watched for FAIL_MS *
 static int lower_prev;
 static uint64_t lower_t, last_lower;
 
+static uint64_t fail_ms(const dom *x) { return x->mw ? 2 * FAIL_MS : FAIL_MS; }
+
 static knob *tr_knob(void) { return tr.kind >= TK_CORE0 ? &kn[tr.kind - TK_CORE0] : NULL; }
 static dom *tr_dom(void) { return tr.kind == TK_CPU ? &dc : tr.kind == TK_GPU ? &dg : NULL; }
 
@@ -838,7 +917,7 @@ static const char *tr_name(int kind)
 {
     switch (kind) {
     case TK_CPU: return "CPU clock";
-    case TK_GPU: return "GPU clock";
+    case TK_GPU: return dg.mw ? "TDP" : "GPU clock";
     case TK_CORE0: return g_plat.hybrid ? "E-cores" : "cores";
     case TK_CORE1: return "P-cores";
     case TK_EPP: return "EPP";
@@ -855,8 +934,10 @@ enum { BY_UNKNOWN, BY_CPU, BY_GPU, BY_GAME };
 static int tr_begin(int kind, int mode, int from, int to, uint64_t now, float low1, int settle, int meas)
 {
     uint64_t a = now > (uint64_t)meas ? now - (uint64_t)meas : 0;
+    pw_ref = tr.ref = dg.mw && dg.applied > 0 && dg.applied < dg.ceil ? 100.0f : 0.0f;
     tr.bs_ok = pw_stat(1, a, now, &tr.bs) == 0;
     tr.bp_ok = pw_stat(0, a, now, &tr.bp) == 0;
+    pw_ref = 0.0f;
     if (mode != TR_HOLD && !tr.bs_ok && !tr.bp_ok) return 0;
     tr.kind = kind;
     tr.mode = mode;
@@ -896,6 +977,7 @@ static void tr_end(int keep, int why, uint64_t now)
     } else if (k) {
         k->miss = 0;
         k->next_t = 0;
+        if (dg.mw) dg.bad = 0;      /* less may do now */
     }
     if (k || !keep)
         ph_log("autotdp: %s %d -> %d %s", tr_name(tr.kind), tr.from, tr.to,
@@ -960,6 +1042,108 @@ static void mark_load(const mark *m)
     cap_by = m->by;
 }
 
+/* Where a game settled, for its next launch: kept in the settings file, the last games first. The
+   worker fills it in; the main thread reads and writes the file. */
+typedef struct { wchar_t exe[64]; int target, mw, v[2 + KN_N]; } memo;
+#define MEMO_N 32
+static memo memos[MEMO_N];
+static int memo_new;                /* not in the file yet */
+#define MEMO_SEC "autotdp.games"
+
+static void memo_put(const wchar_t *exe, int target)
+{
+    memo m = { .target = target, .mw = dg.d ? dg.mw : -1 };
+    lstrcpynW(m.exe, exe, PH_ARRAY(m.exe));
+    for (int i = 0; i < 2 + KN_N; i++) m.v[i] = *(int *)placed[i];
+    LK();
+    int at = 0;
+    while (at < MEMO_N - 1 && memos[at].exe[0] && lstrcmpiW(memos[at].exe, exe)) at++;
+    int same = !at && !lstrcmpiW(memos[0].exe, exe) && memos[0].target == target && memos[0].mw == m.mw;
+    for (int i = 0; same && i < 2 + KN_N; i++) same = m.v[i] - memos[0].v[i] <= m.v[i] / 16 && memos[0].v[i] - m.v[i] <= m.v[i] / 16;
+    if (!same) {
+        memmove(&memos[1], &memos[0], (size_t)at * sizeof memos[0]);
+        memos[0] = m;
+        memo_new = 1;
+    }
+    UL();
+    if (!same) cfg_mark_dirty();
+}
+
+/* a little above it: the first scene is seldom the same */
+static void memo_get(const wchar_t *exe, int target)
+{
+    LK();
+    for (int i = 0; i < MEMO_N && memos[i].exe[0]; i++) {
+        const memo *m = &memos[i];
+        if (lstrcmpiW(m->exe, exe) || m->target != target) continue;
+        if (dc.d && m->v[0] > 0) dc.cur = dom_q(&dc, m->v[0] + m->v[0] / 16);
+        if (dg.d && m->v[1] > 0 && m->mw == dg.mw) dg.cur = dom_q(&dg, m->v[1] + m->v[1] / 16);
+        for (int k = 0; k < KN_N; k++) {
+            int lo = IMIN(kn[k].home, kn[k].limit), hi = IMAX(kn[k].home, kn[k].limit);
+            if (kn[k].on && (dg.d ? m->mw == dg.mw : m->mw < 0)) kn[k].cur = PH_CLAMP(m->v[2 + k], lo, hi);
+        }
+        ph_log("autotdp: starting where this game was last time");
+        break;
+    }
+    UL();
+}
+
+static void memo_load(void)
+{
+    for (int i = 0; i < MEMO_N; i++) {
+        char key[8], t[256];
+        ph_snprintf(key, sizeof key, "%d", i);
+        if (!cfg_get_str(MEMO_SEC, key, t, sizeof t)) break;
+        memo m = { .target = 0 };
+        int *f[2 + 2 + KN_N] = { &m.target, &m.mw }, n = 0;
+        for (int k = 0; k < 2 + KN_N; k++) f[2 + k] = &m.v[k];
+        const char *c = t;
+        for (; n < PH_ARRAY(f) && *c; n++) {
+            int neg = *c == '-', v = 0;
+            for (c += neg; *c >= '0' && *c <= '9'; c++) v = v < 1000000 ? v * 10 + *c - '0' : v;
+            *f[n] = neg ? -v : v;
+            if (*c++ != ' ') break;
+        }
+        if (n < PH_ARRAY(f) || !*c || !MultiByteToWideChar(CP_UTF8, 0, c, -1, m.exe, PH_ARRAY(m.exe))) break;
+        memos[i] = m;
+    }
+}
+
+void autotdp_save(void)
+{
+    memo m;
+    LK();
+    int go = memo_new;
+    memo_new = 0;
+    UL();
+    for (int i = 0; go && i < MEMO_N; i++) {
+        LK();
+        m = memos[i];
+        UL();
+        if (!m.exe[0]) break;
+        char key[8], t[400], e[256];
+        int n = 0;
+        if (!WideCharToMultiByte(CP_UTF8, 0, m.exe, -1, e, sizeof e, NULL, NULL)) e[0] = 0;
+        for (int k = -2; k < 2 + KN_N; k++) {
+            ph_snprintf(t + n, (int)sizeof t - n, "%d ", k == -2 ? m.target : k == -1 ? m.mw : m.v[k]);
+            n += lstrlenA(t + n);
+        }
+        ph_snprintf(t + n, (int)sizeof t - n, "%s", e);
+        ph_snprintf(key, sizeof key, "%d", i);
+        cfg_set_str(MEMO_SEC, key, t);
+    }
+}
+
+void autotdp_forget(void)
+{
+    LK();
+    memset(memos, 0, sizeof memos);
+    memset(away, 0, sizeof away);
+    memo_new = 0;
+    UL();
+    cfg_clear(MEMO_SEC);
+}
+
 static void full_speed(void)
 {
     tr.kind = TK_NONE;
@@ -1012,8 +1196,10 @@ static void tr_step(uint64_t now, float low1)
     int keep = 1;
     if (tr.mode != TR_HOLD) {
         pstat ts, tp;
+        pw_ref = tr.ref;
         int cs_ = tr.bs_ok && pw_stat(1, tr.t, now, &ts) == 0 ? pw_cmp(&tr.bs, &ts) : 2;
         int cp = tr.bp_ok && pw_stat(0, tr.t, now, &tp) == 0 ? pw_cmp(&tr.bp, &tp) : 2;
+        pw_ref = 0.0f;
         /* the battery is the whole machine but slow and coarse; the parts are exact
            but only part of it. Either one clearly down, and the other not clearly up. */
         int better = cs_ == -1 || (cp == -1 && cs_ != 1);
@@ -1027,6 +1213,14 @@ static void tr_step(uint64_t now, float low1)
     tr_end(keep && held, !held, now);
 }
 
+static uint64_t kn_tried;           /* the last trial of a Windows setting */
+
+static int kn_due(uint64_t now)
+{
+    for (int i = 0; i < KN_N; i++) if (kn[i].on && now >= kn[i].next_t && kn_target(&kn[i], now) != kn[i].cur) return 1;
+    return 0;
+}
+
 /* one step toward less power while the frame rate is steady: the clocks first,
    then the Windows settings in turn */
 static void search(uint64_t now, const ph_fps *f, float eff, float cs_, float gs, int cmax, int bn)
@@ -1037,7 +1231,16 @@ static void search(uint64_t now, const ph_fps *f, float eff, float cs_, float gs
 
     static int alt;
     finely = avg > eff * 1.015f && f->fps > eff;
-    int cl = dom_can_lower(&dc, now), gl = dom_can_lower(&dg, now);
+    int above = f->fps > eff * 1.08f, surplus = above && avg > eff * 1.05f;
+    /* with that many frames to spare, what once cost some is not too low any more: the scene is lighter */
+    if (surplus) {
+        for (dom *y = &dc;; y = &dg) {
+            if (y->bad > 0 && y->cur > 0 && avg * (float)y->bad > eff * 1.03f * (float)y->cur) y->bad = 0;
+            if (y == &dg) break;
+        }
+    }
+    int cl = dom_can_lower(&dc, now, surplus && cs_ >= gs), gl = dom_can_lower(&dg, now, surplus && gs >= cs_);
+    if (dg.mw && now - tdp_t < TDP_DOWN_MS) gl = 0;
     /* the part that keeps the frame rate below the target stays at full speed. Where the
        game limits itself, some room stays: it shows when the limit goes. */
     if (cap_target > 0.0f) {
@@ -1052,25 +1255,31 @@ static void search(uint64_t now, const ph_fps *f, float eff, float cs_, float gs
         else x = (alt ^= 1) ? &dg : &dc;
     } else if (cl) x = &dc;
     else if (gl) x = &dg;
+    /* the TDP is hardly ever still in a scene that changes; near the target the Windows settings have their turn too */
+    if (x && dg.mw && avg < eff * 1.06f && now - kn_tried > TURN_MS && kn_due(now)) x = NULL;
     if (x) {
         int s = x->cur * la / 100;
         if (s < x->step) s = x->step;
         /* far from the limit (frames to spare, or the part mostly idle): quick
            steps watched for dropped frames only */
         float busy = x == &dc ? cs_ : gs;
-        int above = f->fps > eff * 1.08f, roomy = above || (busy >= 0.0f && busy < 0.6f);
+        int roomy = above || (busy >= 0.0f && busy < 0.6f);
         if (above) {
             s *= 2;
             /* frames nobody asked for, and this part makes them: its clock goes down by as much as
                they are too many, short of the last few percent */
-            if (busy >= 0.88f && avg > eff * 1.08f) s = IMAX(s, x->cur - (int)((float)x->cur * PH_CLAMP(eff * 1.05f / avg, 0.75f, 1.0f)));
+            if (busy >= 0.88f && avg > eff * 1.08f) s = IMAX(s, x->cur - (int)((float)x->cur * PH_CLAMP(eff * 1.05f / avg, x->mw && avg < eff * 1.3f ? 0.85f : 0.75f, 1.0f)));
         }
-        int n = dom_q(x, x->cur - s);
+        int n = dom_q(x, x->cur - s), used = x == &dg ? used_max() : 0;
+        if (used && used < x->cur - 2 * x->step) {      /* straight down to where it does something */
+            n = dom_q(x, IMAX(used + used / 25, x->floor));
+            roomy = 1;
+        }
         /* a value below cost frames: the last bit in small steps */
         if (bad_active(x, now) && n <= x->bad) n = dom_q(x, finely ? IMAX(x->cur - (x->cur - x->bad) / 2, x->bad + x->fine) : x->bad + x->step);
         if (n < x->cur) {
             last_lower = now;
-            if (power && !roomy) {
+            if (power && !roomy && !x->mw) {      /* less TDP never draws more */
                 trial_times(sys, parts, 0, &settle, &meas);
                 if (now - last_change < (uint64_t)(settle + meas)) return;   /* a clean reading before */
                 if (tr_begin(x == &dc ? TK_CPU : TK_GPU, TR_KEEP, x->cur, n, now, f->low1, settle, meas)) {
@@ -1108,7 +1317,7 @@ static void search(uint64_t now, const ph_fps *f, float eff, float cs_, float gs
         if (!tr_begin(TK_CORE0 + i, mode, k->cur, to, now, f->low1, settle, meas)) return;
         k->cur = to;
         rr = i + 1;
-        last_lower = now;
+        last_lower = kn_tried = now;
         return;
     }
 }
@@ -1146,22 +1355,33 @@ static void log_tick(uint64_t now, const ph_fps *f)
         .exe = f->exe, .fps = f->fps, .low1 = f->low1, .target = st.target, .cpu_mhz = st.cpu_mhz,
         .gpu_mhz = st.gpu_mhz, .cores_on = st.cores_on, .cores_max = st.cores_max > 0 ? st.cores_max : -1,
         .epp = st.epp, .power_mw = st.power_mw, .power_src = st.power_src,
-        .tdp_mw = log_tdp && log_tdp->active ? log_tdp->val : -1, .trying = tr_name(tr.kind), .bottleneck = st.bottleneck
+        .tdp_mw = st.tdp_mw ? st.tdp_mw : log_tdp && log_tdp->active ? log_tdp->val : -1, .trying = tr_name(tr.kind), .bottleneck = st.bottleneck
     };
     slog_row(now, &r);
 }
 
 /* ---------- worker ---------- */
 
-static void publish(uint64_t now, int target, float fps, int cmax, float gs, int bn)
+static void show(int k, int on);
+
+/* the ceiling of a part, from the user or Test clocks, is below what the chip can do */
+static int ceil_low(const dom *x) { return x->d && !x->mw && x->ceil < x->d->max_mhz; }
+
+static void publish(uint64_t now, int target, int asked, float fps, int cmax, float gs, int bn)
 {
     int src, cores_max = g_auto.manage_cores ? kn[KN_CORE0].n + kn[KN_CORE1].n : 0;
     int mw = pw_now(now, &src);
     LK();
     st.cpu_mhz = dc.d && dc.applied > 0 ? dc.applied : 0;
-    st.gpu_mhz = dg.d && dg.applied > 0 ? dg.applied : 0;
+    st.gpu_mhz = dg.d && !dg.mw && dg.applied > 0 ? dg.applied : 0;
+    st.tdp_mw = dg.d && dg.mw && dg.applied > 0 ? dg.applied : 0;
     st.clk_fail = (dc.failed > 0) | (dg.failed > 0) << 1;
+    int was = st.limit;
     st.target = target;
+    st.asked = asked;
+    st.limit = cap_target <= 0.0f || cap_by == BY_UNKNOWN ? 0 : cap_by |
+               ((cap_by == BY_CPU && ceil_low(&dc)) || (cap_by == BY_GPU && ceil_low(&dg)) ? 4 : 0);
+    int hint = st.limit && st.limit != BY_GAME, tell = was != st.limit;
     st.fps = fps;
     st.cpu_util = cmax;
     st.gpu_util = gs >= 0.0f ? (int)(gs * 100.0f + 0.5f) : -1;
@@ -1176,6 +1396,10 @@ static void publish(uint64_t now, int target, float fps, int cmax, float gs, int
     st.unc_mhz = kn[KN_UNC].on ? kn[KN_UNC].applied > 0 ? kn[KN_UNC].applied : 0 : -1;
     st.trial = tr.kind;
     UL();
+    if (tell) {
+        show(K_HINT, hint);
+        if (g_main) PostMessageW(g_main, WM_PH_REFRESH, 0, 0);
+    }
 }
 
 static uint64_t probe_t;            /* at full speed since, to see whether that gives more than `before` */
@@ -1224,8 +1448,11 @@ static void enter(const wchar_t *exe, int target, uint64_t now)
     kn_reset();
     cap_target = 0.0f;
     for (int i = 0; i < 2; i++)
-        if (away[i].t && now - away[i].t < AWAY_MS && away[i].target == target && !lstrcmpiW(away[i].exe, exe))
+        if (away[i].t && now - away[i].t < AWAY_MS && away[i].target == target && !lstrcmpiW(away[i].exe, exe)) {
             mark_load(&away[i]);
+            return;
+        }
+    memo_get(exe, target);
 }
 
 /* without a game it sleeps until fps.c sees one draw */
@@ -1248,6 +1475,8 @@ static DWORD WINAPI worker(LPVOID p)
     uint64_t jump_t = 0;                /* at full speed since, after a shortfall */
     uint32_t last_frames = 0;
     float ff = 0.0f, gs = -1.0f, cs_ = -1.0f, last_cap = 0.0f;
+    uint64_t lone_t = 0, lone_end = 0;  /* a stutter began, and was last seen */
+    uint64_t memo_t = 0;                /* what holds the target now was last noted down */
     float good = 0.0f, work = 0.0f;     /* the frame rate that the caps held lately; the GPU's clocks per frame */
     int refresh = 60, cmax = -1, cavg = -1, gutil = -1, below_n = 0, idle = 1, last_target = 0;
     int bn = 0, probe_ms = CAP_PROBE_MS;
@@ -1255,15 +1484,15 @@ static DWORD WINAPI worker(LPVOID p)
 
     while (!stopping(idle)) {
         now = ph_ms();
-        int force = now - last_tick > 1500 || now - last_reapply > 15000;
+        int force = InterlockedExchange(&poke, 0) || now - last_tick > 1500 || now - last_reapply > 15000;
         if (force) last_reapply = now;
         last_tick = now;
         sync_cfg();
         kn_sync();
+        turbo_top = row_on(tp_row) ? tp_row->val : 0;
         if (logging && !g_slog) { slog_close(); logging = 0; }
 
-        ph_clk *g = ph_gpu_clk();
-        if (!dom_usable(g)) g = NULL;
+        ph_clk *g = gpu_side();
         if (g != dg.d && (dom_release(&dg) == 0 || dg.failed > 10)) {
             tr_cancel();
             memset(&dg, 0, sizeof dg);
@@ -1296,8 +1525,8 @@ static DWORD WINAPI worker(LPVOID p)
             full_speed();
             dom_idle(&dc, force);
             dom_idle(&dg, force);
-            kn_apply(0);
-            publish(now, target, 0.0f, -1, -1.0f, 0);
+            kn_apply(0, force);
+            publish(now, target, target, 0.0f, -1, -1.0f, 0);
             continue;
         }
         if (idle || target != last_target) {
@@ -1312,18 +1541,17 @@ static DWORD WINAPI worker(LPVOID p)
             }
             idle = 0;
             last_target = target;
-            stable_since = fps_ok_t = cap_t = now;
+            stable_since = fps_ok_t = cap_t = memo_t = now;
             jump_t = probe_t = top_since = moved_t = 0;
             probe_ms = CAP_PROBE_MS;
             below_n = 0;
             ff = avg = good = last_cap = 0.0f;
         }
-        /* only with a game: every reading wakes the SMU, the GPU or the EC */
-        pw_sample(now);
-
         float fast = f.fps_fast > 0.0f ? f.fps_fast : f.fps;
-        ff = ff > 0.0f ? ff * 0.5f + fast * 0.5f : fast;
-        avg = avg > 0.0f ? avg + (f.fps - avg) * 0.02f : f.fps;     /* over about 2.5 s */
+        /* the first two seconds may still be from before the clocks were set */
+        int first = now - game_t < 2000;
+        ff = ff > 0.0f && !first ? ff * 0.5f + fast * 0.5f : fast;
+        avg = avg > 0.0f && !first ? avg + (f.fps - avg) * 0.02f : f.fps;     /* over about 2.5 s */
 
         if (now - last_util >= 250) {
             last_util = now;
@@ -1338,6 +1566,7 @@ static DWORD WINAPI worker(LPVOID p)
                 int u;
                 if (dg.d->util(dg.d, &u) == 0) gutil = u;
             }
+            used_sample();
             if (g_auto.manage_cores) act_sample();
         }
         /* busy parts of a frame, over the last half second like f.fps. The busiest logical
@@ -1351,6 +1580,8 @@ static DWORD WINAPI worker(LPVOID p)
         if (gs > 1.0f) gs = 1.0f;
         if (cs_ > 1.0f) cs_ = 1.0f;
         bn = gs >= 0.88f && gs >= cs_ ? 2 : cs_ >= 0.88f ? 1 : 0;
+        /* only with a game: every reading wakes the SMU, the GPU or the EC */
+        pw_sample(now, f.fps / PH_CLAMP(IMAX(gs, cs_), 0.1f, 1.0f));
         int gpu_top = !dg.d || dg.cur >= dg.ceil, cpu_top = !dc.d || dc.cur >= dc.ceil;
         int all_top = gpu_top && cpu_top && kn_home();
 
@@ -1413,7 +1644,16 @@ static DWORD WINAPI worker(LPVOID p)
         /* the frame rate climbs back from nothing when frames start again: not a shortfall.
            Slow frames that keep coming one at a time show in the average only. */
         if (f.fps >= thr_lo) fps_ok_t = now;
-        float low = now - fps_ok_t > 1000 && f.fps < ff ? f.fps : ff;
+        /* Over half a second, or what the frames' own unevenness does to a shorter one would decide
+           where the clocks settle. A drop too big for that shows in the shorter one first. */
+        float low = ff < eff * (1.0f - big) ? ff : f.fps;
+        /* One frame far slower than the rest is a stutter, which no clock would have saved. A second
+           one soon after it may be frames that just miss the screen's refresh: that is a shortfall. */
+        if (f.fps < thr_lo && f.fps_even >= thr_lo) {
+            if (now - lone_end > LONE_MS) lone_t = now;
+            lone_end = now;
+            if (now - lone_t < 700) low = f.fps_even;
+        }
         int below = low < thr_lo && now - game_t >= 2000;
         if (below) { below_n++; below_t = now; }
         else below_n = 0;
@@ -1468,10 +1708,10 @@ static DWORD WINAPI worker(LPVOID p)
             last_lower = stable_since = now;
         }
 
-        int cooldown = 400 - 60 * ra;
+        int cooldown = dg.mw && d < big && now - tdp_t < TDP_UP_MS ? 1000000 : 400 - 60 * ra;
         /* a little short, but not for want of the part that was slowed: nothing to undo or raise */
         int not_ours = stuck && !all_top && d < big;
-        if (below && !not_ours && (below_n >= 2 || d >= big) && now - last_raise >= (uint64_t)cooldown) {
+        if (below && !not_ours && (below_n >= (d < LITTLE && !dg.mw ? SHORT_N : 2) || d >= big) && now - last_raise >= (uint64_t)cooldown) {
             int handled = 0, back = d >= big && good > eff * 0.97f && good < eff * 1.03f;
             if (back) mark_save(&jump);
             if (tr.kind == TK_CPU || tr.kind == TK_GPU) {
@@ -1495,7 +1735,7 @@ static DWORD WINAPI worker(LPVOID p)
                     tr.phase = PH_SETTLE;
                     tr.t = now;
                 }
-            } else if (lower_dom && now - lower_t < FAIL_MS && d < big) {
+            } else if (lower_dom && now - lower_t < fail_ms(lower_dom) && d < big) {
                 dom_mark_bad(lower_dom, lower_dom->cur, now);
                 lower_dom->cur = dom_q(lower_dom, lower_prev + (lower_prev - lower_dom->cur < lower_dom->step ? lower_dom->fine : lower_dom->step));
                 handled = 1;
@@ -1512,6 +1752,7 @@ static DWORD WINAPI worker(LPVOID p)
                 dom *pri = bn == 2 ? &dg : bn == 1 ? &dc : NULL;
                 dom *sec = bn == 2 ? &dc : bn == 1 ? &dg : NULL;
                 float ss = bn == 2 ? cs_ : gs;
+                int a_little = d < LITTLE;
                 if (d >= big) {
                     if (pri) {
                         if (pri->d) { pri->bad = 0; pri->cur = pri->ceil; }
@@ -1520,6 +1761,9 @@ static DWORD WINAPI worker(LPVOID p)
                         if (dc.d) { dc.bad = 0; dc.cur = dc.ceil; }
                         if (dg.d) { dg.bad = 0; dg.cur = dg.ceil; }
                     }
+                } else if (pri && a_little && dom_raise(pri, 1.0f + d, 0)) {
+                    /* just short of it: only what is missing, or the clocks would go up in big
+                       steps and come down in small ones */
                 } else if (pri) {
                     if (!dom_raise(pri, fac, ms) || ss >= 0.7f) dom_raise(sec, 1.0f + (fac - 1.0f) / 3.0f, 1);
                 } else {
@@ -1536,18 +1780,24 @@ static DWORD WINAPI worker(LPVOID p)
             if (f.fps < thr_lo) stable_since = now;
             int lw = IMAX(1800 - 250 * g_auto.lower_aggr, 500), settled = now - stable_since >= (uint64_t)g_auto.settle_ms;
             if (settled) { good = eff; work = f.gpu_busy_ms * (float)dg.cur; }
+            /* near the target, or at the lowest there is */
+            if (settled && cap_target <= 0.0f && tr.kind == TK_NONE && now - game_t > 60000 && now - memo_t > 60000 &&
+                avg < eff * 1.06f) {
+                memo_t = now;
+                memo_put(exe, target);
+            }
             if (tr.kind != TK_NONE) tr_step(now, f.low1);
             else if (settled && !jump_t && now - last_lower >= (uint64_t)lw) search(now, &f, eff, cs_, gs, cmax, bn);
         }
-        if (lower_dom && now - lower_t >= FAIL_MS) lower_dom = NULL;
+        if (lower_dom && now - lower_t >= fail_ms(lower_dom)) lower_dom = NULL;
 
     apply:
         /* Windows may set the CPU's cap anew (CPPC) when a power setting becomes active */
         dom_apply(&dc, force || (kn_t && now - kn_t >= COMMIT_MS));
         if (kn_t && now - kn_t >= COMMIT_MS) kn_t = 0;
         dom_apply(&dg, force);
-        kn_apply(1);
-        publish(now, (int)((cap_target > 0.0f ? cap_target : (float)target) + 0.5f), f.fps, cmax, gs, bn);
+        kn_apply(1, force);
+        publish(now, (int)((cap_target > 0.0f ? cap_target : (float)target) + 0.5f), target, f.fps, cmax, gs, bn);
         if (g_slog) log_tick(now, &f);
     }
     if (!idle) leave(exe, last_target, jump_t || probe_t, now);
@@ -1565,12 +1815,35 @@ static void show(int k, int on)
     else ctls[k].flags |= CF_HIDDEN;
 }
 
+/* without a GPU clock: what is used in its place, and what would do better */
+static void nogpu_rows(int on)
+{
+    ph_clk *off = ph_gpu_clk_at(0);
+    int no = on && !dom_usable(ph_gpu_clk());
+    show(K_NOGPU, no);
+    show(K_NOGPU2, no && (!gpu_side() || (off && off->off)));
+}
+
+static void limits_follow(void);
+
+/* on the main thread, once what changes with a profile or a held slider has come to rest */
+static void CALLBACK follow_timer(HWND h, UINT m, UINT_PTR id, DWORD t)
+{
+    (void)m; (void)t;
+    KillTimer(h, id);
+    if (!g_main) return;
+    limits_follow();
+    display_follow(running && V(K_TARGET) == 2 ? V(K_FPS) : 0);
+}
+
+static void follow_soon(void) { if (g_main) SetTimer(g_main, TM_FOLLOW, 600, follow_timer); }
+
 static void notify(int on)
 {
-    int no_gpu = on && !dom_usable(ph_gpu_clk());
     show(K_POWER, on);
-    show(K_NOGPU, no_gpu);
-    show(K_NOGPU2, no_gpu);
+    if (!on) show(K_HINT, 0);
+    nogpu_rows(on);
+    follow_soon();
     if (g_main && IsWindow(g_main)) {
         ctls[K_ON].val = on;
         ctls[K_ON].active = 1;
@@ -1627,7 +1900,7 @@ static int start_locked(void)
     if (running) return 0;
     sync_cfg();
     dom_start(&dc, ph_cpu_clk());
-    dom_start(&dg, ph_gpu_clk());
+    dom_start(&dg, gpu_side());
     if (!dc.d && !dg.d) {
         ph_log("autotdp: no clock domains");
         return -1;
@@ -1692,6 +1965,17 @@ int autotdp_start(void)
     return r;
 }
 
+/* A fixed clock has no way back but sleep: it stays at the top, and a game with a frame limit
+   then takes more power than it did before AutoTDP. */
+static void fixed_left(void)
+{
+    static int said;
+    if (!dg.d || !dg.d->fixed || !dg.d->reset || said || !g_main) return;
+    said = 1;
+    ph_log("autotdp: the iGPU stays at its top clock until sleep or a restart");
+    ui_toast(L"iGPU at its top clock until sleep or restart");
+}
+
 void autotdp_stop(void)
 {
     InitOnceExecuteOnce(&cs_once, cs_init, NULL, NULL);
@@ -1703,6 +1987,7 @@ void autotdp_stop(void)
         CloseHandle(thr);
         thr = NULL;
     }
+    int moved_g = dg.touched;
     caps_off();
     kn_restore();
     if (logging) { slog_close(); logging = 0; }   /* the worker has stopped: its file is ours */
@@ -1720,6 +2005,7 @@ void autotdp_stop(void)
     wp_commit();
     if (!running && !ui_visible()) fps_stop();
     ph_log("autotdp: stopped");
+    if (moved_g) fixed_left();
     notify(0);
 }
 
@@ -1736,6 +2022,8 @@ void autotdp_crash_release(DWORD crashed_tid)
 }
 
 int autotdp_running(void) { return running != 0; }
+
+void autotdp_resume(void) { InterlockedExchange(&poke, 1); }
 
 void autotdp_state(ph_auto_state *s)
 {
@@ -1816,8 +2104,11 @@ static int set_target(ph_ctl *c, int32_t v)
 {
     (void)c;
     show(K_FPS, v == 2);
+    follow_soon();
     return 0;
 }
+
+static int set_fps(ph_ctl *c, int32_t v) { (void)c; (void)v; follow_soon(); return 0; }
 
 static int cap_clk(ph_clk *d, int32_t v)
 {
@@ -1872,11 +2163,59 @@ static int set_gpudom(ph_ctl *c, int32_t v)
     char name[256];
     int ok = nw && nw->name && WideCharToMultiByte(CP_UTF8, 0, nw->name, -1, name, sizeof name, NULL, NULL);
     cfg_set_str("global", GPUDOM_NAME, ok ? name : NULL);
+    limits_follow();
+    nogpu_rows(running);
     return 0;
+}
+
+/* The floor and ceiling of the GPU clock belong to one GPU: each has its own pair, kept under its
+   name while another one is in use. */
+static wchar_t lim_of[64];          /* whose they are now */
+
+static void limits_follow(void)
+{
+    ph_clk *g = ph_gpu_clk();
+    char key[300], nm[256], v[32];
+    if (!dom_usable(g) || !g->name || !g->name[0] || testclk_running()) return;
+    wchar_t to[PH_ARRAY(lim_of)];
+    lstrcpynW(to, g->name, PH_ARRAY(to));
+    if (!lim_of[0] && (!cfg_get_str("global", "auto.gpulim", nm, sizeof nm) || !nm[0] ||
+                       !MultiByteToWideChar(CP_UTF8, 0, nm, -1, lim_of, PH_ARRAY(lim_of))))
+        lstrcpynW(lim_of, to, PH_ARRAY(lim_of));        /* from a version with one pair for all */
+    ph_ctl *r[2] = { &ctls[K_GPUFLOOR], &ctls[K_GPUCEIL] };
+    if (!WideCharToMultiByte(CP_UTF8, 0, to, -1, nm, sizeof nm, NULL, NULL)) return;
+    if (lstrcmpW(lim_of, to)) {
+        char old[256];
+        if (WideCharToMultiByte(CP_UTF8, 0, lim_of, -1, old, sizeof old, NULL, NULL)) {
+            ph_snprintf(key, sizeof key, "auto.gpulim@%s", old);
+            ph_snprintf(v, sizeof v, "%d %d", r[0]->active ? r[0]->val : 0, r[1]->active ? r[1]->val : 0);
+            cfg_set_str("global", key, v);
+        }
+        int lim[2] = { 0, 0 }, i = 0;
+        ph_snprintf(key, sizeof key, "auto.gpulim@%s", nm);
+        if (cfg_get_str("global", key, v, sizeof v))
+            for (const char *c = v; *c; c++) {
+                if (*c == ' ') { if (++i > 1) break; }
+                else if (*c >= '0' && *c <= '9' && lim[i] < 100000) lim[i] = lim[i] * 10 + *c - '0';
+            }
+        for (i = 0; i < 2; i++) {
+            r[i]->val = PH_CLAMP(lim[i], 0, r[i]->max);
+            r[i]->active = lim[i] > 0;
+            r[i]->dirty = 1;
+        }
+        lstrcpynW(lim_of, to, PH_ARRAY(lim_of));
+        ph_log("autotdp: the limits of %ls", to);
+        cfg_mark_dirty();
+        ui_refresh();
+    }
+    char was[256];
+    if (!cfg_get_str("global", "auto.gpulim", was, sizeof was) || strcmp(was, nm)) cfg_set_str("global", "auto.gpulim", nm);
 }
 
 void autotdp_cfg_loaded(void)
 {
+    memo_load();
+    follow_soon();
     ph_ctl *c = &ctls[K_GPUDOM];
     char name[256];
     wchar_t w[128];
@@ -1919,7 +2258,7 @@ static void fmt_status(const ph_ctl *c, int32_t v, wchar_t *b, int n)
     int pm = fps_status();
     const wchar_t *pmmsg = pm == 0 ? L"PresentMon not installed (no FPS)" : pm == 1 ? L"PresentMon service not reachable" : NULL;
     if (!s.running) {
-        if (!dom_usable(ph_cpu_clk()) && !dom_usable(ph_gpu_clk())) lstrcpynW(b, L"Off - no CPU/GPU clock control found", n);
+        if (!dom_usable(ph_cpu_clk()) && !gpu_side()) lstrcpynW(b, L"Off - no CPU/GPU clock control found", n);
         else if (pmmsg) ph_swprintf(b, n, L"Off - %s", pmmsg);
         else lstrcpynW(b, L"Off", n);
         return;
@@ -1932,11 +2271,32 @@ static void fmt_status(const ph_ctl *c, int32_t v, wchar_t *b, int n)
     }
     /* limits, not what the parts run at: they clock lower whenever they can */
     wchar_t t[40];
-    if (s.clk_fail) ph_swprintf(t, PH_ARRAY(t), L"%s clock cannot be set", s.clk_fail & 1 ? L"CPU" : L"GPU");
+    int fps = (int)(s.fps + 0.5f), by = s.limit & 3;
+    if (by && !s.clk_fail) {
+        if (s.limit & 4) ph_swprintf(b, n, L"%d FPS, the %s ceiling holds it back", fps, by == BY_CPU ? L"CPU" : L"GPU");
+        else if (by == BY_GAME) ph_swprintf(b, n, L"%d FPS, the game's own limit", fps);
+        else ph_swprintf(b, n, L"%d FPS, %d is out of reach", fps, s.asked);
+        return;
+    }
+    if (s.clk_fail) ph_swprintf(t, PH_ARRAY(t), L"%s cannot be set", s.clk_fail & 1 ? L"CPU clock" : gpu_side() == ph_tdp_clk() ? L"TDP" : L"GPU clock");
+    else if (s.tdp_mw && s.cpu_mhz) ph_swprintf(t, PH_ARRAY(t), L"max CPU %d, TDP %d W", s.cpu_mhz, (s.tdp_mw + 500) / 1000);
+    else if (s.tdp_mw) ph_swprintf(t, PH_ARRAY(t), L"TDP %d W", (s.tdp_mw + 500) / 1000);
     else if (!s.gpu_mhz) ph_swprintf(t, PH_ARRAY(t), L"max CPU %d, no GPU control", s.cpu_mhz);
     else if (!s.cpu_mhz) ph_swprintf(t, PH_ARRAY(t), L"max GPU %d", s.gpu_mhz);
     else ph_swprintf(t, PH_ARRAY(t), L"max CPU %d, GPU %d", s.cpu_mhz, s.gpu_mhz);
-    ph_swprintf(b, n, L"%d/%d FPS \x00B7 %s", (int)(s.fps + 0.5f), s.target, t);
+    ph_swprintf(b, n, L"%d/%d FPS \x00B7 %s", fps, s.target, t);
+}
+
+/* under the status, while the target is out of reach: what would help */
+static void fmt_hint(const ph_ctl *c, int32_t v, wchar_t *b, int n)
+{
+    (void)c; (void)v;
+    ph_auto_state s;
+    autotdp_state(&s);
+    int t = s.target / 5 * 5, k = (s.limit & 3) == BY_CPU ? K_CPUCEIL : K_GPUCEIL;
+    if (n) b[0] = 0;
+    if (s.limit & 4) ph_swprintf(b, n, L"AutoTDP %s ceiling is at %d MHz (CPU page).", k == K_CPUCEIL ? L"CPU" : L"GPU", V(k));
+    else if (t >= 20 && t < s.asked) ph_swprintf(b, n, L"A target of %d FPS would save power.", t);
 }
 
 /* without a GPU clock a game above the target keeps the GPU at full speed, which nothing here can change */
@@ -1945,6 +2305,11 @@ static void fmt_nogpu(const ph_ctl *c, int32_t v, wchar_t *b, int n)
     (void)v;
     ph_ctl *r = ph_ctl_find("radeon.frtc");
     ph_clk *off = ph_gpu_clk_at(0);
+    int tdp = gpu_side() != NULL;
+    if (tdp && c == &ctls[K_NOGPU]) {
+        lstrcpynW(b, L"No GPU clock control: AutoTDP lowers the TDP.", n);
+        return;
+    }
     if (off && off->off) {
         lstrcpynW(b, c == &ctls[K_NOGPU] ? L"No GPU clock control yet: only the CPU is slowed." :
                      L"Run Test clocks, or turn on iGPU clock control (GPU).", n);
@@ -1989,7 +2354,7 @@ static void fmt_power(const ph_ctl *c, int32_t v, wchar_t *b, int n)
         cat(b, n, t);
     }
     if (s.trial == TK_CPU || s.trial == TK_GPU || s.trial == TK_UNC)
-        cat(b, n, s.trial == TK_CPU ? L"trying CPU" : s.trial == TK_GPU ? L"trying GPU" : L"trying uncore");
+        cat(b, n, s.trial == TK_CPU ? L"trying CPU" : s.trial == TK_GPU ? s.tdp_mw ? L"trying TDP" : L"trying GPU" : L"trying uncore");
     else if (!s.trial && s.bottleneck) cat(b, n, s.bottleneck == 2 ? L"GPU-bound" : L"CPU-bound");
     if (!b[0]) lstrcpynW(b, L"No power reading", n);
 }
@@ -2008,10 +2373,12 @@ static ph_ctl ctls[K_COUNT] = {
     [K_TARGET] = { .key = "auto.target", .label = L"Target", .type = CT_CHOICE, .page = PG_QUICK, .order = 2,
                    .flags = QK, .choices = target_ch, .set = set_target },
     [K_FPS] = { .key = "auto.fps", .label = L"Target FPS", .type = CT_SLIDER, .page = PG_QUICK, .order = 3,
-                .flags = QK | CF_HIDDEN, .min = 20, .max = 240, .step = 5, .def = 60, .unit = L"FPS",
-                .fmt = fmt_fps, .set = set_store },
+                .flags = QK | CF_HIDDEN, .min = 20, .max = 240, .step = 1, .def = 60, .unit = L"FPS",
+                .fmt = fmt_fps, .set = set_fps },
     [K_STATUS] = { .key = NULL, .label = L"Status", .type = CT_INFO, .page = PG_QUICK, .order = 4,
                    .fmt = fmt_status },
+    [K_HINT] = { .key = NULL, .label = L"", .type = CT_STATUS, .page = PG_QUICK, .order = 4,
+                 .flags = CF_HIDDEN, .fmt = fmt_hint },
     [K_POWER] = { .key = NULL, .label = L"Power use", .type = CT_INFO, .page = PG_QUICK, .order = 5,
                   .flags = CF_HIDDEN, .fmt = fmt_power },
     [K_NOGPU] = { .key = NULL, .label = L"", .type = CT_STATUS, .page = PG_QUICK, .order = 6,
@@ -2072,11 +2439,8 @@ void autotdp_clks_changed(void)
 {
     if (!ctls[K_GPUMAX].max) return;        /* not registered yet */
     gpu_rows();
-    if (running) {
-        int no = !dom_usable(ph_gpu_clk());
-        show(K_NOGPU, no);
-        show(K_NOGPU2, no);
-    }
+    if (running) nogpu_rows(1);
+    follow_soon();
     ui_refresh();
 }
 

@@ -384,6 +384,7 @@ typedef struct ph_fps {
     DWORD  pid;
     float  fps;          /* over ~0.5 s */
     float  fps_fast;     /* over ~150 ms, without a single stutter in it */
+    float  fps_even;     /* fps without a single stutter in it */
     float  low1;         /* 1% low over ~3 s */
     float  frametime_ms; /* latest */
     float  ft_p99_ms;
@@ -421,7 +422,10 @@ typedef struct ph_auto_state {
     int   running;
     int   cpu_mhz, gpu_mhz;   /* the caps in force, not what the parts run at; 0 = none or not known */
     int   clk_fail;           /* 1 the CPU's, 2 the GPU's could not be set */
-    int   target;
+    int   tdp_mw;             /* the TDP it set instead of a GPU clock, 0 = none */
+    int   target;             /* what is held: less than `asked` where that is out of reach */
+    int   asked;
+    int   limit;              /* what keeps it there: 1 the CPU, 2 the GPU, 3 the game, +4 = by the ceiling the user set */
     float fps;
     int   cpu_util, gpu_util;
     int   bottleneck;     /* 0 none, 1 cpu, 2 gpu */
@@ -439,6 +443,9 @@ int  autotdp_start(void);
 void autotdp_stop(void);
 void autotdp_crash_release(DWORD crashed_tid);   /* crash path: uncap clocks without joining the worker */
 int  autotdp_running(void);
+void autotdp_save(void);                         /* where games settled, into the settings; with cfg_save_all */
+void autotdp_forget(void);                       /* "Revert everything" */
+void autotdp_resume(void);                       /* after sleep: write everything it holds again */
 void autotdp_state(ph_auto_state *s);
 void autotdp_register_ctls(void);
 void autotdp_clks_changed(void);                 /* a clock domain was allowed or not: its rows come or go */

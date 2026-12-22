@@ -131,7 +131,7 @@ static void autostart_check(void)
     if (st != TASK_OTHER) cfg_set_int("global", "app.task", seen);
 }
 
-static void app_save(void) { cfg_save_all(cur_profile); }
+static void app_save(void) { cfg_save_all(cur_profile); autotdp_save(); }
 
 /* saved values the hardware refused, in one toast: their rows say it too */
 static void report_failed(void)
@@ -578,6 +578,7 @@ static int act_reset_all(ph_ctl *c, int32_t v)
     /* and no battery values: both sets are at Default now */
     for (int i = 0, n = ph_ctl_count(); i < n; i++) ph_ctl_at(i)->dc = 0;
     uv_forget();
+    autotdp_forget();
     wp_commit();
     cfg_save_fresh();
     cfg_front_sync(1);      /* a profile saved later must not bring the old values back */
@@ -702,6 +703,7 @@ static void app_cleanup(void)
     if (fg_hook) { UnhookWinEvent(fg_hook); fg_hook = NULL; }
     game_track(0);
     ui_show(0);
+    display_follow(0);      /* the user's own refresh rate again */
     g_main = NULL;
     autotdp_stop();
     fps_stop();
@@ -850,6 +852,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
                 int ac = platform_on_ac();
                 if (ac != g_plat.on_ac) { g_plat.on_ac = ac; cfg_dc_power(!ac); }
                 apply_all();
+                autotdp_resume();
                 SetTimer(h, TM_CHECK, FIRMWARE_MS, NULL);
             }
         } else if (w == PBT_APMPOWERSTATUSCHANGE) {

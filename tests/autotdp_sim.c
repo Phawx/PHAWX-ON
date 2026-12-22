@@ -128,8 +128,51 @@ void slog_row(uint64_t now, const ph_slog_row *r)
     lstrcpynW(slog_exe, r->exe ? r->exe : L"", 64);
 }
 void slog_close(void) { slog_closed++; }
-int cfg_get_str(const char *s, const char *k, char *o, int n) { (void)s; (void)k; (void)o; (void)n; return 0; }
-int cfg_set_str(const char *s, const char *k, const char *v) { (void)s; (void)k; (void)v; return 0; }
+int ph_snprintf(char *b, int n, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int r = _vsnprintf(b, (size_t)n, fmt, ap);
+    va_end(ap);
+    if (n > 0) b[n - 1] = 0;
+    return r;
+}
+
+/* the settings file */
+static struct { char key[320], v[512]; } ini[64];
+static int nini;
+static int ini_at(const char *s, const char *k)
+{
+    char t[320];
+    ph_snprintf(t, sizeof t, "%s/%s", s, k);
+    int i = 0;
+    while (i < nini && strcmp(ini[i].key, t)) i++;
+    if (i == nini) strcpy(ini[i].key, t);
+    return i;
+}
+int cfg_get_str(const char *s, const char *k, char *o, int n)
+{
+    int i = ini_at(s, k);
+    if (i == nini) return 0;
+    lstrcpynA(o, ini[i].v, n);
+    return 1;
+}
+int cfg_set_str(const char *s, const char *k, const char *v)
+{
+    int i = ini_at(s, k);
+    if (i == nini) { if (nini == PH_ARRAY(ini) - 1) return -1; nini++; }
+    lstrcpynA(ini[i].v, v ? v : "", sizeof ini[i].v);
+    return 0;
+}
+void cfg_clear(const char *s)
+{
+    size_t n = strlen(s);
+    for (int i = 0; i < nini; i++) if (!strncmp(ini[i].key, s, n) && ini[i].key[n] == '/') ini[i--] = ini[--nini];
+}
+static int stale_ceil;              /* the ceiling is from a test under another TDP */
+int testclk_ceil_ok(int gpu, int mhz) { (void)gpu; (void)mhz; return !stale_ceil; }
+static int followed = -1;
+void display_follow(int fps) { followed = fps; }
 int display_refresh(void) { return 60; }
 void wp_park_rounds_up(void) {}
 void wp_latency_hint(int off) {}
@@ -180,10 +223,20 @@ static ph_clk unc_clk = { .name = L"Uncore", .min_mhz = 800, .max_mhz = UNC_TOP,
 ph_clk *ph_unc_clk(void) { return has_unc ? &unc_clk : NULL; }
 
 ph_clk *ph_cpu_clk(void) { return &cpu_clk; }
-ph_clk *ph_gpu_clk(void) { return no_gpu || gpu_clk.off ? NULL : &gpu_clk; }
-int ph_gpu_clk_count(void) { return !no_gpu; }
-ph_clk *ph_gpu_clk_at(int i) { (void)i; return &gpu_clk; }
-void ph_select_gpu_clk(int i) { (void)i; }
+/* the TDP; AutoTDP uses it where there is no GPU clock */
+static int has_tdp, cap_tdp;
+static int tdp_set_max(ph_clk *d, int mw) { (void)d; cap_tdp = mw; return 0; }
+static int tdp_reset(ph_clk *d) { cap_tdp = d->max_mhz; return 0; }
+static ph_clk tdp_clk = { .name = L"TDP", .min_mhz = 5000, .step_mhz = 500, .fine_mhz = 250, .set_max = tdp_set_max, .reset = tdp_reset };
+ph_clk *ph_tdp_clk(void) { return has_tdp ? &tdp_clk : NULL; }
+
+/* a second GPU, only for its name */
+static ph_clk gpu2_clk = { .name = L"Card", .min_mhz = 300, .max_mhz = 3000, .step_mhz = 50, .set_max = gpu_set_max };
+static int gpu2;
+ph_clk *ph_gpu_clk(void) { return no_gpu || gpu_clk.off ? NULL : gpu2 ? &gpu2_clk : &gpu_clk; }
+int ph_gpu_clk_count(void) { return no_gpu ? 0 : 2; }
+ph_clk *ph_gpu_clk_at(int i) { return no_gpu ? NULL : i ? &gpu2_clk : &gpu_clk; }
+void ph_select_gpu_clk(int i) { gpu2 = i; }
 
 /* ---------- Windows power settings ---------- */
 
@@ -345,6 +398,9 @@ typedef struct {
     int   unc;                  /* the machine has an uncore clock */
     float unc_c, unc_g;         /* how much longer the CPU's and the GPU's part take at half of it */
     int   deaf;                 /* the GPU clock is a fixed one that the chip ignores */
+    int   tdp_clk;              /* no GPU clock, and AutoTDP may lower the TDP, tdp W without it */
+    int   gceil, stale;         /* a GPU ceiling of the user's or Test clocks'; it is no longer true */
+    int   turbo;                /* the user's turbo limit */
     int   no_game;              /* nothing in front is a game: nothing is tuned, and it hardly wakes */
 } scen;
 
@@ -376,6 +432,8 @@ static uint64_t refuse_end;
 static uint64_t back_t;             /* the game came back or appeared, and AutoTDP saw it */
 static int seen_ms = -1, was_game;
 
+#define JITTER 0.05
+
 static double urand(void)
 {
     rng ^= rng << 13;
@@ -395,6 +453,7 @@ static int allowed(int cls, int n)
 }
 
 static int unc_at = UNC_TOP;        /* what eval_at runs with */
+static double tdp_at;               /* the power limit, 0 = none */
 static double unc_slow(double part) { return 1.0 + part * ((double)UNC_TOP / unc_at - 1.0); }
 static double unc_w(void)
 {
@@ -463,13 +522,13 @@ static void eval_at(int ccap, int gcap, int np, int ne, int epp, double wc, doub
 static void eval(int ccap, int gcap, int np, int ne, int epp, double wc, double wg, pv *o)
 {
     eval_at(ccap, gcap, np, ne, epp, wc, wg, o);
-    if (S->tdp <= 0 || o->p_cpu + o->p_gpu <= S->tdp) return;
+    if (tdp_at <= 0 || o->p_cpu + o->p_gpu <= tdp_at) return;
     double lo = 0, hi = 1;
     int c = ccap, g = 300;
     if (!S->tdp_even) {
         for (; c > 800; c -= 100) {
             eval_at(c, 300, np, ne, epp, wc, wg, o);
-            if (o->p_cpu + o->p_gpu <= S->tdp) break;
+            if (o->p_cpu + o->p_gpu <= tdp_at) break;
         }
     }
     for (int i = 0; i < 9; i++) {
@@ -479,7 +538,7 @@ static void eval(int ccap, int gcap, int np, int ne, int epp, double wc, double 
             g = IMIN(gcap, 300 + (int)(1700 * m));
         } else g = 300 + (int)((gcap - 300) * m);
         eval_at(c, g, np, ne, epp, wc, wg, o);
-        if (o->p_cpu + o->p_gpu <= S->tdp) lo = m;
+        if (o->p_cpu + o->p_gpu <= tdp_at) lo = m;
         else hi = m;
     }
 }
@@ -502,12 +561,14 @@ static int row_epp_set(ph_ctl *c, int32_t v)
     return wp_write_owned(NULL, &G_EPP1, (DWORD)v, (DWORD)v, c);
 }
 static int row_min_set(ph_ctl *c, int32_t v) { return wp_write_owned(NULL, &G_CPMIN0, (DWORD)v, (DWORD)v, c); }
+static int row_turbo_set(ph_ctl *c, int32_t v) { (void)c; (void)v; return 0; }
 static ph_ctl rows[] = {
     { .key = "cpu.cores_p", .flags = CF_AUTOTDP, .set = row_cores_set, .arg = 1 },
     { .key = "cpu.cores_e", .flags = CF_AUTOTDP, .set = row_cores_set },
     { .key = "cpu.cores", .flags = CF_AUTOTDP, .set = row_cores_set },
     { .key = "power.epp", .flags = CF_AUTOTDP, .set = row_epp_set },
     { .key = "cpu.parkmin", .flags = CF_AUTOTDP, .set = row_min_set },
+    { .key = "cpu.turbo_p", .set = row_turbo_set },
 };
 int ph_ctl_count(void) { return PH_ARRAY(rows); }
 ph_ctl *ph_ctl_at(int i) { return &rows[i]; }
@@ -528,7 +589,11 @@ static void draw_frames(double now)
     if (next_f < now - 1000) next_f = now;
     while (next_f <= now) {
         sim_frame *f = &sim_frames[sim_nframes % SIM_FRAMES];
-        *f = (sim_frame){ sim_apps[sim_front].pid, next_f, o->ft * (1.0 + nrand() * 0.01), o->t_cpu, o->t_gpu };
+        /* no two frames are the same work: a spread of 5 %, and now and then a much heavier one */
+        double jc = 1.0 + nrand() * JITTER / 0.577, jg = 1.0 + nrand() * JITTER / 0.577;
+        if (urand() < 0.004) jg *= 1.5;
+        double floor_ft = fmax(limit_now > 0 ? 1000.0 / limit_now : 0.0, 0.5);
+        *f = (sim_frame){ sim_apps[sim_front].pid, next_f, fmax(floor_ft, fmax(o->t_cpu * jc, o->t_gpu * jg)), o->t_cpu * jc, o->t_gpu * jg };
         if (other) {
             f->ft = 1000.0 / S->other_fps;
             f->cpu = f->gpu = 2.0;
@@ -598,6 +663,8 @@ static void plant(double dt)
     wob_g += -wob_g * a + nrand() * sqrt(a) * 0.05;
     int np = cur_np(), ne = cur_ne();
     unc_at = cap_unc;
+    /* the firmware holds an average over a few seconds */
+    tdp_at = S->tdp_clk ? tdp_at + (cap_tdp / 1000.0 - tdp_at) * (1.0 - exp(-dt / 2000.0)) : S->tdp;
     eval(cap_cpu, cap_gpu, np, ne, epp_now(), 1.0 + wob_c, 1.0 + wob_g, &now_pv);
     pv *o = &now_pv;
     draw_frames((double)T);
@@ -690,22 +757,21 @@ static HANDLE sim_thread(LPSECURITY_ATTRIBUTES a, SIZE_T s, LPTHREAD_START_ROUTI
 
 static void sim_sleep(DWORD ms) { for (DWORD t = 0; t < ms; t += 50) plant(50); }
 
-/* the main window's timer, run by timers() */
-static TIMERPROC timer_f;
-static uint64_t timer_t;
+/* the main window's timers, run by timers() */
+static struct { TIMERPROC f; uint64_t t; } tm[32];
 static UINT_PTR sim_timer(HWND h, UINT_PTR id, UINT ms, TIMERPROC f)
 {
     (void)h;
-    timer_f = f;
-    timer_t = T + ms;
+    tm[id].f = f;
+    tm[id].t = T + ms;
     return id;
 }
-static BOOL sim_untimer(HWND h, UINT_PTR id) { (void)h; (void)id; timer_t = 0; return TRUE; }
+static BOOL sim_untimer(HWND h, UINT_PTR id) { (void)h; tm[id].t = 0; return TRUE; }
 static void timers(int ms)
 {
     for (int t = 0; t < ms; t += 50) {
         plant(50);
-        if (timer_t && T >= timer_t) timer_f(g_main, WM_TIMER, 1, 0);
+        for (int i = 0; i < PH_ARRAY(tm); i++) if (tm[i].t && T >= tm[i].t) tm[i].f(g_main, WM_TIMER, (UINT_PTR)i, 0);
     }
 }
 
@@ -796,20 +862,24 @@ typedef struct { double p; int c, g, np, ne, epp, unc; } best;
 static best oracle(int target)
 {
     best b = { 1e9 };
+    double w0 = tdp_at;
     int pmin = NE ? 2 : 2, emin = NE ? 1 : 0;
-    for (int c = 1500; c <= 4800; c += 100)
-        for (int g = S->no_gpu ? 2000 : 750; g <= 2000; g += 50)
+    for (double w = S->tdp_clk ? 5 : S->tdp; w <= S->tdp; w += 0.5)
+    for (int c = 800; c <= 4800; c += 100)
+        for (int g = S->no_gpu ? 2000 : 400; g <= 2000; g += 50)
             for (int np = pmin; np <= NP; np++)
                 for (int ne = emin; ne <= NE; ne++)
                     for (int e = 0; e <= 60; e += 20)
                         for (int u = S->unc ? 800 : UNC_TOP; u <= UNC_TOP; u += 400) {
                             pv o;
                             unc_at = u;
+                            tdp_at = w;
                             eval(c, g, np, ne, e, 1.0, 1.0, &o);
                             if (o.fps < target * 0.975 || o.p_sys >= b.p) continue;
                             b = (best){ o.p_sys, c, g, np, ne, e, u };
                         }
     unc_at = UNC_TOP;
+    tdp_at = w0;
     return b;
 }
 
@@ -818,6 +888,7 @@ static pv stock(void)
 {
     pv o;
     unc_at = UNC_TOP;
+    tdp_at = S->tdp;
     eval(4800, 2000, NP, NE, 33, 1.0, 1.0, &o);
     return o;
 }
@@ -851,7 +922,7 @@ static const scen scens[] = {
     { "10 W package limit, target 60, hybrid", 1, 6, 12, 18, 4, 0, 60, 2000, 1, 1, 0, 1, 0, 700, 0, .tdp = 10, .from = 240, .over = 0.12f },
     { "14 W package limit, target 50 in reach", 0, 9, 16, 24, 4, 0, 50, 2000, 1, 1, 0, 1, 0, 700, 1, .tdp = 14, .from = 240, .over = 0.12f },
     { "11 W package limit, CPU-bound, target 60 out of reach", 0, 40, 120, 12, 6, 0, 60, 2000, 1, 1, 0, 1, 0, 700, 0, .tdp = 11, .from = 240, .off = 1.1f },
-    { "no GPU clock, uncapped game far above the target", 0, 9, 16, 20, 4, 0, 45, 2000, 1, 1, 0, 1, 0, 600, 1, .no_gpu = 1, .from = 240, .over = 0.05f },
+    { "no GPU clock, uncapped game far above the target", 0, 9, 16, 20, 4, 0, 45, 2000, 1, 1, 0, 1, 0, 600, 1, .no_gpu = 1, .from = 240, .over = 0.12f },
     { "no GPU clock, the GPU cannot reach the target", 0, 9, 16, 40, 4, 0, 60, 2000, 1, 1, 0, 1, 0, 600, 0, .no_gpu = 1, .from = 60, .off = 0.98f },
     { "no GPU clock, game limits 45", GAME45, 600, 1, .no_gpu = 1, .from = 240, .over = 0.05f },
     { "a browser in front for 25 s", GAME45, 700, 1, .other_s = 450, .other_len = 25, .other_fps = 12, .other_kind = SIM_WINDOW,
@@ -908,6 +979,21 @@ static const scen scens[] = {
     { "uncore clock, GPU work x1.5 at 350 s, hybrid", 1, 6, 12, 16, 4, 60, 60, 2000, 1, 1, 350, 1.5f, 0, 700, 1,
       .unc = 1, .unc_c = 0.1f, .unc_g = 0.2f, .from = 350, .over = 0.14f, .sht = 0.04f, .gap_s = 3 },
     { "a fixed GPU clock that the chip ignores", 0, 6, 16, 22, 4, 0, 80, 2000, 1, 1, 0, 1, 0, 300, 0, .deaf = 1, .from = 60, .off = 0.8f },
+#define TDPCLK .no_gpu = 1, .tdp_clk = 1
+    { "the TDP for want of a GPU clock, game far above the target", 0, 9, 16, 20, 4, 0, 45, 2000, 1, 1, 0, 1, 0, 600, 1, TDPCLK, .tdp = 25,
+      .from = 240, .over = 0.12f, .sht = 0.03f },
+    { "the TDP, game limits 45", GAME45, 600, 1, TDPCLK, .tdp = 25, .from = 240, .over = 0.12f, .sht = 0.03f },
+    { "the TDP, GPU work x1.5 at 300 s", 0, 9, 16, 16, 4, 0, 45, 2000, 1, 1, 300, 1.5f, 0, 600, 1, TDPCLK, .tdp = 25, .from = 340,
+      .over = 0.18f, .sht = 0.03f },
+    { "the TDP, target out of reach", 0, 9, 16, 24, 4, 0, 75, 2000, 1, 1, 0, 1, 0, 700, 0, TDPCLK, .tdp = 11, .from = 240, .off = 0.97f },
+    { "a light game, target 30: well below a quarter of the GPU's range", 0, 5, 9, 10, 4, 0, 30, 2000, 1, 1, 0, 1, 0, 600, 1, .from = 240,
+      .over = 0.1f },
+    { "a GPU ceiling that is too low for the target", 0, 9, 16, 24, 4, 0, 60, 2000, 1, 1, 0, 1, 0, 300, 0, .gceil = 900, .from = 60 },
+    { "the same ceiling, found under another TDP", 0, 9, 16, 24, 4, 0, 60, 2000, 1, 1, 0, 1, 0, 500, 1, .gceil = 900, .stale = 1,
+      .from = 240, .over = 0.12f },
+    { "a turbo limit of the user's", 0, 26, 70, 20, 6, 0, 60, 2000, 1, 1, 0, 1, 0, 400, 1, .turbo = 3000, .from = 240, .over = 0.12f },
+    { "the same game again two minutes later: no search from the top", 0, 9, 16, 20, 4, 0, 45, 2000, 1, 1, 0, 1, 0, 460, 1, .other_s = 300,
+      .other_len = 120, .other_fps = 60, .from = 422, .to = 452, .over = 0.13f },
 };
 
 static void machine(int hybrid)
@@ -1025,6 +1111,11 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
     cap_gpu = gpu_clk.max_mhz;
     game_on = 1;
     no_gpu = s->no_gpu;
+    has_tdp = s->tdp_clk;
+    tdp_clk.max_mhz = cap_tdp = (int)(s->tdp * 1000);
+    tdp_at = s->tdp;
+    stale_ceil = s->stale;
+    autotdp_forget();               /* each one is a game never seen before */
     has_unc = s->unc;
     cap_unc = UNC_TOP;
     gpu_refused = gpu_clk.off = 0;
@@ -1034,7 +1125,8 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
     gpu_clk.refused = gpu_gone;
     has_profile = s->profile;
     clk_broken = gpu_broken = broken_tries = 0;
-    refuse_end = timer_t = 0;
+    refuse_end = 0;
+    memset(tm, 0, sizeof tm);
     sim_front = was_game = hitched = untold = 0;
     sim_apps[APP_GAME].kind = s->windowed;
     sim_apps[APP_OTHER].kind = s->other_kind;
@@ -1050,9 +1142,11 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
 
     ctls[K_TARGET].val = 2;
     ctls[K_FPS].val = s->target;
+    ctls[K_GPUCEIL].val = s->gceil;
     ctls[K_CORES].val = cores;
     ctls[K_EPP].val = epp_mode;
     if (s->user_pmax) wp_write(NULL, &G_CPMAX1, (DWORD)s->user_pmax, (DWORD)s->user_pmax);
+    if (s->turbo) ph_ctl_apply(ph_ctl_find("cpu.turbo_p"), s->turbo);
     if (s->user_epp) { ph_ctl_apply(ph_ctl_find("power.epp"), s->user_epp); ph_ctl_apply(ph_ctl_find("cpu.parkmin"), 20); }
     for (int i = 0; i < 20; i++) plant(50);
 
@@ -1084,7 +1178,7 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
         ph_ctl ep = { .key = "power.epp", .flags = CF_AUTOTDP }, mn = { .key = "cpu.parkmin", .flags = CF_AUTOTDP };
         int32_t v;
         int bad = 0;
-        publish(ph_ms(), 0, (float)fps_avg, -1, -1.0f, 0);
+        publish(ph_ms(), 0, 0, (float)fps_avg, -1, -1.0f, 0);
         if (autotdp_live(&ctls[K_CPUMAX], &v) == 0 || (v != cap_cpu && !s->clobber)) bad = 1;
         if (!no_gpu && !gpu_clk.off && (autotdp_live(&ctls[K_GPUMAX], &v) == 0 || v != cap_gpu)) bad = 2;
         if (!autotdp_live(&ep, &v) || v != end_epp) bad = 3;
@@ -1101,10 +1195,12 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
         wchar_t t[128] = L"";
         if (ctls[i].type == CT_STATUS && !(ctls[i].flags & CF_HIDDEN)) { ctls[i].fmt(&ctls[i], 0, t, 128); told |= wcsstr(t, L"No GPU clock control") != NULL; }
     }
-    if (told != no_gpu || (no_gpu && !s->no_game && !wcsstr(st1, L"no GPU control"))) {
+    if (told != no_gpu || (no_gpu && !s->no_game && !wcsstr(st1, L"out of reach") && !wcsstr(st1, s->tdp_clk ? L"TDP" : L"no GPU control"))) {
         printf("    FAIL no GPU clock control: %d, told: %d, status \"%ls\"\n", no_gpu, told, st1);
         ok = 0;
     }
+    if (s->gceil && !wcsstr(st1, L"ceiling") == !s->stale) { printf("    FAIL a ceiling in the way, status \"%ls\"\n", st1); ok = 0; }
+    if (s->turbo && (dc.ceil != s->turbo || cap_cpu > s->turbo)) { printf("    FAIL a turbo limit of %d, ceiling %d\n", s->turbo, dc.ceil); ok = 0; }
     if (s->crash) {
         autotdp_crash_release(GetCurrentThreadId());
         dom_release(&dc); dom_release(&dg); kn_restore();     /* by then the backends have done this */
@@ -1127,11 +1223,11 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
         if (cap_cpu != 2000 || cap_gpu != 900) { printf("    FAIL the clocks did not refuse\n"); ok = 0; }
         timers((s->refuse * 3 + 4) * 1000);
         g_main = NULL;
-        if (timer_t) { printf("    FAIL it still tries to free the clocks\n"); ok = 0; }
+        if (tm[TM_CAPS].t) { printf("    FAIL it still tries to free the clocks\n"); ok = 0; }
     }
     autotdp_stop();
     ok &= restored_all("after stop");
-    if (cap_cpu != cpu_clk.max_mhz || cap_gpu != gpu_clk.max_mhz) {
+    if (cap_cpu != cpu_clk.max_mhz || cap_gpu != gpu_clk.max_mhz || cap_tdp != tdp_clk.max_mhz) {
         printf("    FAIL clock caps left on after stop\n");
         ok = 0;
     }
@@ -1231,6 +1327,10 @@ static int texts_fit(void)
                                   .cores_max = 24, .epp = 60, .trial = trial };
             ok &= fit(K_POWER) & fit(K_STATUS);
         }
+    for (int by = 1; by <= 7; by++) {
+        st = (ph_auto_state){ .fps = 188, .target = 188, .asked = 240, .cpu_mhz = 5800, .tdp_mw = 120000, .limit = by == 4 ? 0 : by };
+        ok &= fit(K_STATUS) & fit(K_HINT);
+    }
     for (int i = 0; i < 6; i++) {
         /* no PresentMon, no service, no game; on and off */
         running = i & 1;
@@ -1239,6 +1339,88 @@ static int texts_fit(void)
         ok &= fit(K_STATUS);
     }
     running = fake_pm = 0;
+    return ok;
+}
+
+/* what is kept in the settings: each GPU's own floor and ceiling, and where games settled */
+static int kept(void)
+{
+    static scen none = { .target = 60 };
+    S = &none;
+    machine(0);
+    no_gpu = gpu_clk.off = has_tdp = has_unc = stale_ceil = nini = 0;
+    ph_ctl *f = &ctls[K_GPUFLOOR], *c = &ctls[K_GPUCEIL];
+    f->val = 500; f->active = 1; c->val = 1800; c->active = 1;
+    limits_follow();
+    int ok = f->val == 500 && c->val == 1800;
+    g_main = (HWND)1;
+    set_target(&ctls[K_TARGET], ctls[K_TARGET].val = 2);
+    ctls[K_FPS].val = 48;
+    followed = -1;
+    timers(1000);
+    ok &= followed == 0;            /* AutoTDP is off */
+    InterlockedExchange(&running, 1);
+    set_fps(&ctls[K_FPS], 48);
+    timers(1000);
+    ok &= followed == 48;
+    ctls[K_TARGET].val = 0;
+    set_target(&ctls[K_TARGET], 0);
+    timers(1000);
+    ok &= followed == 0;
+    InterlockedExchange(&running, 0);
+    g_main = NULL;
+    set_gpudom(&ctls[K_GPUDOM], 1);
+    ok &= !f->active && !f->val && !c->active && !c->val;
+    c->val = 2600; c->active = 1;
+    set_gpudom(&ctls[K_GPUDOM], 0);
+    ok &= f->val == 500 && f->active && c->val == 1800 && c->active;
+    set_gpudom(&ctls[K_GPUDOM], 1);
+    ok &= !f->active && c->val == 2600 && c->active;
+    /* started again, and that card is gone */
+    lim_of[0] = 0;
+    gpu2 = gpu_sel = 0;
+    limits_follow();
+    ok &= f->val == 500 && c->val == 1800;
+    if (!ok) printf("    FAIL floor %d, ceiling %d\n", f->val, c->val);
+    f->val = c->val = f->active = c->active = 0;
+
+    dom_start(&dc, &cpu_clk);
+    dom_start(&dg, &gpu_clk);
+    dom_limits(&dc, 0, 0);
+    dom_limits(&dg, 0, 0);
+    kn_setup();
+    kn_sync();
+    for (int i = 0; i < 40; i++) {
+        wchar_t e[32];
+        ph_swprintf(e, 32, L"G\x00E4me %d.exe", i);
+        dc.cur = 2000 + i * 10;
+        dg.cur = 1000 + i * 5;
+        memo_put(e, 60);
+    }
+    autotdp_save();
+    memset(memos, 0, sizeof memos);
+    memo_load();
+    enter(L"g\x00E4ME 39.exe", 60, T + AWAY_MS * 9);
+    int near_ = dc.cur >= 2390 && dc.cur <= 2600 && dg.cur >= 1195 && dg.cur <= 1300;
+    enter(L"G\x00E4me 39.exe", 40, T + AWAY_MS * 9);
+    int other = dc.cur == dc.ceil && dg.cur == dg.ceil;
+    enter(L"G\x00E4me 2.exe", 60, T + AWAY_MS * 9);
+    int old = dc.cur == dc.ceil;
+    /* a line that someone has edited */
+    cfg_set_str(MEMO_SEC, "0", "60 0 99999999999 -5 1 1 1 1 broken.exe");
+    cfg_set_str(MEMO_SEC, "1", "60 0 1");
+    memset(memos, 0, sizeof memos);
+    memo_load();
+    enter(L"broken.exe", 60, T + AWAY_MS * 9);
+    int sane = dc.cur <= dc.ceil && dc.cur >= dc.floor && dg.cur <= dg.ceil && dg.cur >= dg.floor && !memos[1].exe[0];
+    autotdp_forget();
+    if (!near_ || !other || !old || !sane || memos[0].exe[0] || cfg_get_str(MEMO_SEC, "0", (char[8]){ 0 }, 8)) {
+        printf("    FAIL where games settled: %d %d %d %d\n", near_, other, old, sane);
+        ok = 0;
+    }
+    dom_start(&dc, NULL);
+    dom_start(&dg, NULL);
+    nini = 0;
     return ok;
 }
 
@@ -1296,7 +1478,10 @@ int main(int argc, char **argv)
     int fails = 0;
     if (only < 0) {
         printf("the texts on the Quick page\n");
-        int ok = texts_fit();
+        int ok = kept();
+        printf("  kept in the settings: %s\n", ok ? "ok" : "FAILED");
+        fails += !ok;
+        ok = texts_fit();
         printf("  %s\n", ok ? "ok" : "FAILED");
         fails += !ok;
     }

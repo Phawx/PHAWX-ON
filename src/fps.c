@@ -475,6 +475,7 @@ static void publish(int running)
             double age = (double)(now - back(0)->qpc) * 1000.0 / qpf;
             int stalled = age > stall_ms;
             s.fps = win_fps(now, stalled, 500.0, 3, 0);
+            s.fps_even = win_fps(now, stalled, 500.0, 6, 1);
             s.fps_fast = win_fps(now, stalled, 150.0, 6, 1);
             s.frametime_ms = back(0)->ft;
             int64_t w05 = back(0)->qpc - (int64_t)(qpf / 2), w3 = back(0)->qpc - (int64_t)(qpf * 3);
