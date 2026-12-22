@@ -265,7 +265,8 @@ typedef struct ph_auto_cfg {
 } ph_auto_cfg;
 typedef struct ph_auto_state {
     int   running;
-    int   cpu_mhz, gpu_mhz;
+    int   cpu_mhz, gpu_mhz;   /* the caps in force, not what the parts run at; 0 = none or not known */
+    int   clk_fail;           /* 1 the CPU's, 2 the GPU's could not be set */
     int   target;
     float fps;
     int   cpu_util, gpu_util;
