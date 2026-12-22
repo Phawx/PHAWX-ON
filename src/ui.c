@@ -13,7 +13,7 @@
 #define IND     20      /* label indent: the pin column */
 #define PIN_HIT 22      /* taps left of PAD + this hit the pin */
 
-enum { TM_ANIM = 1, TM_LIVE, TM_COMMIT, TM_TOAST, TM_HOLD, TM_EASE };
+enum { TM_ANIM = 1, TM_LIVE, TM_COMMIT, TM_TOAST, TM_HOLD, TM_EASE, TM_TRIAL };
 enum { WM_UI_SHOW = WM_APP + 40, WM_UI_TOAST, WM_UI_NAV, WM_UI_REFRESH, WM_UI_HOLD };
 enum { DR_NONE, DR_TAP, DR_SCROLL, DR_SLIDER, DR_CANCEL, DR_CURVE,     /* DR_CANCEL: slid off its tap */
        DR_KNOB };                       /* on a slider's track or a curve point, not yet clear what it becomes */
@@ -68,6 +68,8 @@ static ph_ctl *hold_ctl;
 
 static ph_ctl *pend, *conf;
 static int32_t pend_v, conf_v;
+enum { CK_CHANGE, CK_HIGH, CK_MODE };   /* a risky change; above the row's ask point; keep the new screen mode? */
+static int conf_kind;
 static int conf_btn;
 static uint64_t last_live;
 static RECT rc_close, rc_yes, rc_no;
@@ -86,6 +88,10 @@ static int easing, live_ms;
 static uint64_t last_tick;
 
 static int ui_scale = 100;              /* Settings -> UI scale, % */
+
+/* a screen mode on trial: what it goes back to unless it is kept in time */
+#define TRIAL_MS 15000
+static struct { ph_ctl *c; int set, had; int32_t v; uint8_t dirty; uint64_t end; } trial;
 
 /* the fan curve being edited: its point under the cursor, and whether up / down
    change that point (A starts and ends editing) */
@@ -447,27 +453,72 @@ static void rebuild(void)
 
 /* ---------- applying ---------- */
 
+static void ask(ph_ctl *c, int32_t v, int kind)
+{
+    conf = c;
+    conf_v = v;
+    conf_kind = kind;
+    conf_btn = 0;
+    SetRectEmpty(&rc_yes);    /* the buttons move with the message: none until drawn */
+    SetRectEmpty(&rc_no);
+    inval();
+}
+
+/* A screen mode that cannot be seen must not need the screen to get rid of it: it
+   goes back by itself, and until it is kept nothing of it is saved. */
+static void trial_end(int keep)
+{
+    ph_ctl *c = trial.c;
+    if (!c) return;
+    trial.c = NULL;
+    KillTimer(hw, TM_TRIAL);
+    conf = NULL;
+    if (keep) cfg_mark_dirty();
+    else {
+        if (trial.had) cfg_dc_edit(c, trial.set, trial.v);
+        else cfg_dc_clear(c, trial.set);
+        c->dirty = trial.dirty;
+    }
+    if (vis) rebuild();
+    inval();
+}
+
+int ui_mode_trial(void) { return trial.c != NULL; }
+void ui_mode_revert(void) { trial_end(0); }
+
 static void apply_val(ph_ctl *c, int32_t v, int confirmed)
 {
     if (!c) return;
     /* switching a dangerous toggle off only undoes it, so it needs no confirmation */
     if ((c->flags & (CF_DANGER | CF_CONFIRM)) && !confirmed && !(c->type == CT_TOGGLE && v == 0)) {
-        conf = c;
-        conf_v = v;
-        conf_btn = 0;
-        SetRectEmpty(&rc_yes);    /* the buttons move with the message: none until drawn */
-        SetRectEmpty(&rc_no);
-        inval();
+        ask(c, v, CK_CHANGE);
         return;
     }
-    int seq = toast_seq;
-    int r = cfg_dc_edit(c, eset(), v);
+    if (cfg_ask(c, v)) {
+        if (!confirmed) { ask(c, v, CK_HIGH); return; }
+        cfg_ask_yes(c);
+    }
+    int seq = toast_seq, set = eset(), had = 0;
+    int32_t was = 0, hv;
+    uint8_t dirty = c->dirty;
+    int mode = (c->flags & CF_FLICKER) && !trial.c && !(c->get && !c->get(c, &hv) && hv == v);
+    if (mode) { had = vget(c, &was); if (bat_view(c)) had = c->dc; }
+    int r = cfg_dc_edit(c, set, v);
     if (r) {
         if (seq == toast_seq && c->type != CT_ACTION) {
             wchar_t m[96];
             ph_swprintf(m, PH_ARRAY(m), L"Could not apply %s", c->label ? c->label : L"setting");
             ui_toast(m);
         }
+    } else if (mode && in_force(c)) {
+        trial.c = c;
+        trial.set = set;
+        trial.had = had;
+        trial.v = was;
+        trial.dirty = dirty;
+        trial.end = ph_ms() + TRIAL_MS;
+        ask(c, v, CK_MODE);
+        SetTimer(hw, TM_TRIAL, 1000, NULL);
     } else if (!(c->flags & CF_NOSAVE) || c->type != CT_ACTION) {
         cfg_mark_dirty();
     }
@@ -500,7 +551,8 @@ static void set_pending(ph_ctl *c, int32_t v, int from_drag)
             if (cfg_dc_edit(c, eset(), v) == 0) cfg_mark_dirty();
         }
     }
-    if (!from_drag) SetTimer(hw, TM_COMMIT, 450, NULL);
+    /* a screen mode waits longer: stepping through the list must not switch at each one */
+    if (!from_drag) SetTimer(hw, TM_COMMIT, c->flags & CF_FLICKER ? 1000 : 450, NULL);
     inval();
 }
 
@@ -637,6 +689,7 @@ static void toggle_autotdp(void)
 static void confirm_close(int yes)
 {
     ph_ctl *c = conf;
+    if (conf_kind == CK_MODE) { trial_end(yes); return; }
     conf = NULL;
     if (yes && c) apply_val(c, conf_v, 1);
     else if (vis) rebuild();
@@ -1262,12 +1315,24 @@ static void draw_confirm(HDC m)
     int t = top_y(), vh = view_h();
     fill(m, 0, t, pw, t + vh, C_SHADE);
     int bx0 = S(20), bx1 = pw - S(20);
-    wchar_t v[64], msg[640];
+    wchar_t v[64], up[64], msg[640];
     v[0] = 0;
     if (conf->type == CT_SLIDER || conf->type == CT_CHOICE || conf->type == CT_TOGGLE)
         fmt_val(conf, conf_v, v, PH_ARRAY(v));
     const wchar_t *lbl = conf->label ? conf->label : L"Apply";
-    if (conf->desc) lstrcpynW(msg, conf->desc, PH_ARRAY(msg));
+    const wchar_t *head = NULL, *no = L"Cancel", *yes = conf->type == CT_TOGGLE ? L"Turn on" : L"Yes";
+    if (conf_kind == CK_MODE) {
+        uint64_t t0 = ph_ms();
+        head = L"Keep this mode?";
+        no = L"Go back";
+        yes = L"Keep";
+        ph_swprintf(msg, PH_ARRAY(msg), L"%s: %s. Without an answer the old one comes back in %d s.", lbl, v,
+                    trial.end > t0 ? (int)((trial.end - t0 + 999) / 1000) : 0);
+    } else if (conf_kind == CK_HIGH) {
+        fmt_val(conf, conf->ask, up, PH_ARRAY(up));
+        head = L"Go this high?";
+        ph_swprintf(msg, PH_ARRAY(msg), L"%s above %s means more heat and noise than this device is set up for. Asked only once.", lbl, up);
+    } else if (conf->desc) lstrcpynW(msg, conf->desc, PH_ARRAY(msg));
     else if (v[0]) ph_swprintf(msg, PH_ARRAY(msg), L"Set %s to %s? This can cause instability.", lbl, v);
     else ph_swprintf(msg, PH_ARRAY(msg), L"%s? This cannot be undone.", lbl);
     /* three lines fit; a longer message (plugin warnings) grows the box, up to the view */
@@ -1282,7 +1347,7 @@ static void draw_confirm(HDC m)
     if (by < t) by = t;
     rrect(m, bx0, by, bx1, by + bh, S(16), C_ROW);
     int danger = (conf->flags & CF_DANGER) != 0;
-    text(m, f_bold, danger ? C_DANGER : C_TEXT, danger ? L"Confirm change" : L"Are you sure?",
+    text(m, f_bold, danger ? C_DANGER : C_TEXT, head ? head : danger ? L"Confirm change" : L"Are you sure?",
          bx0 + S(16), by + S(12), bx1 - S(16), by + S(40), DT_LEFT);
     SetRect(&mr, bx0 + S(16), by + S(44), bx1 - S(16), by + S(112) + bh - S(176));
     SelectObject(m, f_body);
@@ -1296,8 +1361,8 @@ static void draw_confirm(HDC m)
     else rrect(m, rc_yes.left - S(2), rc_yes.top - S(2), rc_yes.right + S(2), rc_yes.bottom + S(2), S(12), yc);
     rrect(m, rc_no.left, rc_no.top, rc_no.right, rc_no.bottom, S(10), C_SEL);
     rrect(m, rc_yes.left, rc_yes.top, rc_yes.right, rc_yes.bottom, S(10), C_SEL);
-    text(m, f_bold, C_TEXT, L"Cancel", rc_no.left, rc_no.top, rc_no.right, rc_no.bottom, DT_CENTER);
-    text(m, f_bold, yc, danger ? L"Apply" : L"Turn on", rc_yes.left, rc_yes.top, rc_yes.right, rc_yes.bottom, DT_CENTER);
+    text(m, f_bold, C_TEXT, no, rc_no.left, rc_no.top, rc_no.right, rc_no.bottom, DT_CENTER);
+    text(m, f_bold, yc, danger ? L"Apply" : yes, rc_yes.left, rc_yes.top, rc_yes.right, rc_yes.bottom, DT_CENTER);
 }
 
 /* tab widths follow their labels, so eight names fit without ellipses */
@@ -1480,7 +1545,9 @@ void ui_show(int show)
         SetTimer(hw, TM_ANIM, 10, NULL);
     } else {
         if (!vis) return;
+        if (pend && (pend->flags & CF_FLICKER)) pend = NULL;    /* a mode nobody could keep */
         commit_pending();
+        trial_end(0);
         conf = NULL;
         cedit = NULL;
         drag = DR_NONE;
@@ -1927,6 +1994,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         switch (w) {
         case TM_ANIM: anim_step(); break;
         case TM_COMMIT: commit_pending(); break;
+        case TM_TRIAL: if (!trial.c || ph_ms() >= trial.end) trial_end(0); inval(); break;
         case TM_TOAST: KillTimer(h, TM_TOAST); toast_on = 0; inval(); break;
         case TM_HOLD: hold_tick(); break;
         case TM_LIVE: {
@@ -1959,7 +2027,6 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_UI_TOAST:
         if (l) { ui_toast((const wchar_t *)l); ph_free((void *)l); }
         return 0;
-    case WM_DISPLAYCHANGE: ui_refresh(); return 0;
     case WM_CLOSE: ui_show(0); return 0;
     case WM_DESTROY:
         KillTimer(h, TM_ANIM);

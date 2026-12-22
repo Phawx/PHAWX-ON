@@ -118,6 +118,30 @@ static BOOL WINAPI my_gsps(SYSTEM_POWER_STATUS *s)
 #include <string.h>
 static const int M[][3] = {{1920, 1080, 60}, {1920, 1080, 120}, {1920, 1080, 144}, {1680, 1050, 60},
                            {1600, 900, 60},  {1366, 768, 60},   {1280, 720, 60}};
+/* "tv 1": another monitor, with its own list, is the only one */
+static const int TV[][3] = {{3840, 2160, 30}, {3840, 2160, 60}, {1920, 1080, 30}, {1920, 1080, 60}, {1280, 720, 60}, {1280, 720, 30}};
+static int tv(void)
+{
+    unsigned long long v = 0;
+    st_get("tv", &v);
+    return v != 0;
+}
+static BOOL WINAPI my_edd(LPCWSTR d, DWORD i, DISPLAY_DEVICEW *o, DWORD f)
+{
+    if (i) return FALSE;
+    lstrcpyW(o->DeviceName, d ? L"\\\\.\\DISPLAY1\\Monitor0" : L"\\\\.\\DISPLAY1");
+    lstrcpyW(o->DeviceID, !d ? L"PCI\\VEN_8086" : tv() ? L"MONITOR\\TVX0002\\{x}\\0001" : L"MONITOR\\PNL0001\\{x}\\0001");
+    o->StateFlags = DISPLAY_DEVICE_PRIMARY_DEVICE | DISPLAY_DEVICE_ATTACHED_TO_DESKTOP;
+    return TRUE;
+}
+static LONG WINAPI my_qdc(UINT32 fl, UINT32 *np, DISPLAYCONFIG_PATH_INFO *p, UINT32 *nm, DISPLAYCONFIG_MODE_INFO *m, void *t)
+{
+    *np = 1;
+    *nm = 0;
+    memset(p, 0, sizeof *p);
+    p->targetInfo.outputTechnology = tv() ? 5 : 0x80000000; /* HDMI, internal */
+    return 0;
+}
 static void curm(int *w, int *h, int *z)
 {
     unsigned long long v;
@@ -131,16 +155,17 @@ static void curm(int *w, int *h, int *z)
 static BOOL WINAPI my_eds(LPCWSTR d, DWORD i, DEVMODEW *m, DWORD f)
 {
     int w, h, z;
+    const int(*M2)[3] = tv() ? TV : M;
     if (i == (DWORD)-1)
         curm(&w, &h, &z);
     else if (i == (DWORD)-2) {
         w = 1920;
         h = 1080;
         z = 120;
-    } else if (i < 7) {
-        w = M[i][0];
-        h = M[i][1];
-        z = M[i][2];
+    } else if (i < (tv() ? 6 : 7)) {
+        w = M2[i][0];
+        h = M2[i][1];
+        z = M2[i][2];
     } else
         return FALSE;
     m->dmPelsWidth = w;
@@ -190,6 +215,24 @@ static BOOL WINAPI my_wps(LPCWSTR a, LPCWSTR k, LPCWSTR v, LPCWSTR f)
     }
     return b;
 }
+static BOOL WINAPI my_wpsec(LPCWSTR a, LPCWSTR d, LPCWSTR f)
+{
+    hlog("INI section %ls", a);
+    return WritePrivateProfileSectionW(a, d, f);
+}
+/* "fullscreen 1": a game has the screen to itself */
+static HRESULT WINAPI my_quns(int *q)
+{
+    unsigned long long v = 0;
+    st_get("fullscreen", &v);
+    *q = v ? 3 : 5;
+    return 0;
+}
+static BOOL WINAPI my_beep(UINT t)
+{
+    hlog("BEEP");
+    return TRUE;
+}
 BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID p)
 {
     if (why == 1) {
@@ -197,7 +240,8 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID p)
         IMAGE_NT_HEADERS *nt = (void *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
         IMAGE_IMPORT_DESCRIPTOR *d = (void *)(b + nt->OptionalHeader.DataDirectory[1].VirtualAddress);
         for (; d->Name; d++)
-            if (!_stricmp(b + d->Name, "KERNEL32.dll") || !_stricmp(b + d->Name, "USER32.dll")) {
+            if (!_stricmp(b + d->Name, "KERNEL32.dll") || !_stricmp(b + d->Name, "USER32.dll") ||
+                !_stricmp(b + d->Name, "SHELL32.dll")) {
                 IMAGE_THUNK_DATA *o = (void *)(b + d->OriginalFirstThunk), *t = (void *)(b + d->FirstThunk);
                 for (; o->u1.AddressOfData; o++, t++) {
                     if (o->u1.Ordinal >> 63) continue;
@@ -206,6 +250,11 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID p)
                                 : !strcmp((char *)n->Name, "EnumDisplaySettingsExW")     ? (void *)my_eds
                                 : !strcmp((char *)n->Name, "ChangeDisplaySettingsExW")   ? (void *)my_cds
                                 : !strcmp((char *)n->Name, "WritePrivateProfileStringW") ? (void *)my_wps
+                                : !strcmp((char *)n->Name, "WritePrivateProfileSectionW") ? (void *)my_wpsec
+                                : !strcmp((char *)n->Name, "EnumDisplayDevicesW") ? (void *)my_edd
+                                : !strcmp((char *)n->Name, "QueryDisplayConfig") ? (void *)my_qdc
+                                : !strcmp((char *)n->Name, "SHQueryUserNotificationState") ? (void *)my_quns
+                                : !strcmp((char *)n->Name, "MessageBeep") ? (void *)my_beep
                                                                                          : NULL;
                     if (rep) {
                         DWORD old;

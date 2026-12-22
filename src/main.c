@@ -286,7 +286,9 @@ static void step_hotkey(int id)
     }
     int32_t v = ph_ctl_step(c, cur, dir, lo, hi);
     wchar_t b[48], m[96];
-    if (!c->active || v != c->val) {
+    int ask = cfg_ask(c, v);        /* the question is asked in the menu, not over a running game */
+    if (ask) v = cur;
+    else if (!c->active || v != c->val) {
         if (ph_ctl_apply(c, v)) {
             ph_swprintf(m, PH_ARRAY(m), L"Could not apply %s", c->label ? c->label : L"setting");
             ui_toast(m);
@@ -295,10 +297,11 @@ static void step_hotkey(int id)
         cfg_mark_dirty();
         ui_refresh();
     }
-    if (c->fmt) c->fmt(c, c->val, b, PH_ARRAY(b));
-    else ph_swprintf(b, PH_ARRAY(b), L"%d", (int)c->val);
+    if (c->fmt) c->fmt(c, v, b, PH_ARRAY(b));
+    else ph_swprintf(b, PH_ARRAY(b), L"%d", (int)v);
     ph_swprintf(m, PH_ARRAY(m), L"%s: %s%s", c->label ? c->label : L"", b,
-                c->val >= hi && dir > 0 ? L" (highest)" : c->val <= lo && dir < 0 ? L" (lowest)" : L"");
+                ask ? L". Go higher in the menu first" :
+                v >= hi && dir > 0 ? L" (highest)" : v <= lo && dir < 0 ? L" (lowest)" : L"");
     ui_toast(m);
 }
 
@@ -520,7 +523,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_INPUT_DEVICE_CHANGE: input_on_devchange(); return 0;
     case WM_PH_DIRTY: SetTimer(h, TM_SAVE, 2000, NULL); return 0;
     case WM_TIMER:
-        if (w == TM_SAVE) { KillTimer(h, TM_SAVE); app_save(); }
+        if (w == TM_SAVE) {
+            if (ui_mode_trial()) return 0;      /* nothing is saved before "Keep this mode?" is answered */
+            KillTimer(h, TM_SAVE);
+            app_save();
+        }
         else if (w == TM_TRAY) { KillTimer(h, TM_TRAY); tray_add(); }
         else if (w == TM_PROFILE) { KillTimer(h, TM_PROFILE); profile_check(); }
         else if (w == TM_FANS) fans_tick();
@@ -547,7 +554,14 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
             }
         }
         return TRUE;
-    case WM_DISPLAYCHANGE: ui_refresh(); return 0;
+    case WM_DISPLAYCHANGE:
+        if (display_changed()) {
+            ui_mode_revert();
+            app_save();                 /* the old monitor's choices, under its own keys */
+            display_use(cur_profile);
+        }
+        ui_refresh();
+        return 0;
     case WM_ENDSESSION:
         if (w) app_cleanup();
         return 0;

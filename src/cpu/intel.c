@@ -282,6 +282,7 @@ static int intel_init(void)
         ctls[i].min = lo;
         ctls[i].max = hi;
         ctls[i].def = PH_CLAMP((cur + 500) / 1000 * 1000, lo, hi);
+        ctls[i].ask = ph_ask_above(cur, i == C_PL1 ? tdp : 0);
     }
     ctls[C_TW1].def = tw_index(tw_decode_ms((uint32_t)((lim >> PL_TW_SHIFT) & 0x7F)));
     ctls[C_TW2].def = tw_index(tw_decode_ms((uint32_t)((lim >> (PL2_SHIFT + PL_TW_SHIFT)) & 0x7F)));
