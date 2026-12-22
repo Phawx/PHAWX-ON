@@ -207,6 +207,7 @@ static int act_save_profile(ph_ctl *c, int32_t v)
     if (!exe[0]) { ui_toast(L"No game detected"); return -1; }
     if (cur_profile[0] && lstrcmpiW(exe, cur_profile)) app_save();
     cfg_save_profile(exe);
+    fps_profile_saved();
     lstrcpynW(cur_profile, exe, PH_ARRAY(cur_profile));
     /* saving a profile only makes sense with switching on, so turn it on rather than
        leave the user stuck in a profile that never switches back */

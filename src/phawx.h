@@ -230,7 +230,7 @@ int  display_refresh(void);                    /* current refresh of the foregro
 typedef struct ph_fps {
     DWORD  pid;
     float  fps;          /* over ~0.5 s */
-    float  fps_fast;     /* over ~150 ms */
+    float  fps_fast;     /* over ~150 ms, without a single stutter in it */
     float  low1;         /* 1% low over ~3 s */
     float  frametime_ms; /* latest */
     float  ft_p99_ms;
@@ -238,6 +238,7 @@ typedef struct ph_fps {
     float  cpu_busy_ms;  /* PresentMon only, else 0 */
     uint32_t frames;     /* monotonically increasing */
     int    source;       /* 0 none, 1 PresentMon, 2 ETW */
+    int    game;         /* AutoTDP may tune for it: it covers its screen, or it has a saved profile */
     wchar_t exe[64];
 } ph_fps;
 int  fps_start(void);                  /* 0 ok, -1 PresentMon unavailable */
@@ -245,7 +246,8 @@ int  fps_status(void);                 /* 0 missing, 1 service unreachable, 2 ok
 const wchar_t *fps_version(void);      /* version of the loaded PresentMon, L"" if unknown */
 void fps_stop(void);
 int  fps_sample(ph_fps *out);          /* foreground presenting process */
-HANDLE fps_event(void);                /* signalled on new frames (throttled) */
+HANDLE fps_event(void);                /* signalled while a game shows new frames */
+void fps_profile_saved(void);          /* a profile was saved: its program counts as a game */
 
 /* ---------- AutoTDP (autotdp.c) ---------- */
 enum { EPP_LEAVE, EPP_ZERO, EPP_TUNE };   /* what AutoTDP does with EPP */
