@@ -10,7 +10,8 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      # by commit, not by a tag that can be moved: this job may write releases
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Toolchain
         run: sudo apt-get update -q && sudo apt-get install -y -q mingw-w64 wine wine64 zip
       - name: Version
@@ -21,15 +22,19 @@ jobs:
           echo "ver=$ver" >> "$GITHUB_OUTPUT"
       - name: Build
         run: make -j4 dist
-      # A release never ships if AutoTDP fails the simulated handheld.
+      # A release never ships if a test fails.
+      - name: Logic tests
+        run: make test
       - name: AutoTDP simulation
         run: make sim
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: PhawxON-${{ steps.ver.outputs.ver }}
           path: dist/PhawxON-${{ steps.ver.outputs.ver }}.zip
       # Releases come from main only. The tag v<version> must be new or already
       # point at this commit: new binaries never go out under an older commit's tag.
+      # A published file is never replaced, not even by a rebuild of the same commit:
+      # someone may already have checked it against SHA256SUMS.txt.
       - name: Release v${{ steps.ver.outputs.ver }}
         if: github.ref == 'refs/heads/main'
         env:
@@ -42,14 +47,13 @@ jobs:
             echo "::error::Tag v$VER already exists and points at $tag_sha, not at this commit ($GITHUB_SHA). Raise the version in src/version.h and res/phawx.manifest, or delete the v$VER release and tag first."
             exit 1
           fi
-          cp build/PhawxON.exe dist/PhawxON.exe
           if gh release view "v$VER" >/dev/null 2>&1; then
-            gh release upload "v$VER" "dist/PhawxON-$VER.zip" dist/PhawxON.exe --clobber
-            gh release edit "v$VER" --notes-file RELEASE_NOTES.md --title "Phawx ON $VER"
-          else
-            gh release create "v$VER" "dist/PhawxON-$VER.zip" dist/PhawxON.exe \
-              --target "$GITHUB_SHA" --title "Phawx ON $VER" --notes-file RELEASE_NOTES.md
+            echo "::error::The release v$VER already exists. Raise the version in src/version.h and res/phawx.manifest, or delete the release first."
+            exit 1
           fi
+          (cd dist && sha256sum "PhawxON-$VER.zip" > SHA256SUMS.txt)
+          gh release create "v$VER" "dist/PhawxON-$VER.zip" dist/SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --title "Phawx ON $VER" --notes-file RELEASE_NOTES.md
       - name: Not published
         if: github.ref != 'refs/heads/main'
         env:

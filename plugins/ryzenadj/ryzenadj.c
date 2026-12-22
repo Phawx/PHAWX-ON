@@ -360,7 +360,7 @@ static phx_clock gfx = {
 
 /* ---------- lifetime ---------- */
 
-/* undoes init when it fails; the host then unloads this DLL */
+/* undoes init when it fails; hosts up to 1.5 then unload this DLL */
 static void unload(void)
 {
     HMODULE self;

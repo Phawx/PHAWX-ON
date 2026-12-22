@@ -19,3 +19,15 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+Phawx ON also contains files of others, under their own license:
+
+PawnIO.Modules 0.2.11, https://github.com/namazso/PawnIO.Modules
+By namazso. License: GNU LGPL, version 2.1.
+Unmodified copies of IntelMSR.bin, IntelMCHBAR.bin, AMDFamily17.bin,
+RyzenSMU.bin and LpcACPIEC.bin are in plugins/PawnIO/modules, with the text of
+that license in COPYING, and inside PhawxON.exe. The source is at the address
+above, release 0.2.11. A module put into plugins/PawnIO/modules is used instead
+of the one inside PhawxON.exe.

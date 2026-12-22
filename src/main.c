@@ -79,31 +79,46 @@ static void tray_menu(int x, int y)
     }
 }
 
+/* "On" means that the task starts this very exe. */
 int app_autostart_get(void)
 {
-    if (autostart_state < 0) autostart_state = ph_run(L"schtasks.exe /query /tn \"PhawxON\"", 5000) == 0;
-    return autostart_state;
+    if (autostart_state < 0) autostart_state = task_state();
+    return autostart_state == TASK_ON || autostart_state == TASK_OLD;
 }
+
+#define EXTRACT_AGAIN L"Extract the zip again into Program Files"
 
 int app_autostart_set(int on)
 {
-    wchar_t exe[MAX_PATH], cmd[1024];
     on = on != 0;
     if (on == app_autostart_get()) return 0;
-    DWORD len = GetModuleFileNameW(NULL, exe, MAX_PATH);
-    if (!len || len >= MAX_PATH) return -1;
-    if (on && !ph_path_protected(exe)) {
-        ui_toast(L"Move Phawx ON to Program Files to enable autostart");
-        return -1;
-    }
-    if (on)
-        ph_swprintf(cmd, PH_ARRAY(cmd),
-                    L"schtasks.exe /create /f /tn \"PhawxON\" /sc onlogon /rl highest /delay 0000:05 /tr \"\\\"%s\\\" /tray\"", exe);
-    else
-        lstrcpyW(cmd, L"schtasks.exe /delete /f /tn \"PhawxON\"");
-    int r = ph_run(cmd, 10000);
+    if (on && !ph_exe_safe()) { ui_toast(EXTRACT_AGAIN); return -1; }
+    int r = task_set(on);
     autostart_state = -1;
-    return r == 0 ? 0 : -1;
+    return r;
+}
+
+/* Once per folder: a task from 1.5 or older gets the settings it needs on battery,
+   and one whose Phawx ON was renamed or moved follows it here. The folder's hash is
+   remembered, so other starts do not ask the Task Scheduler. */
+static void autostart_check(void)
+{
+    wchar_t exe[MAX_PATH];
+    unsigned h = 2166136261u;
+    DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
+    if (!n || n >= MAX_PATH) return;
+    for (DWORD i = 0; i < n; i++) h = (h ^ exe[i]) * 16777619u;
+    int seen = (int)(h >> 1 | 1);
+    if (cfg_get_int("global", "app.task", 0) == seen) return;
+    int st = autostart_state = task_state();
+    if (st < 0) return;
+    if (st == TASK_OLD || st == TASK_MOVED) {
+        /* tried again at the next start, by then perhaps from a safe folder */
+        if (!ph_exe_safe() || task_set(1)) return;
+        autostart_state = TASK_ON;
+        ph_log("autostart: task repaired");
+    }
+    cfg_set_int("global", "app.task", seen);
 }
 
 /* Settings are saved into the active game profile for CF_PROFILE controls, and into
@@ -325,6 +340,13 @@ static int act_logs(ph_ctl *c, int32_t v)
 
 static int set_autostart(ph_ctl *c, int32_t v) { (void)c; return app_autostart_set(v) == 0 ? 0 : -1; }
 static int get_autostart(ph_ctl *c, int32_t *o) { (void)c; *o = app_autostart_get(); return 0; }
+static int sub_autostart(const ph_ctl *c, wchar_t *b, int n)
+{
+    (void)c;
+    if (!ph_exe_safe()) { lstrcpynW(b, EXTRACT_AGAIN, n); return TONE_BAD; }
+    lstrcpynW(b, autostart_state == TASK_OTHER ? L"Now starts a copy in another folder" : L"Hidden in the tray when you sign in", n);
+    return TONE_DIM;
+}
 static int act_combo(ph_ctl *c, int32_t v) { (void)c; (void)v; input_capture_combo(); ui_toast(L"Hold the new button combo..."); return 0; }
 static int set_adv(ph_ctl *c, int32_t v) { (void)c; advanced = v; ui_refresh(); return 0; }
 static int set_uiscale(ph_ctl *c, int32_t v) { (void)c; ui_set_scale(v); return 0; }
@@ -376,7 +398,7 @@ static void fmt_ver(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 static ph_ctl app_ctls[] = {
     { .key = NULL, .label = L"Menu", .type = CT_HEADER, .page = PG_SETTINGS, .order = 0 },
     { .key = "app.combo", .label = L"Open menu combo", .type = CT_ACTION, .page = PG_SETTINGS, .set = act_combo, .fmt = fmt_combo, .flags = CF_NOSAVE, .order = 1 },
-    { .key = "app.autostart", .label = L"Start with Windows", .type = CT_TOGGLE, .page = PG_SETTINGS, .set = set_autostart, .get = get_autostart, .flags = CF_NOSAVE, .order = 2 },
+    { .key = "app.autostart", .label = L"Start with Windows", .type = CT_TOGGLE, .page = PG_SETTINGS, .set = set_autostart, .get = get_autostart, .sub = sub_autostart, .flags = CF_NOSAVE, .order = 2 },
     { .key = "app.advanced", .label = L"Show advanced options", .type = CT_TOGGLE, .page = PG_SETTINGS, .set = set_adv, .order = 3 },
     { .key = "app.stepkeys", .label = L"TDP and GPU hotkeys", .type = CT_TOGGLE, .page = PG_SETTINGS, .def = 1,
       .set = set_stepkeys, .sub = sub_stepkeys, .order = 5 },
@@ -581,28 +603,81 @@ void cfg_mark_dirty(void)
     if (g_main) PostMessageW(g_main, WM_PH_DIRTY, 0, 0);
 }
 
+/* Another copy has the single-instance mutex. 1 = it is gone now, go on starting. Else
+   its menu was toggled or, when it does not answer, the user was told: a copy stuck in
+   a plugin shows no window and no tray icon, so silence would look like a dead app. */
+static int second_start(HANDLE mtx, int replace)
+{
+    HWND o = NULL;
+    for (int i = 0; i < 2; i++) {
+        DWORD_PTR r;
+        o = FindWindowW(L"PhawxON.main", NULL);
+        if (!replace && o && SendMessageTimeoutW(o, WM_NULL, 0, 0, SMTO_NORMAL, 4000, &r)) {
+            PostMessageW(o, WM_PH_TOGGLE, 0, 0);
+            return 0;
+        }
+        /* closing: it lets go once the hardware is restored */
+        DWORD wr = mtx ? WaitForSingleObject(mtx, replace ? 15000 : 2000) : WAIT_TIMEOUT;
+        if (wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED) return 1;
+        if (replace) break;
+    }
+    char id[160];
+    wchar_t m[512];
+    if (!o)
+        lstrcpyW(m, L"Phawx ON could not start: another copy is still closing, or another program uses its name.\n\n"
+                    L"Try again in a minute. If that does not help, restart Windows.");
+    else if (cfg_get_str("plugins", "~loading", id, sizeof id))
+        ph_swprintf(m, PH_ARRAY(m), L"Phawx ON is already running, but it is stuck in the plugin %S.\n\n"
+                    L"End PhawxON.exe in Task Manager and start it again. It then turns that plugin off.", id);
+    else
+        lstrcpyW(m, L"Phawx ON is already running, but it does not answer.\n\n"
+                    L"End PhawxON.exe in Task Manager and start it again.");
+    MessageBoxW(NULL, m, PH_APPNAME_W, MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+    return 0;
+}
+
+/* PhawxON.exe /uninstall: what an unclean exit left behind is put back by the backends'
+   init, as at any start, and rows an earlier run left changed on purpose show as active
+   then. Plugins have no part in that. */
+static int no_plugins(void) { return 0; }
+static void uninstall(void)
+{
+    bk_plugins.probe = no_plugins;
+    ph_backends_init();
+    for (int i = 0, n = ph_ctl_count(); i < n; i++)
+        if (ph_ctl_at(i)->active && ph_ctl_at(i)->release) ph_ctl_reset(ph_ctl_at(i));
+    ph_backends_shutdown();
+    int left = task_set(0);
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\PhawxON");
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\PhawxON");
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\PhawxON.Boot");
+    MessageBoxW(NULL, left ? L"The startup task PhawxON could not be removed. Delete it in Windows' Task Scheduler, "
+                             L"then delete the PhawxON folder."
+                           : L"Phawx ON no longer starts with Windows. You can delete the PhawxON folder now.",
+                PH_APPNAME_W, MB_OK | MB_SETFOREGROUND);
+}
+
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
 {
     (void)prev; (void)show;
+    /* elevated: DLLs loaded by name come from System32 only, never the current directory
+       or PATH (users can write to parts of PATH). The exe's own folder, which plugins may
+       use, is added when only administrators can write there. */
+    SetDllDirectoryW(L"");
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    LoadLibraryExW(L"powrprof.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);   /* needed at once and always */
+    if (ph_exe_safe()) SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     g_inst = hi;
-    int restart = cmd && wcsstr(cmd, L"/restart") != NULL;
+    int restart = cmd && wcsstr(cmd, L"/restart") != NULL, remove = cmd && wcsstr(cmd, L"/uninstall") != NULL;
     HANDLE mtx = CreateMutexW(NULL, TRUE, L"Local\\PhawxON.single");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        /* after "Restart Phawx ON": wait for the old instance to finish restoring */
-        DWORD wr = restart && mtx ? WaitForSingleObject(mtx, 15000) : WAIT_TIMEOUT;
-        if (wr != WAIT_OBJECT_0 && wr != WAIT_ABANDONED) {
-            if (!restart) {
-                HWND o = FindWindowW(L"PhawxON.main", NULL);
-                if (o) PostMessageW(o, WM_PH_TOGGLE, 0, 0);
-            }
+        HWND o = remove ? FindWindowW(L"PhawxON.main", NULL) : NULL;
+        if (o) PostMessageW(o, WM_CLOSE, 0, 0);
+        if (!second_start(mtx, restart || remove)) {
             if (mtx) CloseHandle(mtx);
             return 0;
         }
     }
-    /* elevated: DLLs loaded by name come from the exe folder and System32 only,
-       never the current directory or PATH (users can write to parts of PATH) */
-    SetDllDirectoryW(L"");
-    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     restore_done = CreateEventW(NULL, TRUE, FALSE, NULL);
     SetUnhandledExceptionFilter(crash_filter);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -626,6 +701,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     cfg_dir();
     platform_detect();
     g_plat.on_ac = platform_on_ac();
+    if (remove) { uninstall(); return 0; }
     ph_backends_init();
     autotdp_register_ctls();
     ph_register_ctls(app_ctls, PH_ARRAY(app_ctls));
@@ -670,6 +746,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     if (restart) ui_show_page(PG_PLUGINS);
     else if (cmd && !wcsstr(cmd, L"/tray") && !cfg_get_int("global", "app.silent", 0)) ui_show(1);
     app_tray_update();
+    if (!ph_exe_safe()) ui_toast(L"Unsafe folder. " EXTRACT_AGAIN);
+    autostart_check();
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 
     MSG msg;

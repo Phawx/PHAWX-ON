@@ -2,6 +2,8 @@
  * the exe: "onbat 1" = on battery */
 #include "hw.h"
 #include <winnt.h>
+#include <sddl.h>
+#include <accctrl.h>
 #define X __declspec(dllexport)
 static const GUID A = {0x381b4222, 0xf694, 0x41f0, {0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e}};
 static struct {
@@ -189,6 +191,29 @@ static LONG WINAPI my_cds(LPCWSTR d, DEVMODEW *m, HWND x, DWORD f, void *p)
     hlog("DISPLAY %s %dx%d @ %d flags %lx", m ? "set" : "restore", w, h, z, f);
     return 0;
 }
+/* Wine keeps no owner or DACL for files, so the exe is told: what Windows has under Program Files, or, for a path
+ * that ends in the first word of a line of C:\hw\sd.txt, the SDDL after it */
+static DWORD WINAPI my_gnsi(LPWSTR path, SE_OBJECT_TYPE t, SECURITY_INFORMATION si, PSID *own, PSID *grp, PACL *dacl,
+                            PACL *sacl, PSECURITY_DESCRIPTOR *sd)
+{
+    char sddl[1024] = "O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;0x1200a9;;;BU)(A;ID;0x1200a9;;;AC)", l[1024], p[260];
+    BOOL b;
+    FILE *f = fopen("C:\\hw\\sd.txt", "r");
+    sprintf(p, "%ls", path);
+    while (f && fgets(l, sizeof l, f)) {
+        char *s = strchr(l, ' ');
+        l[strcspn(l, "\r\n")] = 0;
+        if (!s) continue;
+        *s++ = 0;
+        if (strlen(l) <= strlen(p) && !_stricmp(p + strlen(p) - strlen(l), l)) strcpy(sddl, s);
+    }
+    if (f) fclose(f);
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(sddl, SDDL_REVISION_1, sd, NULL)) return GetLastError();
+    GetSecurityDescriptorOwner(*sd, own, &b);
+    if (!GetSecurityDescriptorDacl(*sd, &b, dacl, &b)) *dacl = NULL;
+    return 0;
+}
+
 static BOOL(WINAPI *r_wps)(LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR);
 static LONG ncall, nsame;
 static BOOL WINAPI my_wps(LPCWSTR a, LPCWSTR k, LPCWSTR v, LPCWSTR f)
@@ -223,7 +248,8 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID p)
         IMAGE_NT_HEADERS *nt = (void *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
         IMAGE_IMPORT_DESCRIPTOR *d = (void *)(b + nt->OptionalHeader.DataDirectory[1].VirtualAddress);
         for (; d->Name; d++)
-            if (!_stricmp(b + d->Name, "KERNEL32.dll") || !_stricmp(b + d->Name, "USER32.dll")) {
+            if (!_stricmp(b + d->Name, "KERNEL32.dll") || !_stricmp(b + d->Name, "USER32.dll") ||
+                !_stricmp(b + d->Name, "ADVAPI32.dll")) {
                 IMAGE_THUNK_DATA *o = (void *)(b + d->OriginalFirstThunk), *t = (void *)(b + d->FirstThunk);
                 for (; o->u1.AddressOfData; o++, t++) {
                     if (o->u1.Ordinal >> 63) continue;
@@ -232,6 +258,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID p)
                                 : !strcmp((char *)n->Name, "EnumDisplaySettingsExW")     ? (void *)my_eds
                                 : !strcmp((char *)n->Name, "ChangeDisplaySettingsExW")   ? (void *)my_cds
                                 : !strcmp((char *)n->Name, "WritePrivateProfileStringW") ? (void *)my_wps
+                                : !strcmp((char *)n->Name, "GetNamedSecurityInfoW")      ? (void *)my_gnsi
                                                                                          : NULL;
                     if (rep) {
                         DWORD old;

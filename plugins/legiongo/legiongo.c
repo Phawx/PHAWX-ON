@@ -344,10 +344,17 @@ static void stop_worker(void)
             CloseHandle(wk);
             CloseHandle(wk_go);
             CloseHandle(wk_done);
-            wk_go = wk_done = NULL;
+            wk = wk_go = wk_done = NULL;
         }
     }
-    /* a worker that hangs inside WMI is left alone, with its events */
+    if (wk) {
+        /* it hangs inside WMI and is left alone, with its events. It comes back to this
+           DLL's code whenever WMI answers, so the DLL must stay (hosts up to 1.5 unload
+           one whose init failed). */
+        HMODULE self;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           (LPCWSTR)(void *)&wk, &self);
+    }
     wk = NULL;
 }
 

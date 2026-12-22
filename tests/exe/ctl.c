@@ -1,5 +1,5 @@
 /* ctl.exe <command>: does to a running Phawx ON what Windows, a pad or a user would.
-   power | resume | endsession | profile | toggle | quit | hk <2..5> | nav <IN_*> | hold <ms> | fg <title> | msg <n> <w> <l>
+   power | resume | endsession | profile | toggle | quit | hk <2..5> | nav <IN_*> | hold <ms> | fg <title> | box [ok] | msg <n> <w> <l>
    crash: a thread of it that runs into a bad address | holdec <ms>: another program holds the fan controller's mutex */
 #include <windows.h>
 #include <stdio.h>
@@ -24,6 +24,15 @@ int main(int c, char **v)
         WaitForSingleObject(m, 5000);
         Sleep(ARG(2));
         ReleaseMutex(m);
+        return 0;
+    }
+    if (IS("box")) {                                                    /* the text of a message box; "box ok" closes it */
+        HWND b = FindWindowW(L"#32770", L"Phawx ON"), t = NULL;
+        char m[600];
+        if (!b) return 1;
+        while ((t = FindWindowExW(b, t, L"Static", NULL)))
+            if (GetWindowTextA(t, m, sizeof m)) puts(m);
+        if (c > 2) PostMessageW(b, WM_COMMAND, IDOK, 0);
         return 0;
     }
     if (!w) { puts("not running"); return 1; }
