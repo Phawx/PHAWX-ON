@@ -89,7 +89,7 @@ struct ph_ctl {
     uint8_t            by_text : 1;
     uint8_t            old_index : 1; /* ... and a list position saved by 1.5 still means the same */
     uint8_t            held : 1;      /* ... and the file has a choice that is not offered now */
-    uint8_t            zero_top : 2;  /* a clock limit (1 CPU, 2 GPU): 0 is "No limit", past the highest value */
+    uint8_t            zero_top : 2;  /* a clock limit (1 CPU, 2 GPU, 3 uncore): 0 is "No limit", past the highest value */
     int32_t            ac_val;
     int32_t            dc_val;    /* while plugged in: the battery value */
     int32_t            ask;       /* values above this ask once (cfg_ask), below it where it is negative; 0 = never */
@@ -110,6 +110,8 @@ typedef struct ph_clk {
     int  plugin;                                  /* a plugin's: after a crash the plugin host resets it */
     volatile int off;                             /* there, but the user has not allowed it: nothing uses it */
     int  fixed;                                   /* set_max fixes the clock instead of capping it; `cur` then shows whether it follows */
+    uint16_t vendor;                              /* a GPU's PCI vendor, 0 = not known: whose adapter Test clocks loads */
+    uint8_t igpu;                                 /* it is the integrated one */
     void (*refused)(struct ph_clk *d);            /* optional: the hardware takes the value but does not follow it */
 } ph_clk;
 
@@ -200,14 +202,13 @@ struct ph_uv {
     const wchar_t *desc;            /* optional: asked before the first use instead of the plain question */
     /* undervolt.c */
     int     now;                    /* in force */
-    int     test;                   /* Test undervolt runs this value */
     ph_ctl  row;
 };
 void uv_register(ph_uv *u);
 void uv_start(void);                /* before the backends: did Windows go down with one in force? */
 int  uv_count(void);
 ph_uv *uv_at(int i);
-int  uv_put(ph_uv *u, int v);       /* also from Test undervolt; the marker comes first */
+int  uv_put(ph_uv *u, int v);       /* the marker comes first */
 int  uv_waiting(void);              /* Windows went down: nothing is applied until uv_allow */
 void uv_allow(void);
 int  uv_any(void);
@@ -371,6 +372,20 @@ void autotdp_clks_changed(void);                 /* a clock domain was allowed o
 void autotdp_cfg_loaded(void);                   /* after cfg_load: find the saved GPU domain by name */
 int  autotdp_owns(const ph_ctl *c);              /* AutoTDP holds this setting now (locked in the UI) */
 int  autotdp_live(const ph_ctl *c, int32_t *out); /* the value it holds it at: 1, 2 = trying it now; 0 = none */
+
+/* ---------- Test clocks (testclk.c, loads.c) ---------- */
+int  testclk_running(void);                      /* it has the clocks: nothing else may move them */
+int  testclk_open(void);                         /* its window is there */
+void testclk_nav(int action);                    /* IN_* from a gamepad */
+void testclk_abort(int sleep);                   /* stop now; the clocks are back when it returns. Main thread. */
+void testclk_crash(void);
+void testclk_register_ctls(void);
+enum { LD_CORE, LD_CORES, LD_COPY, LD_WALK, LD_GPU };   /* one core, all, memory copies, single reads, the GPU */
+int    ld_begin(int kind, int vendor, int igpu); /* 0 = it runs */
+double ld_done(void);                            /* work done so far; LD_COPY in bytes, LD_WALK in reads */
+void   ld_end(void);
+void   ld_abandon(void);
+int    ld_ram_speed(void);                       /* MT/s, 0 = not told */
 
 /* ---------- session log for testers (sessionlog.c) ---------- */
 typedef struct ph_slog_row {

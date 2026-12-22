@@ -653,6 +653,8 @@ static void setup(igpu *g, int idx)
         g->clk.max_mhz = g->hw_max;
         g->clk.step_mhz = 50;
         g->clk.fine_mhz = 25;
+        g->clk.vendor = 0x8086;
+        g->clk.igpu = (uint8_t)g->integrated;
         g->clk.set_max = clk_set_max;
         g->clk.set_min = clk_set_min;
         g->clk.reset = clk_reset;

@@ -252,7 +252,8 @@ static int gclk_reset(ph_clk *d)
 
 static ph_clk gpu_clk = {
     .name = L"iGPU (SMU)", .min_mhz = GFX_LO, .max_mhz = 1600, .step_mhz = 50, .fine_mhz = 25,
-    .set_max = gclk_max, .set_min = gclk_min, .reset = gclk_reset, .prio = 20
+    .set_max = gclk_max, .set_min = gclk_min, .reset = gclk_reset, .prio = 20,
+    .vendor = 0x1002, .igpu = 1
 };
 
 static int set_gmax(ph_ctl *c, int32_t v) { return gclk_max(&gpu_clk, v); }
@@ -309,7 +310,8 @@ static void gfix_refused(ph_clk *d)
 
 static ph_clk gfix_clk = {
     .name = L"iGPU (fixed clock)", .min_mhz = 400, .step_mhz = 50, .fine_mhz = 10, .set_max = gfix_max, .reset = gfix_reset,
-    .cur = gfix_cur, .util = gfix_util, .prio = 15, .off = 1, .fixed = 1, .refused = gfix_refused
+    .cur = gfix_cur, .util = gfix_util, .prio = 15, .off = 1, .fixed = 1,
+    .vendor = 0x1002, .igpu = 1, .refused = gfix_refused
 };
 
 static int set_gfix(ph_ctl *c, int32_t on)

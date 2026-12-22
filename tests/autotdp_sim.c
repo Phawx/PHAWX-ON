@@ -109,6 +109,7 @@ void fmt_mhz(const ph_ctl *c, int32_t v, wchar_t *b, int n) { (void)c; ph_swprin
 void ph_register_ctls(ph_ctl *c, int n) { for (int i = 0; i < n; i++) c[i].val = c[i].def; }
 int ui_visible(void) { return 0; }
 void ui_refresh(void) {}
+int testclk_running(void) { return 0; }
 void ui_toast(const wchar_t *m) { (void)m; }
 void cfg_set_int(const char *s, const char *k, int v) { (void)s; (void)k; (void)v; }
 void cfg_mark_dirty(void) {}

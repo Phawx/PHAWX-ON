@@ -1,4 +1,6 @@
-/* fake PawnIOLib.dll: Intel MSRs + ACPI EC, state in C:\hw. "fail_msr 1" / "fail_ec 1" in state.txt make writes fail
+/* fake PawnIOLib.dll: Intel MSRs + ACPI EC, state in C:\hw. "fail_msr 1" / "fail_ec 1" in state.txt make writes fail.
+   "tune 1" adds the turbo ratios, the uncore limits and the overclocking mailbox ("uv_0" .. "uv_4", raw 11-bit offsets);
+   with "uv_lock 1" the mailbox answers but keeps its offsets.
  */
 #include "hw.h"
 #define X __declspec(dllexport)
@@ -22,6 +24,12 @@ static unsigned long long msr(unsigned m)
     sprintf(k, "msr_%x", m);
     if (st_get(k, &v)) return v;
     switch (m) {
+    case 0x1AD:
+    case 0x620:
+    case 0x150:
+        v = 0;
+        if (!st_get("tune", &v) || !v) return ~0ULL;
+        return m == 0x1AD ? 0x2A2A2C2E2E303030ULL : m == 0x620 ? 0x0828 : 0;
     case 0x606:
         return 0xA0E03; /* 1/8 W */
     case 0x610:
@@ -89,6 +97,22 @@ X HRESULT WINAPI pawnio_execute(HANDLE h, PCSTR fn, const ULONG64 *in, SIZE_T ni
         if (st_get("fail_msr", &f) && f) {
             hlog("MSR write %llx REFUSED", in[0]);
             return E_FAIL;
+        }
+        if (in[0] == 0x150 || in[0] == 0x1AD || in[0] == 0x620) {
+            if (!st1("tune")) return E_FAIL;
+        }
+        if (in[0] == 0x150) { /* bit 63 run, 42:40 plane, 39:32 0x10 read / 0x11 write, 31:21 offset */
+            int pl = (int)(in[1] >> 40) & 7;
+            unsigned long long o = 0;
+            char u[8];
+            sprintf(u, "uv_%d", pl);
+            if (((in[1] >> 32) & 0xFF) == 0x11 && !st1("uv_lock")) {
+                st_set(u, in[1] >> 21 & 0x7FF);
+                hlog("voltage plane %d = %d", pl, (int)((in[1] >> 21 & 0x7FF) ^ 0x400) - 0x400);
+            }
+            st_get(u, &o);
+            st_set("msr_150", o << 21);
+            return 0;
         }
         sprintf(k, "msr_%llx", in[0]);
         st_set(k, in[1]);

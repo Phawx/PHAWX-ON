@@ -1328,7 +1328,7 @@ static int clk_util(ph_clk *d, int *pct)
 }
 
 static ph_clk clk = {
-    L"AMD Radeon", 0, 0, 25, 0, clk_set_max, clk_set_min, clk_reset, clk_cur, clk_util, NULL, 30
+    L"AMD Radeon", 0, 0, 25, 0, clk_set_max, clk_set_min, clk_reset, clk_cur, clk_util, NULL, 30, .vendor = 0x1002
 };
 
 /* ---------- backend ---------- */

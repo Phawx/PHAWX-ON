@@ -6,10 +6,10 @@ program brings the modules it uses. These are the ones Phawx ON uses:
 
 | File | Used for |
 |---|---|
-| `IntelMSR.bin` | Intel CPU power limits and energy counters |
+| `IntelMSR.bin` | Intel CPU power limits, turbo and uncore limits, voltage offsets and energy counters |
 | `IntelMCHBAR.bin` | Intel power limit mirror (read only) |
 | `AMDFamily17.bin` | AMD Ryzen CPU registers (CPU clock, boost) |
-| `RyzenSMU.bin` | AMD power limits, iGPU clock and the power table |
+| `RyzenSMU.bin` | AMD power limits, iGPU clock, Curve Optimizer and the power table |
 | `LpcACPIEC.bin` | Embedded controller (fan control) |
 
 Phawx ON loads each module from this folder first. If one is missing here, it
@@ -38,14 +38,14 @@ change this folder.
 ## Version and license
 
 The files shipped here and built into `PhawxON.exe` are unmodified copies from
-PawnIO.Modules **0.2.11** (`release_0_2_11.zip`, SHA-256
-`43608cb89bc84247fef1368a139013f7d043e17db6d6c8dfc9b46bf0905a81f4`). They are
+PawnIO.Modules **0.2.12** (`release_0_2_12.zip`, SHA-256
+`09698897ce19b92f1043a2e322cfcf0b1fe823e0b576971b178a65244fb0af9d`). They are
 licensed under the LGPL-2.1 (see `COPYING` in this folder); the source is at
 <https://github.com/namazso/PawnIO.Modules>.
 
 | File | SHA-256 |
 |---|---|
-| `IntelMSR.bin` | `d6ed85d65ab17a22f813ef98207d6d537155ee2ded5976a21cb48413c9b92e5f` |
+| `IntelMSR.bin` | `30a5a302283de1e080dfee99e686eca91d7e53e911095cb91a320fb961f1ce12` |
 | `IntelMCHBAR.bin` | `3f82b832d99b4aac37d2a20fdb7c9baa2a3bc0488612c9019c9484eb0e8a6eae` |
 | `AMDFamily17.bin` | `dae74615761b78bdf064dfb3e136252ddcc6fc727d88f14738d0e5800d427a91` |
 | `RyzenSMU.bin` | `301d9ca397108e09f31bfbd5ac4c9bb4f352a5de68532c32db3ba7ddcde93450` |

@@ -135,7 +135,7 @@ static void UL(void) { LeaveCriticalSection(&cs); }
 
 enum {
     K_ON, K_TARGET, K_FPS, K_STATUS, K_POWER, K_NOGPU, K_NOGPU2, K_CPUMAX, K_GPUMAX, K_GPUDOM,
-    K_HDR, K_TOL, K_RAISE, K_LOWER, K_SETTLE, K_CPUFLOOR, K_CPUCEIL, K_GPUFLOOR, K_GPUCEIL, K_UNCFLOOR, K_CORES, K_EPP, K_UNC,
+    K_HDR, K_TOL, K_RAISE, K_LOWER, K_SETTLE, K_CPUFLOOR, K_CPUCEIL, K_GPUFLOOR, K_GPUCEIL, K_UNCFLOOR, K_UNCCEIL, K_CORES, K_EPP, K_UNC,
     K_COUNT
 };
 
@@ -648,6 +648,7 @@ static void kn_sync(void)
         ph_clk *d = ph_unc_clk();
         int lo = d ? d->min_mhz : u->own, fl = V(K_UNCFLOOR) > 0 ? V(K_UNCFLOOR) : lo + (u->own - lo) / 3;
         int home = row_on(user[KN_UNC][0]) ? PH_CLAMP(user[KN_UNC][0]->val, lo, u->own) : u->own;
+        if (V(K_UNCCEIL) > 0) home = PH_CLAMP(V(K_UNCCEIL), lo, home);
         u->limit = PH_CLAMP(fl / 100 * 100, lo, home);
         u->step = IMAX(200, (home - u->limit) / 5 / 100 * 100);     /* big enough to show in the power reading */
         if (home != u->home) kn_home_to(KN_UNC, home);
@@ -793,7 +794,7 @@ static void kn_apply(int game)
     kn_write(KN_EPP, m == EPP_ZERO || (m == EPP_TUNE && game) ? e->cur : -1);
     knob *u = &kn[KN_UNC];
     if (!game || !u->on) u->cur = u->home;
-    if (u->n) kn_write(KN_UNC, u->cur < u->home ? u->cur : -1);
+    if (u->n) kn_write(KN_UNC, u->cur < u->own ? u->cur : -1);
 }
 
 static void kn_restore(void)
@@ -1675,6 +1676,7 @@ static int start_locked(void)
 
 int autotdp_start(void)
 {
+    if (testclk_running()) return -1;       /* the clocks are its */
     /* without a frame rate it would only hold the clocks at full and lock their rows; a
        service that does not answer yet may still come */
     if (!running && !fps_status()) { ui_toast(L"AutoTDP needs PresentMon: see Plugins"); return -1; }
@@ -2039,12 +2041,14 @@ static ph_ctl ctls[K_COUNT] = {
                     .order = 408, .flags = TUNE, .min = 0, .step = 50, .unit = L"MHz", .fmt = fmt_mhz, .set = set_store },
     [K_UNCFLOOR] = { .key = "auto.uncfloor", .label = L"AutoTDP uncore floor", .type = CT_SLIDER, .page = PG_CPU,
                      .order = 411, .flags = TUNE, .min = 0, .step = 100, .unit = L"MHz", .fmt = fmt_mhz, .set = set_store },
+    [K_UNCCEIL] = { .key = "auto.uncceil", .label = L"AutoTDP uncore ceiling", .type = CT_SLIDER, .page = PG_CPU,
+                    .order = 412, .flags = TUNE, .min = 0, .step = 100, .unit = L"MHz", .fmt = fmt_mhz, .set = set_store },
     [K_CORES] = { .key = "auto.cores", .label = L"Find the fewest cores", .type = CT_TOGGLE, .page = PG_CPU,
                   .order = 409, .flags = TUNE, .def = 1, .fmt = fmt_onoff, .set = set_store },
     [K_EPP] = { .key = "auto.epp0", .label = L"EPP while active", .type = CT_CHOICE, .page = PG_CPU,
                 .order = 410, .flags = CF_ADVANCED, .def = EPP_TUNE, .choices = epp_ch, .set = set_store },
     [K_UNC] = { .key = "auto.unc", .label = L"Find the lowest uncore clock", .type = CT_TOGGLE, .page = PG_CPU,
-                .order = 412, .flags = TUNE, .def = 1, .fmt = fmt_onoff, .set = set_store },
+                .order = 413, .flags = TUNE, .def = 1, .fmt = fmt_onoff, .set = set_store },
 };
 
 /* the rows of the GPU clock follow the domain in use, which a chip may have only once the user allows it */
@@ -2112,10 +2116,10 @@ void autotdp_register_ctls(void)
     if (g_plat.ncores < 3) ctls[K_CORES].flags |= CF_HIDDEN;
     if (!g_plat.epp) ctls[K_EPP].flags |= CF_HIDDEN;
     ph_clk *u = ph_unc_clk();
-    if (dom_usable(u)) ctls[K_UNCFLOOR].max = u->max_mhz;
-    else {
-        ctls[K_UNCFLOOR].max = 10000;
+    ctls[K_UNCFLOOR].max = ctls[K_UNCCEIL].max = dom_usable(u) ? u->max_mhz : 10000;
+    if (!dom_usable(u)) {
         ctls[K_UNCFLOOR].flags |= CF_HIDDEN;
+        ctls[K_UNCCEIL].flags |= CF_HIDDEN;
         ctls[K_UNC].flags |= CF_HIDDEN;
     }
     ctls[K_ON].flags &= (uint16_t)~CF_HIDDEN;

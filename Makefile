@@ -86,10 +86,18 @@ $(GPT): tests/gpu_power_test.c src/gpu/amd.c src/gpu/intel.c src/power.c src/pha
 	$(CC) -O1 -std=c11 -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc -o $@ build/gpt0.o build/gpt1.o build/gpt2.o src/power.c \
 		-lsetupapi -lole32 -luuid
 
+# Test clocks on made-up chips (tests/testclk_test.c)
+TCT = build/testclk_test.exe
+$(TCT): tests/testclk_test.c src/testclk.c src/phawx.h
+	@mkdir -p build
+	$(CC) -O1 -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type \
+		-DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc -o $@ $< -luser32 -lgdi32
+
 WINERUN = $(if $(filter Windows_NT,$(OS)),,WINEDEBUG=-all wine )
-sim: $(SIM) $(GPT)
+sim: $(SIM) $(GPT) $(TCT)
 	$(WINERUN)$(SIM) $(SIM_ARGS)
 	$(WINERUN)$(GPT)
+	$(WINERUN)$(TCT)
 
 # the overlay's logic and the HID gamepads, with the real code on Windows' own functions
 UITEST = build/test/ui_test.exe build/test/input_test.exe

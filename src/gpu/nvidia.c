@@ -341,7 +341,7 @@ static int clk_util(ph_clk *d, int *pct)
 }
 
 static ph_clk clk = {
-    L"NVIDIA GPU", 0, 0, 15, 0, clk_set_max, clk_set_min, clk_reset, clk_cur, clk_util, NULL, 30
+    L"NVIDIA GPU", 0, 0, 15, 0, clk_set_max, clk_set_min, clk_reset, clk_cur, clk_util, NULL, 30, .vendor = 0x10DE
 };
 
 static HMODULE load_nvml(void)

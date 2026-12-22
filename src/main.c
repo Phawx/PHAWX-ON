@@ -222,7 +222,7 @@ static void profile_check(void)
     wchar_t exe[64];
     DWORD pid;
     int fg = ph_fg_app(&pid, exe, PH_ARRAY(exe));
-    if (fg == FG_NONE) return;
+    if (fg == FG_NONE || testclk_running()) return;
     /* the mode on trial belongs to the settings it was chosen in; the answer takes 15 s at most */
     if (ui_mode_trial()) { SetTimer(g_main, TM_PROFILE, 1500, NULL); return; }
     if (fg == FG_SHELL) {
@@ -552,6 +552,7 @@ static void app_cleanup(void)
 {
     if (InterlockedExchange(&cleaned, 1)) return;
     HWND m = g_main;
+    testclk_abort(0);
     fans_stop();                       /* before the backends hand the fans back */
     if (m) {
         KillTimer(m, TM_SAVE);
@@ -587,6 +588,7 @@ static DWORD WINAPI crash_restore(LPVOID p)
 {
     (void)p;
     ph_restore_tid = GetCurrentThreadId();
+    testclk_crash();
     fans_stop();
     autotdp_crash_release(crash_tid);
     ph_backends_shutdown();
@@ -651,14 +653,16 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         }
         return 0;
     case WM_PH_TOGGLE:
+        if (testclk_open()) return 0;
         ui_toggle();
         if (w == TOGGLE_PAD) pad_hint();
         return 0;
-    case WM_PH_NAV: ui_nav((int)w); return 0;
+    case WM_PH_NAV: if (testclk_open()) testclk_nav((int)w); else ui_nav((int)w); return 0;
     case WM_PH_HOLD: ui_hold((int)w, (int)l); return 0;
     case WM_PH_REFRESH: combo_sync(); ui_refresh(); app_tray_update(); return 0;
     case WM_PH_UPDATE: plugins_update((void *)w, (void *)l); return 0;
     case WM_HOTKEY:
+        if (testclk_open()) return 0;
         if (w == HK_MENU) ui_toggle();
         else if (w >= HK_TDP_UP && w <= HK_GPU_DN) step_hotkey((int)w);
         return 0;
@@ -679,6 +683,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         return 0;
     case WM_POWERBROADCAST:
         if (cleaned) return TRUE;       /* logging off: everything is back already */
+        if (w == PBT_APMSUSPEND) testclk_abort(1);
         if (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) {
             static uint64_t last;
             if (ph_ms() - last > 3000) {
@@ -693,6 +698,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         } else if (w == PBT_APMPOWERSTATUSCHANGE) {
             int ac = platform_on_ac();
             if (ac != g_plat.on_ac) {
+                testclk_abort(0);
                 g_plat.on_ac = ac;
                 cfg_dc_power(!ac);      /* the other set of values, if any differ */
                 apply_all();
@@ -833,6 +839,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     ph_backends_init();
     uv_register_ctls();
     autotdp_register_ctls();
+    testclk_register_ctls();
     ph_register_ctls(app_ctls, PH_ARRAY(app_ctls));
     if (tdp_needs_driver()) ph_register_ctl(&need_driver);
     if (!ph_exe_safe() && ph_exe_fixable()) ph_register_ctl(&secure_row);

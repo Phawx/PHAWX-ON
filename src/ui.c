@@ -328,7 +328,7 @@ static int32_t base_val(int i)
 /* the lowest clock of a zero_top row; its 0 means no limit, not a clock */
 static int32_t low_of(const ph_ctl *c)
 {
-    ph_clk *d = c->zero_top == 2 ? ph_gpu_clk() : ph_cpu_clk();
+    ph_clk *d = c->zero_top == 3 ? ph_unc_clk() : c->zero_top == 2 ? ph_gpu_clk() : ph_cpu_clk();
     if (!c->zero_top) return c->min;
     int32_t st = c->step > 0 ? c->step : 1, v = d ? (d->min_mhz + st - 1) / st * st : st;
     return v < c->max ? v : st;
@@ -2071,7 +2071,7 @@ static int sub_cap(const ph_ctl *c, wchar_t *b, int n)
 static void clock_limits(void)
 {
     static const struct { const char *key; uint8_t gpu, win; } k[] = {
-        { "auto.cpumax", 0, 0 }, { "auto.cpuceil", 0, 0 }, { "auto.gpumax", 1, 0 }, { "auto.gpuceil", 1, 0 },
+        { "auto.cpumax", 0, 0 }, { "auto.cpuceil", 0, 0 }, { "auto.gpumax", 1, 0 }, { "auto.gpuceil", 1, 0 }, { "auto.uncceil", 2, 0 },
         { "cpu.freqcap", 0, 1 }, { "cpu.freqcap_p", 0, 1 },
     };
     const ph_clk *d = ph_cpu_clk();
@@ -2079,7 +2079,7 @@ static void clock_limits(void)
     for (int i = 0; i < PH_ARRAY(k); i++) {
         ph_ctl *c = ph_ctl_find(k[i].key);
         if (!c) continue;
-        c->zero_top = 1 + (k[i].gpu & 1);
+        c->zero_top = (uint8_t)((1 + k[i].gpu) & 3);
         if (k[i].win && win) c->sub = sub_cap;
     }
 }
