@@ -881,7 +881,7 @@ static int loadable(phx_plugin *p)
     /* Phawx ON runs as administrator. In a folder others can change, any program the
        user runs could drop a DLL into plugins\ and have it run with those rights. */
     if (!protected_dir) {
-        lstrcpynW(p->status, L"extract the zip into Program Files", PH_ARRAY(p->status));
+        lstrcpynW(p->status, ph_exe_fixable() ? L"unsafe folder, see Settings" : L"extract the zip into Program Files", PH_ARRAY(p->status));
         return 0;
     }
     return 1;

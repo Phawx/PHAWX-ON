@@ -87,13 +87,16 @@ int app_autostart_get(void)
     return autostart_state == TASK_ON || autostart_state == TASK_OLD;
 }
 
-#define EXTRACT_AGAIN L"Extract the zip again into Program Files"
+static const wchar_t *unsafe_text(void)
+{
+    return ph_exe_fixable() ? L"Unsafe folder: use Make this folder safe" : L"Extract the zip into Program Files first";
+}
 
 int app_autostart_set(int on)
 {
     on = on != 0;
     if (on == app_autostart_get()) return 0;
-    if (on && !ph_exe_safe()) { ui_toast(EXTRACT_AGAIN); return -1; }
+    if (on && !ph_exe_safe()) { ui_toast(unsafe_text()); return -1; }
     int r = task_set(on);
     autostart_state = -1;
     return r;
@@ -405,9 +408,16 @@ static int get_autostart(ph_ctl *c, int32_t *o) { (void)c; *o = app_autostart_ge
 static int sub_autostart(const ph_ctl *c, wchar_t *b, int n)
 {
     (void)c;
-    if (!ph_exe_safe()) { lstrcpynW(b, EXTRACT_AGAIN, n); return TONE_BAD; }
+    if (!ph_exe_safe()) { lstrcpynW(b, unsafe_text(), n); return TONE_BAD; }
     lstrcpynW(b, autostart_state == TASK_OTHER ? L"Now starts a copy in another folder" : L"Hidden in the tray when you sign in", n);
     return TONE_DIM;
+}
+/* a folder moved in from Downloads still belongs to the user */
+static int act_secure(ph_ctl *c, int32_t v)
+{
+    (void)c; (void)v;
+    if (ph_exe_secure()) { ui_toast(L"Not possible. Delete the folder and extract the zip again"); return -1; }
+    return app_restart();
 }
 static int act_combo(ph_ctl *c, int32_t v) { (void)c; (void)v; input_capture_combo(); ui_toast(L"Hold the new button combo..."); return 0; }
 static void rel_combo(ph_ctl *c) { (void)c; input_set_combo(0); }
@@ -471,6 +481,11 @@ static void fmt_ver(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 
 static ph_ctl need_driver = { .label = L"TDP needs PawnIO", .type = CT_ACTION, .page = PG_QUICK, .order = 20,
                               .set = act_need_driver, .fmt = fmt_plugins, .flags = CF_NOSAVE | CF_NOPIN };
+
+static ph_ctl secure_row = {
+    .key = "app.secure", .label = L"Make this folder safe", .type = CT_ACTION, .page = PG_SETTINGS, .order = 2, .set = act_secure,
+    .desc = L"Only administrators can change it from then on, and Phawx ON restarts. Do this only if the files are the ones you downloaded.",
+    .flags = CF_NOSAVE | CF_NOPIN | CF_CONFIRM };
 
 static ph_ctl app_ctls[] = {
     { .key = NULL, .label = L"Menu", .type = CT_HEADER, .page = PG_SETTINGS, .order = 0 },
@@ -818,6 +833,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     autotdp_register_ctls();
     ph_register_ctls(app_ctls, PH_ARRAY(app_ctls));
     if (tdp_needs_driver()) ph_register_ctl(&need_driver);
+    if (!ph_exe_safe() && ph_exe_fixable()) ph_register_ctl(&secure_row);
     cfg_load();
     autotdp_cfg_loaded();
     wp_cfg_loaded();
@@ -863,7 +879,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     if (restart) ui_show_page(PG_PLUGINS);
     else if (cmd && !wcsstr(cmd, L"/tray") && !cfg_get_int("global", "app.silent", 0)) ui_show(1);
     app_tray_update();
-    if (!ph_exe_safe()) ui_toast(L"Unsafe folder. " EXTRACT_AGAIN);
+    if (!ph_exe_safe()) ui_toast(ph_exe_fixable() ? L"Unsafe folder: see Settings" : L"Extract the zip into Program Files");
     autostart_check();
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 

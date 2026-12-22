@@ -239,6 +239,25 @@ static DWORD WINAPI my_gnsi(LPWSTR path, SE_OBJECT_TYPE t, SECURITY_INFORMATION 
     return 0;
 }
 
+/* owner and rights set: the line about this path goes */
+static DWORD WINAPI my_snsi(LPWSTR path, SE_OBJECT_TYPE t, SECURITY_INFORMATION si, PSID own, PSID grp, PACL dacl, PACL sacl)
+{
+    static char keep[8192];
+    char l[1024], c[1024], p[260];
+    FILE *f = fopen("C:\\hw\\sd.txt", "r");
+    sprintf(p, "%ls", path);
+    hlog("SECURE %s si=%x aces=%d", p, (unsigned)si, dacl ? dacl->AceCount : -1);
+    if (!f) return 0;
+    for (keep[0] = 0; fgets(l, sizeof l, f);) {
+        strcpy(c, l);
+        c[strcspn(c, " \r\n")] = 0;
+        if (strlen(c) > strlen(p) || _stricmp(p + strlen(p) - strlen(c), c)) strcat(keep, l);
+    }
+    fclose(f);
+    if ((f = fopen("C:\\hw\\sd.txt", "w"))) { fputs(keep, f); fclose(f); }
+    return 0;
+}
+
 static BOOL(WINAPI *r_wps)(LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR);
 static LONG ncall, nsame;
 static BOOL WINAPI my_wps(LPCWSTR a, LPCWSTR k, LPCWSTR v, LPCWSTR f)
@@ -302,6 +321,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID p)
                                 : !strcmp((char *)n->Name, "ChangeDisplaySettingsExW")   ? (void *)my_cds
                                 : !strcmp((char *)n->Name, "WritePrivateProfileStringW") ? (void *)my_wps
                                 : !strcmp((char *)n->Name, "GetNamedSecurityInfoW")      ? (void *)my_gnsi
+                                : !strcmp((char *)n->Name, "SetNamedSecurityInfoW")      ? (void *)my_snsi
                                 : !strcmp((char *)n->Name, "WritePrivateProfileSectionW") ? (void *)my_wpsec
                                 : !strcmp((char *)n->Name, "EnumDisplayDevicesW") ? (void *)my_edd
                                 : !strcmp((char *)n->Name, "QueryDisplayConfig") ? (void *)my_qdc

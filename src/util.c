@@ -323,6 +323,57 @@ int ph_exe_safe(void)
     return safe;
 }
 
+/* The folder the exe is in, if it is one below Program Files. */
+int ph_exe_fixable(void)
+{
+    wchar_t p[MAX_PATH];
+    if (ph_exe_dir(p, MAX_PATH)) return 0;
+    return in_program_files(p) != 0;
+}
+
+/* p, a buffer of MAX_PATH, and everything in it: owned by Administrators, no rights but
+   the inherited ones. Links are left alone, and what they point at. */
+static int secure_tree(wchar_t *p, PSID adm)
+{
+    ACL none;
+    WIN32_FIND_DATAW fd;
+    int n = lstrlenW(p), bad = 0;
+    DWORD a = GetFileAttributesW(p);
+    if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_REPARSE_POINT)) return -1;
+    InitializeAcl(&none, sizeof none, ACL_REVISION);
+    if (SetNamedSecurityInfoW(p, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+                              UNPROTECTED_DACL_SECURITY_INFORMATION, adm, NULL, &none, NULL)) return -1;
+    if (!(a & FILE_ATTRIBUTE_DIRECTORY)) return 0;
+    if (n + 2 >= MAX_PATH) return -1;
+    lstrcpyW(p + n, L"\\*");
+    HANDLE h = FindFirstFileW(p, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!lstrcmpW(fd.cFileName, L".") || !lstrcmpW(fd.cFileName, L"..")) continue;
+            if (n + 1 + lstrlenW(fd.cFileName) >= MAX_PATH) { bad = -1; continue; }
+            lstrcpyW(p + n + 1, fd.cFileName);
+            if (secure_tree(p, adm)) bad = -1;
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    p[n] = 0;
+    return bad;
+}
+
+/* 0 when only administrators can change this exe and its folder afterwards */
+int ph_exe_secure(void)
+{
+    SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
+    wchar_t p[MAX_PATH];
+    PSID adm;
+    if (!ph_exe_fixable() || ph_exe_dir(p, MAX_PATH)) return -1;
+    if (!AllocateAndInitializeSid(&nt, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &adm)) return -1;
+    if (secure_tree(p, adm)) ph_log("secure folder: not everything could be changed");
+    FreeSid(adm);
+    DWORD n = GetModuleFileNameW(NULL, p, MAX_PATH);
+    return n && n < MAX_PATH && ph_path_safe(p) ? 0 : -1;
+}
+
 int ph_path_protected(const wchar_t *path) { return in_program_files(path) != 0; }
 
 /* Reads the version resource without running any code from the file. */
