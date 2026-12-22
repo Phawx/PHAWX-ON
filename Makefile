@@ -66,14 +66,27 @@ dist: $(OUT) $(PLUGINS)
 	cd dist && rm -f PhawxON-$(VERSION).zip && zip -qr PhawxON-$(VERSION).zip PhawxON
 
 # AutoTDP against a simulated handheld (tests/autotdp_sim.c); off Windows it runs under wine
+# SIM_SRC = the src folder of another version to compare it with; SIM_ARGS: see the top of the file
+SIM_SRC ?= src
 SIM = build/autotdp_sim.exe
-$(SIM): tests/autotdp_sim.c src/autotdp.c src/phawx.h
+$(SIM): tests/autotdp_sim.c tests/sim_fps.c tests/sim.h $(SIM_SRC)/autotdp.c $(SIM_SRC)/fps.c $(SIM_SRC)/phawx.h
 	@mkdir -p build
 	$(CC) -O2 -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type \
-		-DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc -o $@ $< -luser32
+		-DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -I$(SIM_SRC) -o $@ tests/autotdp_sim.c tests/sim_fps.c -luser32
 
-sim: $(SIM)
-	$(if $(filter Windows_NT,$(OS)),,WINEDEBUG=-all wine )$(SIM)
+# what a Radeon or Arc card adds to AutoTDP's power reading (tests/gpu_power_test.c)
+GPT = build/gpu_power_test.exe
+$(GPT): tests/gpu_power_test.c src/gpu/amd.c src/gpu/intel.c src/power.c src/phawx.h
+	@mkdir -p build
+	for p in 0 1 2; do $(CC) -O1 -std=c11 -Wall -Wno-unused-function -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc -DPART=$$p \
+		-c -o build/gpt$$p.o $< || exit 1; done
+	$(CC) -O1 -std=c11 -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc -o $@ build/gpt0.o build/gpt1.o build/gpt2.o src/power.c \
+		-lsetupapi -lole32 -luuid
+
+WINERUN = $(if $(filter Windows_NT,$(OS)),,WINEDEBUG=-all wine )
+sim: $(SIM) $(GPT)
+	$(WINERUN)$(SIM) $(SIM_ARGS)
+	$(WINERUN)$(GPT)
 
 # logic that does not need Windows, built and run with the host compiler:
 # tests/logic_test.c (config, registry, session log) against tests/native/windows.h,
