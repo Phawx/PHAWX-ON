@@ -5,7 +5,8 @@
 - `pawnio.c`: `PawnIOLib.dll` with Intel power limits (15 / 25 W at start), temperatures and an ACPI EC with a fan; with `tune 1` turbo
   ratios, uncore limits and the voltage mailbox too (`uv_lock 1`: it keeps its offsets)
 - `powrprof.c`: `powrprof.dll` with two power plans, the power mode, battery or charger, and a list of screen modes; also the lid, the
-  devices that may wake the PC, and the sleep settings
+  devices that may wake the PC, and the sleep settings. It tells the exe when the plan (`planB`), the lid (`lidshut`; `nolid 1`:
+  there is none) or the screen (`dark`) changes
 - `presentmon.c`: `PresentMonAPI2.dll` with frames for whatever window is in front
 - `taskschd.c`: a Task Scheduler that keeps the task's XML as it came, in `C:\hw\task.xml` (Wine's own drops half of it)
 - `plug.c`: a plugin that hangs or crashes the way its file name says (copied from `C:\fakes` by the cases that want it)

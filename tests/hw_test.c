@@ -757,6 +757,17 @@ static void test_watch(void)
     reset("cpu.tdp");
     watch_for(60000);
     CHECK(!w_timer);
+    /* the temperature limit too */
+    now_ms += 60000;
+    set("cpu.tctl", 80);
+    CHECK(w_timer);
+    smu_v[S_TCTL_TEMP] = 95;
+    watch_for(30000);
+    CHECK(smu_v[S_TCTL_TEMP] == 80);
+    now_ms += 60000;
+    reset("cpu.tctl");
+    watch_for(60000);
+    CHECK(!w_timer && smu_v[S_TCTL_TEMP] == 95);       /* what the firmware set since is the original */
     /* a chip without a readable table: sent again now and then */
     table = 0;
     restart(&bk_amd);
@@ -1058,6 +1069,20 @@ static void test_sources(void)
     h->dc = 0;
     bk_winpower.tick();
     CHECK(pw(&HIBER)[0] == 0 && pw(&HIBER)[1] == 10800 && journal() == 0);
+    /* the SSD's deeper sleep and its power limit, and the sleep after a wake-up that nobody made */
+    static const struct { const char *key; GUID g; int v; } r[] = {
+        { "power.nvmeidle2", { 0xd3d55efd, 0xc1ff, 0x424e, { 0x9d, 0xc3, 0x44, 0x1b, 0xe7, 0x83, 0x30, 0x10 } }, 500 },
+        { "power.nvmelat2", { 0xdbc9e238, 0x6de9, 0x49e3, { 0x92, 0xcd, 0x8c, 0x2b, 0x49, 0x46, 0xb4, 0x72 } }, 200 },
+        { "power.diskmax", { 0x51dea550, 0xbb38, 0x4bc4, { 0x99, 0x1b, 0xea, 0xcf, 0x37, 0xbe, 0x5e, 0xc8 } }, 50 },
+        { "power.unattend", { 0x7bc4a2f9, 0xd8fc, 0x4469, { 0xb0, 0x7b, 0x33, 0xeb, 0x78, 0x5a, 0xac, 0xa0 } }, 60 },
+        { "power.devidle", { 0x4faab71a, 0x92e5, 0x4726, { 0xb5, 0x31, 0x22, 0x45, 0x59, 0x67, 0x2d, 0x19 } }, 1 },
+    };
+    for (int i = 0; i < PH_ARRAY(r); i++) {
+        DWORD was = pw(&r[i].g)[1];
+        CHECK(set(r[i].key, r[i].v) == 0 && (int)pw(&r[i].g)[0] == r[i].v && (int)pw(&r[i].g)[1] == r[i].v);
+        reset(r[i].key);
+        CHECK(pw(&r[i].g)[1] == was && journal() == 0);
+    }
     /* one value for both, as before */
     set("power.hibernate", 7200);
     CHECK(pw(&HIBER)[0] == 7200 && pw(&HIBER)[1] == 7200);

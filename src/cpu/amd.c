@@ -202,7 +202,7 @@ static int cap_perf;
 /* the TDP that AutoTDP may lower, and whether anything has to be watched */
 static void limits_changed(void)
 {
-    int on = cap_perf > 0;
+    int on = cap_perf > 0 || ((wrote & (1u << S_TCTL_TEMP)) && orig[S_TCTL_TEMP] > 0);
     for (int i = 0; i < PH_ARRAY(tdp_set); i++) on |= asked(tdp_set[i]);
     tdp_clk.max_mhz = PH_CLAMP(tdp_now(), 0, ctls[C_TDP].max);
     ph_watch(look, on);
@@ -243,7 +243,9 @@ static int set_limit(ph_ctl *c, int32_t mw)
 static int set_smu(ph_ctl *c, int32_t v)
 {
     learn();
-    return fail(c, smu_apply(c->arg, v));
+    int r = smu_apply(c->arg, v);
+    limits_changed();
+    return fail(c, r);
 }
 
 /* c is at Default already: back to the original, or to what the other rows still ask for */
