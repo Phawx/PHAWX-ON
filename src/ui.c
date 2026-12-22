@@ -1,6 +1,7 @@
 #include "phawx.h"
 #include <windowsx.h>
 #include <tpcshrd.h>
+#include <string.h>
 
 #define UI_W    380
 #define HDR_H   72
@@ -14,7 +15,8 @@
 
 enum { TM_ANIM = 1, TM_LIVE, TM_COMMIT, TM_TOAST, TM_HOLD, TM_EASE };
 enum { WM_UI_SHOW = WM_APP + 40, WM_UI_TOAST, WM_UI_NAV, WM_UI_REFRESH, WM_UI_HOLD };
-enum { DR_NONE, DR_TAP, DR_SCROLL, DR_SLIDER, DR_CANCEL, DR_CURVE };   /* DR_CANCEL: slid off its tap */
+enum { DR_NONE, DR_TAP, DR_SCROLL, DR_SLIDER, DR_CANCEL, DR_CURVE,     /* DR_CANCEL: slid off its tap */
+       DR_KNOB };                       /* on a slider's track or a curve point, not yet clear what it becomes */
 
 #define C_BG     RGB(24, 24, 28)
 #define C_HDR    RGB(33, 33, 39)
@@ -89,6 +91,8 @@ static int ui_scale = 100;              /* Settings -> UI scale, % */
    change that point (A starts and ends editing) */
 static int cpt = 3;
 static ph_ctl *cedit;
+static uint8_t cstart[FAN_PTS];         /* the curve when the drag began, and where the point was grabbed */
+static int cgrab;
 
 /* Quick page: which set of values the rows show and change, plugged in or on
    battery; it follows the power source each time the menu opens */
@@ -206,11 +210,27 @@ static int ensure_bb(void)
 
 /* ---------- control helpers ---------- */
 
+static int vget(const ph_ctl *c, int32_t *v);
+
+/* a "..speed" slider whose "..mode" row (a fan, the GPD's or a plugin's) is not on Manual */
+static int idle_speed(const ph_ctl *c)
+{
+    int n = c->type == CT_SLIDER && c->key ? lstrlenA(c->key) - 5 : 0;
+    char k[96];
+    int32_t v;
+    if (n < 1 || n + 5 > (int)sizeof k || lstrcmpA(c->key + n, "speed")) return 0;
+    lstrcpynA(k, c->key, n + 1);
+    lstrcpyA(k + n, "mode");
+    const ph_ctl *m = ph_ctl_find(k);
+    if (!m || m->type != CT_CHOICE || !m->choices) return 0;
+    return !vget(m, &v) || lstrcmpiW(m->choices[v], L"Manual");
+}
+
 static int row_visible(const ph_ctl *c)
 {
     if (c->flags & CF_HIDDEN) return 0;
     if ((c->flags & CF_ADVANCED) && !ph_advanced()) return 0;
-    return 1;
+    return !idle_speed(c);
 }
 
 static int selectable(const ph_ctl *c) { return c->type != CT_HEADER && c->type != CT_INFO && c->type != CT_STATUS; }
@@ -269,7 +289,7 @@ static int page_rows(int pg, ph_ctl **out)
     int shown = 0;
     for (int i = 0; i < pin_count() && n < MAXROWS; i++) {
         ph_ctl *c = ph_ctl_find(pin_at(i));
-        if (!c || (c->flags & CF_HIDDEN) || !ph_ctl_pinnable(c)) continue;
+        if (!c || (c->flags & CF_HIDDEN) || !ph_ctl_pinnable(c) || idle_speed(c)) continue;
         out[n++] = c;
         shown++;
     }
@@ -298,9 +318,19 @@ static int32_t base_val(int i)
     return vget(c, &v) ? v : hwok[i] && in_force(c) ? hwv[i] : c->def;
 }
 
+/* the lowest clock of a zero_top row; its 0 means no limit, not a clock */
+static int32_t low_of(const ph_ctl *c)
+{
+    ph_clk *d = c->zero_top == 2 ? ph_gpu_clk() : ph_cpu_clk();
+    if (!c->zero_top) return c->min;
+    int32_t st = c->step > 0 ? c->step : 1, v = d ? (d->min_mhz + st - 1) / st * st : st;
+    return v < c->max ? v : st;
+}
+
 static void fmt_val(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 {
     b[0] = 0;
+    if (c->zero_top && v <= 0) { lstrcpynW(b, L"No limit", n); return; }
     if (c->fmt) { c->fmt(c, v, b, n); return; }
     if (c->type == CT_CHOICE && c->choices) {
         if (v >= 0 && v <= c->max && c->choices[v]) lstrcpynW(b, c->choices[v], n);
@@ -655,6 +685,13 @@ static void goto_tab(int idx)
 
 static ph_ctl *cur(void) { return (sel >= 0 && sel < nrows) ? rows[sel] : NULL; }
 
+static void step_choice(ph_ctl *c, int32_t v)
+{
+    if (v < c->min || v > c->max) return;
+    if (c->flags & CF_FLICKER) set_pending(c, v, 0);
+    else apply_val(c, v, 0);
+}
+
 static void adjust(int d)
 {
     ph_ctl *c = cur();
@@ -663,7 +700,13 @@ static void adjust(int d)
     int32_t b = pend == c ? pend_v : base_val(sel), v;
     switch (c->type) {
     case CT_SLIDER:
-        set_pending(c, b + d * c->step, 0);
+        v = b + d * c->step;
+        if (c->zero_top) {
+            /* "No limit" comes after the highest clock */
+            if (b <= 0) v = d < 0 ? c->max : 0;
+            else v = v > c->max ? 0 : v < low_of(c) ? low_of(c) : v;
+        }
+        set_pending(c, v, 0);
         break;
     case CT_TOGGLE:
         v = d > 0 ? 1 : 0;
@@ -671,11 +714,7 @@ static void adjust(int d)
         if (vget(c, &cv) && cv == v) return;
         apply_val(c, v, 0);
         break;
-    case CT_CHOICE:
-        v = b + d;
-        if (v < c->min || v > c->max) return;
-        apply_val(c, v, 0);
-        break;
+    case CT_CHOICE: step_choice(c, b + d); break;
     case CT_CURVE:
         cpt = PH_CLAMP(cpt + d, 0, FAN_PTS - 1);
         break;
@@ -695,15 +734,12 @@ static void activate(void)
     ph_ctl *c = cur();
     if (!c) return;
     if (locked(c)) { ui_toast(L"Managed by AutoTDP"); return; }
-    int32_t b = base_val(sel), v;
+    int32_t b = base_val(sel);
+    if (pend == c) { commit_pending(); return; }
     switch (c->type) {
-    case CT_SLIDER: commit_pending(); break;
     case CT_TOGGLE: apply_val(c, !b, 0); break;
-    case CT_CHOICE:
-        v = b + 1;
-        if (v > c->max) v = c->min;
-        apply_val(c, v, 0);
-        break;
+    /* no jump from the end of a list to its start, except between two */
+    case CT_CHOICE: step_choice(c, b == c->max && c->max - c->min == 1 ? c->min : b + 1); break;
     case CT_ACTION: apply_val(c, c->val, 0); break;
     case CT_CURVE: cedit = cedit == c ? NULL : c; break;
     }
@@ -884,6 +920,21 @@ static void track_x(int *a, int *b)
 {
     *a = S(PAD) + S(IND) + S(8);
     *b = pw - S(PAD) - S(8);
+}
+
+/* "No limit" has a place of its own at the right end of a zero_top track */
+#define TOP_GAP 18
+
+static int knob_x(const ph_ctl *c, float v, int kx0, int kx1)
+{
+    int32_t lo = low_of(c);
+    if (c->zero_top) {
+        if (v <= 0) return kx1;
+        kx1 -= S(TOP_GAP);
+    }
+    if (c->max <= lo) return kx0;
+    int x = kx0 + (int)((v - (float)lo) * (float)(kx1 - kx0) / (float)(c->max - lo));
+    return PH_CLAMP(x, kx0, kx1);
 }
 
 static void draw_pin(HDC m, int cx, int cy, int filled, COLORREF col)
@@ -1122,8 +1173,7 @@ static void draw_row(HDC m, int i, int y)
             ease_ok[i] = 0;
         }
         track_x(&kx0, &kx1);
-        int kx = range > 0 ? kx0 + (int)((fv - (float)c->min) * (float)(kx1 - kx0) / (float)range) : kx0;
-        kx = PH_CLAMP(kx, kx0, kx1);
+        int kx = knob_x(c, fv, kx0, kx1);
         int on = (vact(c) || pend == c) && !lk;
         COLORREF fillc = live == 2 ? C_TRY : live ? C_ACC : on ? C_ACC : C_FAINT;
         rrect(m, kx0, ty - S(2), kx1, ty + S(2), S(4), C_TRACK);
@@ -1159,10 +1209,10 @@ static void draw_row(HDC m, int i, int y)
         row_vx[i] = vx;
         draw_label(m, f_body, lc, c, x0, lt, vx - S(8), lb);
         if (two) text(m, f_small, tone_color(tone), sub, x0, st, vx - S(8), sb, DT_LEFT);
-        COLORREF ac = lk ? C_FAINT : C_DIM;
-        text(m, f_body, ac, L"\x2039", vx, y, vx + aw, y + h, DT_LEFT);
+        int32_t cv = pend == c ? pend_v : base_val(i);
+        text(m, f_body, lk || cv <= c->min ? C_TRACK : C_DIM, L"\x2039", vx, y, vx + aw, y + h, DT_LEFT);
         text(m, f_body, vc, v, vx + aw, y, x1 - aw, y + h, DT_CENTER);
-        text(m, f_body, ac, L"\x203A", x1 - aw, y, x1, y + h, DT_RIGHT);
+        text(m, f_body, lk || cv >= c->max ? C_TRACK : C_DIM, L"\x203A", x1 - aw, y, x1, y + h, DT_RIGHT);
         break;
     }
     case CT_ACTION: {
@@ -1589,12 +1639,17 @@ static void slider_to(int i, int x)
     ph_ctl *c = rows[i];
     int kx0, kx1;
     track_x(&kx0, &kx1);
-    int range = c->max - c->min;
+    int32_t lo = low_of(c);
+    if (c->zero_top) {
+        kx1 -= S(TOP_GAP);
+        if (x > kx1 + S(TOP_GAP) / 2) { set_pending(c, 0, 1); return; }
+    }
+    int range = c->max - lo;
     if (range <= 0 || kx1 <= kx0) return;
     int px = PH_CLAMP(x, kx0, kx1) - kx0;
     int st = c->step > 0 ? c->step : 1;
     int64_t raw = (int64_t)px * range / (kx1 - kx0);
-    int32_t v = c->min + (int32_t)((raw + st / 2) / st) * st;
+    int32_t v = lo + (int32_t)((raw + st / 2) / st) * st;
     set_pending(c, v, 1);
 }
 
@@ -1615,25 +1670,35 @@ static int in_graph(int i, int y)
     return rows[i]->type == CT_CURVE && y >= top_y() + row_y[i] - scroll + S(40);
 }
 
-/* touch and mouse: the point nearest the press follows the finger up and down */
+/* Touch and mouse: the point pressed follows the finger up and down. Each move starts
+   from the curve as it was, so neighbours pushed aside come back with it. */
 static void curve_drag(int i, int y, int save)
 {
     RECT g;
     ph_fan *f = rows[i]->ctx;
     curve_box(top_y() + row_y[i] - scroll, row_h[i], &g);
     if (g.bottom <= g.top) return;
-    int pct = (g.bottom - y) * 100 / (g.bottom - g.top);
+    int pct = (g.bottom - y + cgrab) * 100 / (g.bottom - g.top);
     pct = (PH_CLAMP(pct, 0, 100) + 2) / 5 * 5;
+    memcpy(f->pt, cstart, sizeof cstart);
     fan_curve_point(f, cpt, pct, save);
     inval();
 }
 
-static void curve_pick(int i, int x)
+/* selects the point at x; 1 = the press is on it, so moving drags it */
+static int curve_pick(int i, int x, int y)
 {
     RECT g;
+    const ph_fan *f = rows[i]->ctx;
     curve_box(top_y() + row_y[i] - scroll, row_h[i], &g);
     int w = g.right - g.left;
-    if (w > 0) cpt = PH_CLAMP(((x - g.left) * (FAN_PTS - 1) + w / 2) / w, 0, FAN_PTS - 1);
+    if (w <= 0) return 0;
+    int k = PH_CLAMP(((x - g.left) * (FAN_PTS - 1) + w / 2) / w, 0, FAN_PTS - 1);
+    int dx = x - curve_x(&g, k), dy = y - curve_y(&g, f->pt[k]);
+    cpt = k;
+    cgrab = dy;
+    memcpy(cstart, f->pt, sizeof cstart);
+    return dx >= -S(20) && dx <= S(20) && dy >= -S(20) && dy <= S(20);
 }
 
 /* a press that moves further than this is no longer a tap or a hold */
@@ -1662,18 +1727,13 @@ static void press(int x, int y, int hold)
     if (conf) { down_row = -1; drag = DR_NONE; inval(); return; }
     sel = i;
     ph_ctl *c = rows[i];
-    if (in_graph(i, y)) {
-        drag = DR_CURVE;
-        cedit = NULL;
-        curve_pick(i, x);
-        curve_drag(i, y, 0);
-    } else if (on_pin(i, x, y)) {
-        /* the pin reacts to a tap; holding it does not reset anything */
-    } else if (c->type == CT_SLIDER && !locked(c) && in_track(i, y)) {
-        drag = DR_SLIDER;
-        KillTimer(hw, TM_COMMIT);
-        slider_to(i, x);
-    } else if (holdable(c)) {
+    if (c->type == CT_SLIDER && !locked(c) && in_track(i, y)) {
+        drag = DR_KNOB;
+    } else if (!on_pin(i, x, y) && holdable(c)) {      /* the pin reacts to a tap only */
+        if (in_graph(i, y)) {
+            cedit = NULL;
+            if (curve_pick(i, x, y)) drag = DR_KNOB;
+        }
         hold_start(HOLD_PTR, hold);
     }
     inval();
@@ -1683,6 +1743,16 @@ static void move(int x, int y)
 {
     if (drag == DR_SLIDER && sel >= 0 && sel < nrows) { slider_to(sel, x); return; }
     if (drag == DR_CURVE && sel >= 0 && sel < nrows) { curve_drag(sel, y, 0); return; }
+    /* a swipe that only happens to start on a slider or beside a point scrolls */
+    if (drag == DR_KNOB && moved(x, y) && sel >= 0 && sel < nrows) {
+        int side = x > down_x ? x - down_x : down_x - x, up = y > down_y ? y - down_y : down_y - y;
+        hold_stop(HOLD_PTR);
+        if (rows[sel]->type == CT_CURVE) drag = up >= side ? DR_CURVE : DR_CANCEL;
+        else if (side > up) { drag = DR_SLIDER; KillTimer(hw, TM_COMMIT); }
+        else drag = DR_SCROLL;
+        move(x, y);
+        return;
+    }
     /* sliding sideways cancels the tap and the hold; up or down scrolls the list */
     if ((drag == DR_TAP || drag == DR_CANCEL) && moved(x, y)) {
         hold_stop(HOLD_PTR);
@@ -1718,16 +1788,14 @@ static void tap(int x, int y)
     if (i < 0 || i != down_row || i != sel) return;
     ph_ctl *c = rows[i];
     if (on_pin(i, x, y)) { pin_sel(); return; }
+    if (c->type == CT_SLIDER && !locked(c) && in_track(i, y)) { slider_to(i, x); commit_pending(); return; }
     if (locked(c)) { ui_toast(L"Managed by AutoTDP"); return; }
     if (c->type == CT_CHOICE) {
         int aw = S(24);
-        if (x >= row_vx[i] - S(8) && x < row_vx[i] + aw) {
-            int32_t v = base_val(i) - 1;
-            if (v < c->min) v = c->max;
-            apply_val(c, v, 0);
-        } else {
-            activate();
-        }
+        int32_t v = pend == c ? pend_v : base_val(i);
+        if (x >= row_vx[i] - S(8) && x < row_vx[i] + aw) step_choice(c, v - 1);
+        else if (x >= pw - S(PAD) - aw) step_choice(c, v + 1);
+        else activate();
     } else if (c->type == CT_TOGGLE || c->type == CT_ACTION) {
         activate();
     }
@@ -1735,8 +1803,9 @@ static void tap(int x, int y)
 
 static void release(int x, int y)
 {
+    if (drag == DR_KNOB) move(x, y);        /* a quick swipe can end without a move of its own */
     hold_stop(HOLD_PTR);
-    int d = drag;
+    int d = drag == DR_KNOB ? DR_TAP : drag;
     drag = DR_NONE;
     if (d == DR_SLIDER) commit_pending();
     else if (d == DR_CURVE && sel >= 0 && sel < nrows) curve_drag(sel, y, 1);
@@ -1909,6 +1978,31 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     return DefWindowProcW(h, m, w, l);
 }
 
+static int sub_cap(const ph_ctl *c, wchar_t *b, int n)
+{
+    (void)c;
+    lstrcpynW(b, L"CPU max clock on the Quick page sets it too", n);
+    return TONE_DIM;
+}
+
+/* The rows whose 0 lifts a clock limit. Without a clock control of its own the CPU's
+   is Windows' limit, which has a row on the CPU page as well: that one says so. */
+static void clock_limits(void)
+{
+    static const struct { const char *key; uint8_t gpu, win; } k[] = {
+        { "auto.cpumax", 0, 0 }, { "auto.cpuceil", 0, 0 }, { "auto.gpumax", 1, 0 }, { "auto.gpuceil", 1, 0 },
+        { "cpu.freqcap", 0, 1 }, { "cpu.freqcap_p", 0, 1 },
+    };
+    const ph_clk *d = ph_cpu_clk();
+    int win = d && d->name && !lstrcmpW(d->name, L"Windows frequency cap");
+    for (int i = 0; i < PH_ARRAY(k); i++) {
+        ph_ctl *c = ph_ctl_find(k[i].key);
+        if (!c) continue;
+        c->zero_top = 1 + (k[i].gpu & 1);
+        if (k[i].win && win) c->sub = sub_cap;
+    }
+}
+
 void ui_init(HINSTANCE hi)
 {
     ui_tid = GetCurrentThreadId();
@@ -1935,6 +2029,7 @@ void ui_init(HINSTANCE hi)
     }
     toast_hw = CreateWindowExW(ex, L"PhawxON.toast", PH_APPNAME_W, WS_POPUP, 0, 0, 1, 1, NULL, NULL, hi, NULL);
     lstrcpynW(live, L"", PH_ARRAY(live));
+    clock_limits();
     /* the plugged in / on battery switch, on machines with a battery */
     SYSTEM_POWER_STATUS ps;
     if (!GetSystemPowerStatus(&ps) || ps.BatteryFlag != 128) {
