@@ -768,11 +768,14 @@ static void test_mode(void)
 }
 
 #define GB L"Software\\Microsoft\\GameBar"
+#define MM L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management"
 #define GFX L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers"
 
 static void test_tweaks(void)
 {
     printf("Windows switches\n");
+    g_plat.ncores = 8;
+    g_plat.nlogical = 16;
     reg_set_dword(HKEY_LOCAL_MACHINE, GFX, L"HwSchMode", 1);
     CHECK(bk_tweaks.init() == 0);
     ph_ctl *g = ph_ctl_find("sys.gamemode"), *h = ph_ctl_find("sys.hags");
@@ -803,6 +806,17 @@ static void test_tweaks(void)
     set("sys.gamemode", 0);
     restart(&bk_tweaks);
     CHECK(dw(HKEY_CURRENT_USER, GB, L"AutoGameModeEnabled") == 1 && journal() == 0);
+    /* SMT: off means as it was, also where somebody has chosen the protections */
+    ph_ctl *t = ph_ctl_find("sys.nosmt");
+    CHECK(t && set("sys.nosmt", 1) == 0 && dw(HKEY_LOCAL_MACHINE, MM, L"FeatureSettingsOverride") == 8264 && dw(HKEY_LOCAL_MACHINE, MM, L"FeatureSettingsOverrideMask") == 3);
+    restart(&bk_tweaks);
+    CHECK(t->active && t->val == 1);
+    CHECK(set("sys.nosmt", 0) == 0 && dw(HKEY_LOCAL_MACHINE, MM, L"FeatureSettingsOverride") == -1 && dw(HKEY_LOCAL_MACHINE, MM, L"FeatureSettingsOverrideMask") == -1);
+    reg_set_dword(HKEY_LOCAL_MACHINE, MM, L"FeatureSettingsOverride", 72);
+    reg_set_dword(HKEY_LOCAL_MACHINE, MM, L"FeatureSettingsOverrideMask", 3);
+    set("sys.nosmt", 1);
+    reset("sys.nosmt");
+    CHECK(dw(HKEY_LOCAL_MACHINE, MM, L"FeatureSettingsOverride") == 72 && dw(HKEY_LOCAL_MACHINE, MM, L"FeatureSettingsOverrideMask") == 3 && journal() == 0);
 }
 
 /* ---------- fans ---------- */

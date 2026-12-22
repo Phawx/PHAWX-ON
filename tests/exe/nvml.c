@@ -90,3 +90,20 @@ X int nvmlDeviceResetGpuLockedClocks(void *d)
     hlog("NV lock released");
     return 0;
 }
+/* the V/F curve's offset (driver 555 and later): "nv_off", signed, -1000 to 1000 MHz; "off_fail 1" = refused */
+typedef struct { u version; int type, pstate, offset, min, max; } offs;
+X int nvmlDeviceGetClockOffsets(void *d, offs *o)
+{
+    if (o->version != (sizeof *o | 1u << 24) || o->type || o->pstate) return 2;
+    o->offset = (int)g("nv_off", 0);
+    o->min = -1000;
+    o->max = 1000;
+    return 0;
+}
+X int nvmlDeviceSetClockOffsets(void *d, offs *o)
+{
+    if (st1("off_fail")) return 999;
+    if (o->offset != (int)g("nv_off", 0)) hlog("NV offset %d, lock %u", o->offset, g("nv_max", 0));
+    st_set("nv_off", (u)o->offset);
+    return 0;
+}
