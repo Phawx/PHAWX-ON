@@ -14,8 +14,9 @@ volatile LONG g_slog;
 #define SLOG_BUF   8192
 #define SLOG_FLUSH 5000
 
+/* cpu_max_mhz and gpu_max_mhz are AutoTDP's limits, not measured clocks */
 static const char head[] =
-    "time,seconds,game,fps,low_1pct,target_fps,cpu_mhz,gpu_mhz,cores_unparked,cores,epp,"
+    "time,seconds,game,fps,low_1pct,target_fps,cpu_max_mhz,gpu_max_mhz,cores_unparked,cores,epp,"
     "power_w,power_from,tdp_w,trying,bottleneck\r\n";
 
 static HANDLE fh = INVALID_HANDLE_VALUE;

@@ -130,7 +130,7 @@ static void UL(void) { LeaveCriticalSection(&cs); }
 /* ---------- controls ---------- */
 
 enum {
-    K_ON, K_TARGET, K_FPS, K_STATUS, K_POWER, K_CPUMAX, K_GPUMAX, K_GPUDOM,
+    K_ON, K_TARGET, K_FPS, K_STATUS, K_POWER, K_NOGPU, K_NOGPU2, K_CPUMAX, K_GPUMAX, K_GPUDOM,
     K_HDR, K_TOL, K_RAISE, K_LOWER, K_SETTLE, K_CPUFLOOR, K_CPUCEIL, K_GPUFLOOR, K_GPUCEIL, K_CORES, K_EPP,
     K_COUNT
 };
@@ -1422,10 +1422,18 @@ static DWORD WINAPI worker(LPVOID p)
 /* auto.on follows every start and stop (tray, the AutoTDP button, a profile) and
    is saved like any control, into the game profile while one is active. Not while
    exiting (g_main is gone): it comes back on at the next start. */
+static void show(int k, int on)
+{
+    if (on) ctls[k].flags &= (uint16_t)~CF_HIDDEN;
+    else ctls[k].flags |= CF_HIDDEN;
+}
+
 static void notify(int on)
 {
-    if (on) ctls[K_POWER].flags &= (uint16_t)~CF_HIDDEN;
-    else ctls[K_POWER].flags |= CF_HIDDEN;
+    int no_gpu = on && !dom_usable(ph_gpu_clk());
+    show(K_POWER, on);
+    show(K_NOGPU, no_gpu);
+    show(K_NOGPU2, no_gpu);
     if (g_main && IsWindow(g_main)) {
         ctls[K_ON].val = on;
         ctls[K_ON].active = 1;
@@ -1627,8 +1635,7 @@ static int set_store(ph_ctl *c, int32_t v) { (void)c; (void)v; return 0; }
 static int set_target(ph_ctl *c, int32_t v)
 {
     (void)c;
-    if (v == 2) ctls[K_FPS].flags &= (uint16_t)~CF_HIDDEN;
-    else ctls[K_FPS].flags |= CF_HIDDEN;
+    show(K_FPS, v == 2);
     return 0;
 }
 
@@ -1737,12 +1744,29 @@ static void fmt_status(const ph_ctl *c, int32_t v, wchar_t *b, int n)
         else lstrcpynW(b, L"Off", n);
         return;
     }
-    if (s.fps <= 0.0f) { lstrcpynW(b, pmmsg ? pmmsg : L"Waiting for game", n); return; }
-    wchar_t cb[16], gb[16];
-    if (s.cpu_mhz) ph_swprintf(cb, 16, L"%d", s.cpu_mhz); else lstrcpynW(cb, L"-", 16);
-    if (s.gpu_mhz) ph_swprintf(gb, 16, L"%d", s.gpu_mhz); else lstrcpynW(gb, L"-", 16);
-    ph_swprintf(b, n, L"%d/%d FPS  C%s G%s%s", (int)(s.fps + 0.5f), s.target, cb, gb,
-                s.bottleneck == 2 ? L" GPU" : s.bottleneck == 1 ? L" CPU" : L"");
+    if (s.fps <= 0.0f) {
+        ph_fps f;
+        int window = !pmmsg && fps_sample(&f) && !f.game && f.fps > 0.5f;
+        lstrcpynW(b, pmmsg ? pmmsg : window ? L"In a window: save a profile to tune it" : L"Waiting for game", n);
+        return;
+    }
+    /* limits, not what the parts run at: they clock lower whenever they can */
+    wchar_t t[40];
+    if (s.clk_fail) ph_swprintf(t, PH_ARRAY(t), L"%s clock cannot be set", s.clk_fail & 1 ? L"CPU" : L"GPU");
+    else if (!s.gpu_mhz) ph_swprintf(t, PH_ARRAY(t), L"max CPU %d, no GPU control", s.cpu_mhz);
+    else if (!s.cpu_mhz) ph_swprintf(t, PH_ARRAY(t), L"max GPU %d", s.gpu_mhz);
+    else ph_swprintf(t, PH_ARRAY(t), L"max CPU %d, GPU %d", s.cpu_mhz, s.gpu_mhz);
+    ph_swprintf(b, n, L"%d/%d FPS \x00B7 %s", (int)(s.fps + 0.5f), s.target, t);
+}
+
+/* without a GPU clock a game above the target keeps the GPU at full speed, which nothing here can change */
+static void fmt_nogpu(const ph_ctl *c, int32_t v, wchar_t *b, int n)
+{
+    (void)v;
+    ph_ctl *r = ph_ctl_find("radeon.frtc");
+    lstrcpynW(b, c == &ctls[K_NOGPU] ? L"No GPU clock control here: only the CPU is slowed." :
+              r && !(r->flags & CF_HIDDEN) ? L"Limit FPS in the game or by Radeon's Frame rate target." :
+              L"To save GPU power, limit FPS in the game.", n);
 }
 
 static void cat(wchar_t *b, int n, const wchar_t *s)
@@ -1752,7 +1776,7 @@ static void cat(wchar_t *b, int n, const wchar_t *s)
     if (k < n - 1) lstrcpynW(b + k, s, n - k);
 }
 
-/* what it draws, and what it has set: "9.8 W system · 6/8 cores · EPP 20 · trying cores" */
+/* what it draws, and what it has set: "9.8 W system · 6/8 cores · EPP 20 · trying cores" (or GPU-bound) */
 static void fmt_power(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 {
     (void)c; (void)v;
@@ -1776,10 +1800,10 @@ static void fmt_power(const ph_ctl *c, int32_t v, wchar_t *b, int n)
         ph_swprintf(t, PH_ARRAY(t), L"EPP %d", s.epp);
         cat(b, n, t);
     }
-    if (s.fps > 0.0f && s.trial > 0 && s.trial < PH_ARRAY(what)) {
+    if (s.trial > 0 && s.trial < PH_ARRAY(what)) {
         ph_swprintf(t, PH_ARRAY(t), L"trying %s", s.trial == TK_CORE0 && g_plat.hybrid ? L"E-cores" : what[s.trial]);
         cat(b, n, t);
-    }
+    } else if (s.bottleneck) cat(b, n, s.bottleneck == 2 ? L"GPU-bound" : L"CPU-bound");
     if (!b[0]) lstrcpynW(b, L"No power reading", n);
 }
 
@@ -1802,6 +1826,10 @@ static ph_ctl ctls[K_COUNT] = {
                    .fmt = fmt_status },
     [K_POWER] = { .key = NULL, .label = L"Power use", .type = CT_INFO, .page = PG_QUICK, .order = 5,
                   .flags = CF_HIDDEN, .fmt = fmt_power },
+    [K_NOGPU] = { .key = NULL, .label = L"", .type = CT_STATUS, .page = PG_QUICK, .order = 6,
+                  .flags = CF_HIDDEN, .fmt = fmt_nogpu },
+    [K_NOGPU2] = { .key = NULL, .label = L"", .type = CT_STATUS, .page = PG_QUICK, .order = 7,
+                   .flags = CF_HIDDEN, .fmt = fmt_nogpu },
     [K_CPUMAX] = { .key = "auto.cpumax", .label = L"CPU max clock", .type = CT_SLIDER, .page = PG_QUICK, .order = 30,
                    .flags = CF_AUTOTDP | CF_PROFILE | CF_REAPPLY, .min = 0, .step = 100, .def = 0, .unit = L"MHz",
                    .fmt = fmt_mhz, .set = set_cpumax },

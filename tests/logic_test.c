@@ -415,6 +415,7 @@ static void test_slog(void)
     int k = slog_text(b, sizeof b, &r, "14:03:05", 12);
     CHECK(k > 0 && !strcmp(b, "14:03:05,12,Elden_Ring.exe,59.9,48.2,60,2400,1600,6,8,20,9.8,system,15.0,cores,gpu\r\n"));
     slog_head(h, sizeof h);
+    CHECK(strstr(h, ",cpu_max_mhz,gpu_max_mhz,") != NULL);     /* limits, and named so */
     CHECK(count(h, ',') == count(b, ','));   /* every row has the header's columns */
     ph_slog_row u = { .exe = L"g.exe", .cores_on = -1, .epp = -1, .power_mw = -1, .tdp_mw = -1, .trying = "" };
     k = slog_text(b, sizeof b, &u, "00:00:00", 0);

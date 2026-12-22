@@ -763,8 +763,8 @@ static void fmt_clock(wchar_t *b, int n, const wchar_t *tag, int mhz)
 {
     b[0] = 0;
     if (mhz <= 0) return;
-    if (mhz >= 1000) ph_swprintf(b, n, L"%s %d.%d GHz", tag, mhz / 1000, (mhz % 1000) / 100);
-    else ph_swprintf(b, n, L"%s %d MHz", tag, mhz);
+    if (mhz >= 1000) ph_swprintf(b, n, L"%s%d.%d GHz", tag, mhz / 1000, (mhz % 1000) / 100);
+    else ph_swprintf(b, n, L"%s%d MHz", tag, mhz);
 }
 
 static void update_live(void)
@@ -789,9 +789,10 @@ static void update_live(void)
         d = ph_gpu_clk();
         if (d && d->cur && d->cur(d, &gpu)) gpu = 0;
     }
-    fmt_clock(t, PH_ARRAY(t), L"CPU", cpu);
+    /* AutoTDP's limits while it runs, the measured clocks otherwise */
+    fmt_clock(t, PH_ARRAY(t), run ? L"CPU \x2264" : L"CPU ", cpu);
     join(live, PH_ARRAY(live), t);
-    fmt_clock(t, PH_ARRAY(t), L"GPU", gpu);
+    fmt_clock(t, PH_ARRAY(t), run ? L"GPU \x2264" : L"GPU ", gpu);
     join(live, PH_ARRAY(live), t);
     if (run && st.target > 0) {
         ph_swprintf(t, PH_ARRAY(t), L"Target %d", st.target);
@@ -1178,8 +1179,9 @@ static void draw_row(HDC m, int i, int y)
     }
     case CT_INFO: {
         int iw = v[0] ? text_w(m, f_small, v) : 0;
-        int vx = x1 - iw;
-        if (vx < x0 + (x1 - x0) * 2 / 5) vx = x0 + (x1 - x0) * 2 / 5;
+        int vx = x1 - iw, lw = text_w(m, f_small, c->label) + S(8);
+        lw = x0 + (lw < (x1 - x0) * 2 / 5 ? lw : (x1 - x0) * 2 / 5);      /* a long value may take what a short label leaves */
+        if (vx < lw) vx = lw;
         row_vx[i] = vx;
         text(m, f_small, C_DIM, c->label, x0, y, vx - S(8), y + h, DT_LEFT);
         text(m, f_small, C_TEXT, v, vx, y, x1, y + h, DT_RIGHT);
