@@ -361,9 +361,9 @@ void cfg_load_row(ph_ctl *c, const wchar_t *exe);   /* one row again, after cfg_
 void cfg_save_profile(const wchar_t *exe);
 void cfg_save_all(const wchar_t *exe);      /* everything, while exe's profile (or none) is in force */
 void cfg_save_fresh(void);                  /* after "Revert everything": forget other monitors' choices too */
-typedef struct ph_kept ph_kept;
-ph_kept *cfg_keep(ph_kept *k);              /* remember the per-game rows ... */
-void cfg_save_kept(ph_kept *k);             /* ... and save the global set with them */
+void cfg_front(const wchar_t *exe);         /* now in front on the global set, "" = the desktop; NULL: a profile is in force */
+void cfg_front_saved(void);                 /* its profile was saved: save the global set without the changes made in it */
+void cfg_front_sync(int all);               /* the values in force (else only the monitor's rows) belong to no program */
 int32_t ph_ask_above(int32_t start, int32_t rated);  /* mW: where a limit starts to ask, clear of the start value */
 int  cfg_ask(ph_ctl *c, int32_t v);         /* v needs a yes first */
 void cfg_ask_yes(ph_ctl *c);                /* it was given: this row never asks again */
@@ -420,6 +420,7 @@ HWND ui_hwnd(void);
 void ui_toast(const wchar_t *msg);
 int  ui_mode_trial(void);               /* "Keep this mode?" is open: nothing about it may be saved */
 void ui_mode_revert(void);              /* ... answer it with no */
+void ui_drop(void);                     /* other settings take over: close an open question, forget a value not applied yet */
 
 /* ---------- pins on the Quick page (pins.c) ---------- */
 void pins_load(void);

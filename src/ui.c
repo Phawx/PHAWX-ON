@@ -486,6 +486,13 @@ static void trial_end(int keep)
 
 int ui_mode_trial(void) { return trial.c != NULL; }
 void ui_mode_revert(void) { trial_end(0); }
+void ui_drop(void)
+{
+    if (trial.c) return;
+    conf = NULL;
+    pend = NULL;
+    inval();
+}
 
 static void apply_val(ph_ctl *c, int32_t v, int confirmed)
 {

@@ -153,8 +153,6 @@ static void apply_all(void)
 
 static HANDLE game_proc, game_wait;     /* the game cur_profile belongs to */
 static DWORD game_pid;
-static DWORD front_pid;                 /* a program without a profile, and the global */
-static ph_kept *front_set;              /* settings as they were when it came to the front */
 
 int app_menu_key(void) { return !menu_taken; }
 const wchar_t *app_profile(void) { return cur_profile; }
@@ -163,7 +161,6 @@ static void profile_name(const wchar_t *exe)
 {
     static wchar_t ask[160];
     lstrcpynW(cur_profile, exe ? exe : L"", PH_ARRAY(cur_profile));
-    front_pid = 0;
     ph_ctl *d = ph_ctl_find("app.delprof");
     if (!d) return;
     ph_swprintf(ask, PH_ARRAY(ask), L"Delete the profile of %s? The global settings take over.", cur_profile);
@@ -191,6 +188,7 @@ static void game_track(DWORD pid)
    are put back to default instead of keeping the previous profile's value. */
 static void profile_switch(const wchar_t *exe)
 {
+    ui_drop();
     int n = ph_ctl_count();
     uint8_t *was = (uint8_t *)ph_alloc((size_t)(n > 0 ? n : 1));
     for (int i = 0; was && i < n; i++) was[i] = cfg_dc_able(ph_ctl_at(i)) && ph_ctl_at(i)->active;
@@ -227,19 +225,20 @@ static void profile_check(void)
     /* the mode on trial belongs to the settings it was chosen in; the answer takes 15 s at most */
     if (ui_mode_trial()) { SetTimer(g_main, TM_PROFILE, 1500, NULL); return; }
     if (fg == FG_SHELL) {
-        if (!cur_profile[0]) return;
+        if (!cur_profile[0]) { cfg_front(L""); return; }
         if (game_proc && WaitForSingleObject(game_proc, 0) == WAIT_TIMEOUT) {
             if (!game_wait) RegisterWaitForSingleObject(&game_wait, game_proc, game_ended, NULL, INFINITE, WT_EXECUTEONLYONCE);
             return;
         }
     }
     int has = fg == FG_APP && profiles_on && cfg_has_profile(exe);
+    if (has) cfg_front(NULL);
     if (has ? lstrcmpiW(exe, cur_profile) != 0 : cur_profile[0] != 0) {
         app_save();
         profile_switch(has ? exe : NULL);
     }
     game_track(has ? pid : 0);
-    if (fg == FG_APP && !has && pid != front_pid && (front_set = cfg_keep(front_set)) != NULL) front_pid = pid;
+    if (!has) cfg_front(fg == FG_APP ? exe : L"");
 }
 
 static void CALLBACK fg_proc(HWINEVENTHOOK h, DWORD ev, HWND w, LONG o, LONG c, DWORD t, DWORD tm)
@@ -259,13 +258,10 @@ static int act_save_profile(ph_ctl *c, int32_t v)
         pid = game_pid;
     }
     if (cur_profile[0]) app_save();
+    else cfg_front(exe);        /* it may have come to the front just now */
     cfg_save_profile(exe);
     fps_profile_saved();
-    if (!cur_profile[0]) {
-        /* what was set up with this game in front is the profile's alone */
-        if (front_pid && front_pid == pid) cfg_save_kept(front_set);
-        else app_save();
-    }
+    if (!cur_profile[0]) cfg_front_saved();
     profile_name(exe);
     game_track(pid);
     /* saving a profile only makes sense with switching on, so turn it on rather than
@@ -301,7 +297,7 @@ static int set_profiles(ph_ctl *c, int32_t v)
 {
     (void)c;
     profiles_on = v;
-    if (!v && cur_profile[0]) { app_save(); profile_switch(NULL); game_track(0); }
+    if (!v && cur_profile[0]) { app_save(); profile_switch(NULL); game_track(0); profile_check(); }
     return 0;
 }
 
@@ -447,7 +443,9 @@ static int act_reset_all(ph_ctl *c, int32_t v)
     for (int i = 0, n = ph_ctl_count(); i < n; i++) ph_ctl_at(i)->dc = 0;
     wp_commit();
     cfg_save_fresh();
-    ui_toast(kept ? L"Reverted, but some limits stay until Windows restarts" : L"All settings reverted to defaults");
+    cfg_front_sync(1);      /* a profile saved later must not bring the old values back */
+    profile_check();
+    ui_toast(kept ? L"Reverted. Some limits need a Windows restart" : L"All settings reverted to defaults");
     return 0;
 }
 
@@ -707,6 +705,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
             ui_mode_revert();
             app_save();                 /* the old monitor's choices, under its own keys */
             display_use(cur_profile);
+            cfg_front_sync(0);
         }
         ui_refresh();
         return 0;

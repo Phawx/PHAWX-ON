@@ -562,54 +562,104 @@ void cfg_save_fresh(void)
     forget = 0;
 }
 
-/* ---------- the per-game rows as they were ---------- */
+/* ---------- whose change it was ----------
+   A game without a profile runs on the global set, so what is changed while it is in front
+   lands there. Once its profile is saved those changes are the game's alone: the global set
+   gets back what it had without them. What was changed in front of any other program, or
+   the desktop, stays global. Known by the exe's name, so a restart of the game changes nothing. */
 
-struct ph_kept {
-    int n;
-    struct { int32_t val, dc_val; uint8_t active, dc; } v[];
-};
+#define MAX_APART 4
+typedef struct { int32_t val, dc_val; uint16_t active, dc; } ph_was;     /* no padding: compared as bytes */
 
-/* k: an earlier one to overwrite, or NULL */
-ph_kept *cfg_keep(ph_kept *k)
+static wchar_t front[64];               /* what is in front, "" = the desktop */
+static int front_on;                    /* ... and the global set is in force */
+static ph_was *since;                   /* the per-game rows when it came to the front */
+static wchar_t apart[MAX_APART][64];    /* programs with changes of their own; the rows without them */
+static ph_was *rows_of(int k) { return since + (k + 1) * ph_ctl_count(); }     /* -1 = since */
+
+static ph_was was_of(int i)
 {
-    int was = dc_in, n = ph_ctl_count();
-    if (!k && !(k = ph_alloc(sizeof *k + (size_t)n * sizeof k->v[0]))) return NULL;
-    if (!k->n) k->n = n;
-    cfg_dc_use(0);
-    for (int i = 0; i < k->n; i++) {
-        const ph_ctl *c = ph_ctl_at(i);
-        k->v[i].val = c->val; k->v[i].dc_val = c->dc_val;
-        k->v[i].active = c->active; k->v[i].dc = c->dc;
-    }
-    cfg_dc_use(was);
+    const ph_ctl *c = ph_ctl_at(i);
+    ph_was w = { 0 };
+    int32_t v;
+    if (!cfg_dc_able(c)) return w;
+    if (cfg_dc_get(c, 0, &v)) { w.active = 1; w.val = v; }
+    if (c->dc && cfg_dc_get(c, 1, &v)) { w.dc = 1; w.dc_val = v; }
+    return w;
+}
+
+static int same(const ph_was *a, const ph_was *b) { return !memcmp(a, b, sizeof *a); }
+
+static int apart_of(const wchar_t *exe)
+{
+    int k = MAX_APART - 1;
+    while (k >= 0 && lstrcmpiW(apart[k], exe)) k--;
     return k;
 }
 
-static void swap_kept(ph_kept *k)
+/* exe is in front now, NULL = a game's profile is in force */
+void cfg_front(const wchar_t *exe)
 {
-    for (int i = 0; i < k->n; i++) {
+    static int next;
+    int n = ph_ctl_count();
+    if (front_on && exe && !lstrcmpiW(exe, front)) return;
+    int own = front_on && front[0] ? apart_of(front) : -1;
+    for (int i = 0; front_on && i < n; i++) {
+        ph_was w = was_of(i);
+        if (same(&w, &since[i])) continue;
+        if (own < 0 && front[0]) {
+            if ((own = apart_of(L"")) < 0) own = next++ % MAX_APART;
+            memcpy(rows_of(own), since, (size_t)n * sizeof *since);
+            lstrcpyW(apart[own], front);
+        }
+        for (int k = 0; k < MAX_APART; k++) if (k != own) rows_of(k)[i] = w;
+    }
+    front_on = exe && (since || (since = ph_alloc((size_t)n * (MAX_APART + 1) * sizeof *since)));
+    if (!front_on) return;
+    lstrcpynW(front, exe, PH_ARRAY(front));
+    for (int i = 0; i < n; i++) since[i] = was_of(i);
+}
+
+/* what is in force now is everyone's: after Revert everything, or for the rows
+   whose list came with another monitor */
+void cfg_front_sync(int all)
+{
+    for (int i = 0, n = ph_ctl_count(); since && i < n; i++)
+        for (int k = -1; k < MAX_APART; k++)
+            if (all || ph_ctl_at(i)->by_text) rows_of(k)[i] = was_of(i);
+}
+
+static void swap_rows(ph_was *k)
+{
+    for (int i = 0, n = ph_ctl_count(); i < n; i++) {
         ph_ctl *c = ph_ctl_at(i);
         if (!cfg_dc_able(c)) continue;
-        int32_t v = c->val, d = c->dc_val;
-        uint8_t a = c->active, h = c->dc;
-        c->val = k->v[i].val; c->dc_val = k->v[i].dc_val;
-        c->active = k->v[i].active; c->dc = k->v[i].dc;
+        ph_was w = { c->val, c->dc_val, c->active, c->dc };
+        c->val = k[i].val; c->dc_val = k[i].dc_val;
+        c->active = (uint8_t)k[i].active; c->dc = (uint8_t)k[i].dc;
         c->dirty = 0;
-        k->v[i].val = v; k->v[i].dc_val = d;
-        k->v[i].active = a; k->v[i].dc = h;
+        k[i] = w;
     }
 }
 
-/* saves the global values, with the per-game rows as they were kept; the rows
-   themselves stay as they are */
-void cfg_save_kept(ph_kept *k)
+/* the profile of the program in front was saved: writes the global set without that
+   program's changes. The rows themselves stay as they are. */
+void cfg_front_saved(void)
 {
-    int was = dc_in;
+    if (!front_on) { cfg_save(); return; }
+    int was = dc_in, own = front[0] ? apart_of(front) : -1;
+    ph_was *w = rows_of(own);
+    /* other programs took its earlier changes for global ones */
+    for (int i = 0, n = ph_ctl_count(); i < n; i++)
+        for (int k = 0; k < MAX_APART; k++)
+            if (k != own && same(&rows_of(k)[i], &since[i])) rows_of(k)[i] = w[i];
     cfg_dc_use(0);
-    swap_kept(k);
+    swap_rows(w);
     save_to(NULL, SV_ALL);
-    swap_kept(k);
+    swap_rows(w);
     cfg_dc_use(was);
+    if (own >= 0) apart[own][0] = 0;
+    front_on = 0;
 }
 
 /* ---------- high limits ask once ---------- */
