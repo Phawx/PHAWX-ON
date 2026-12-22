@@ -886,10 +886,34 @@ static int loadable(phx_plugin *p)
         lstrcpynW(p->status, why, PH_ARRAY(p->status));
         return 0;
     }
-    /* Phawx ON runs as administrator. Outside Program Files, any program the user
-       runs could drop a DLL into plugins\ and have it run with those rights. */
+    /* Phawx ON runs as administrator. In a folder others can change, any program the
+       user runs could drop a DLL into plugins\ and have it run with those rights. */
     if (!protected_dir) {
-        lstrcpynW(p->status, L"install Phawx ON in Program Files", PH_ARRAY(p->status));
+        lstrcpynW(p->status, L"extract the zip into Program Files", PH_ARRAY(p->status));
+        return 0;
+    }
+    return 1;
+}
+
+/* The same for the files: one that was moved into the folder still belongs to the user.
+   Also the DLLs and drivers beside it, which it may load. */
+static int files_safe(phx_plugin *p)
+{
+    static const wchar_t *const ext[] = { L"dll", L"sys" };
+    for (int i = 0; i < PH_ARRAY(ext); i++) {
+        wchar_t f[MAX_PATH];
+        WIN32_FIND_DATAW fd;
+        int bad = 0;
+        if (ph_swprintf(f, MAX_PATH, L"%s\\*.%s", p->dir, ext[i]) < 0) return 0;
+        HANDLE h = FindFirstFileW(f, &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            bad = ph_swprintf(f, MAX_PATH, L"%s\\%s", p->dir, fd.cFileName) < 0 || !ph_path_safe(f);
+        } while (!bad && FindNextFileW(h, &fd));
+        FindClose(h);
+        if (!bad) continue;
+        p->state = PS_FAILED;
+        ph_swprintf(p->status, PH_ARRAY(p->status), L"others can change %s", fd.cFileName);
         return 0;
     }
     return 1;
@@ -910,6 +934,7 @@ static LONG CALLBACK lost_code(EXCEPTION_POINTERS *ep)
 
 static void load(phx_plugin *p)
 {
+    if (!files_safe(p)) return;
     /* the start marker names it until its init has returned */
     if (!enter(p)) return;
     if (!filt) {
@@ -1222,7 +1247,9 @@ static int pl_init(void)
     if (tls == TLS_OUT_OF_INDEXES) tls = TlsAlloc();
     if (ph_exe_dir(exe, MAX_PATH) == 0) {
         ph_swprintf(plug_dir, MAX_PATH, L"%s\\plugins", exe);
-        protected_dir = ph_path_protected(exe);
+        /* a missing plugins folder is as good as its parent */
+        protected_dir = ph_exe_safe() &&
+                        (GetFileAttributesW(plug_dir) == INVALID_FILE_ATTRIBUTES || ph_path_safe(plug_dir));
     }
     if (!cfg_get_str("plugins", "~loading", crashed_ids, sizeof crashed_ids)) crashed_ids[0] = 0;
     if (crashed_ids[0]) {

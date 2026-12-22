@@ -47,6 +47,8 @@ static int exe_dir(wchar_t *d)
     return 1;
 }
 
+/* PawnIO's own folder, and only under Program Files: what is loaded from it runs as
+   administrator */
 static int install_dir(wchar_t *d)
 {
     static const wchar_t *keys[] = {
@@ -62,7 +64,7 @@ static int install_dir(wchar_t *d)
                 if (d[0] == L'"') memmove(d, d + 1, n * sizeof(wchar_t));
                 n = wcslen(d);
                 if (n && d[n - 1] != L'\\' && n + 1 < MAX_PATH) { d[n] = L'\\'; d[n + 1] = 0; }
-                return 1;
+                if (ph_path_protected(d)) return 1;
             }
     /* not %ProgramFiles%: a user can point that at a folder they can write to */
     if (ph_program_files(d, MAX_PATH - 10)) return 0;
@@ -73,13 +75,11 @@ static int install_dir(wchar_t *d)
 
 static int find_file(const wchar_t *name, wchar_t *out)
 {
-    wchar_t inst[MAX_PATH], exe[MAX_PATH];
-    int hi = install_dir(inst), he = exe_dir(exe);
-    const wchar_t *base[5] = { hi ? inst : NULL, hi ? inst : NULL, he ? exe : NULL, he ? exe : NULL, he ? exe : NULL };
-    static const wchar_t *sub[5] = { L"", L"modules\\", L"modules\\", L"PawnIO\\", L"" };
-    for (int i = 0; i < 5; i++) {
-        if (!base[i]) continue;
-        ph_swprintf(out, MAX_PATH, L"%s%s%s", base[i], sub[i], name);
+    static const wchar_t *sub[] = { L"", L"modules\\" };
+    wchar_t inst[MAX_PATH];
+    if (!install_dir(inst)) return 0;
+    for (int i = 0; i < PH_ARRAY(sub); i++) {
+        ph_swprintf(out, MAX_PATH, L"%s%s%s", inst, sub[i], name);
         DWORD a = GetFileAttributesW(out);
         if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) return 1;
     }

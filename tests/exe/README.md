@@ -5,10 +5,13 @@
 - `pawnio.c`: `PawnIOLib.dll` with Intel power limits (15 / 25 W at start), temperatures and an ACPI EC
 - `powrprof.c`: `powrprof.dll` with two power plans, the power mode, battery or charger, and a list of screen modes
 - `presentmon.c`: `PresentMonAPI2.dll` with frames for whatever window is in front
+- `taskschd.c`: a Task Scheduler that keeps the task's XML as it came, in `C:\hw\task.xml` (Wine's own drops half of it)
 - `plug.c`: a plugin that hangs or crashes the way its file name says (copied from `C:\fakes` by the cases that want it)
 - `nvml.c`: an NVIDIA card (copied into `system32` only by the cases that want one)
 
 The "hardware" is `C:\hw\state.txt` (`key value`, hex). Every write to it is logged in `C:\hw\log.txt`.
+Files under Program Files have the owner and permissions Windows gives them there; a line `<end of a path> <SDDL>` in
+`C:\hw\sd.txt` gives one other ones (`powrprof.c` answers for `GetNamedSecurityInfoW`, since Wine keeps neither).
 `ctl.exe` stands in for Windows, a gamepad or a user: see the top of `ctl.c`.
 
 A case is `case_<name>.sh`; the helpers are in `lib.sh`. `V=1 tests/exe/run.sh <folder> <case>` shows one in full, and the

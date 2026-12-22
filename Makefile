@@ -10,7 +10,9 @@ CFLAGS  = -Os -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-in
           -Wno-cast-function-type -ffunction-sections \
           -fno-stack-protector -flto=auto -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -Isrc -Iplugins/sdk
 LDFLAGS = -s -flto=auto -mwindows -municode -Wl,--gc-sections -Wl,--nxcompat -Wl,--dynamicbase -Wl,--high-entropy-va
-LIBS    = -luser32 -lgdi32 -lshell32 -ladvapi32 -lpowrprof -lhid -lsetupapi -ldwmapi -lole32 -loleaut32 -luuid -lmsimg32 -lversion
+# Only libraries whose DLL is on Windows' KnownDLLs list: anything else would be looked for in
+# the exe's own folder first (see "system DLLs loaded at run time" in src/util.c)
+LIBS    = -luser32 -lgdi32 -lshell32 -ladvapi32 -lsetupapi -lole32 -loleaut32 -luuid
 
 SRC  = $(wildcard src/*.c src/hw/*.c src/cpu/*.c src/gpu/*.c src/sys/*.c)
 OBJ  = $(patsubst src/%.c,build/%.o,$(SRC)) build/phawx.res.o
@@ -90,7 +92,19 @@ $(HIDTEST): tests/hidpad_test.c src/hidpad.h
 	@mkdir -p build/test
 	$(HOSTCC) -O2 -std=c11 -Wall -Wextra -o $@ $<
 
-test: $(TEST) $(HIDTEST)
+# who may change what runs as administrator, and the startup task (tests/win_test.c); as sim,
+# under wine off Windows, in a prefix of its own because it registers a task
+WINTEST = build/test/win_test.exe
+WINTEST_PREFIX = $(CURDIR)/build/test/wine
+$(WINTEST): tests/win_test.c src/util.c src/shell.c src/phawx.h
+	@mkdir -p build/test
+	$(CC) -O1 -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type \
+		-Wno-unused-function -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc -o $@ $< $(LIBS)
+
+wintest: $(WINTEST)
+	$(if $(filter Windows_NT,$(OS)),,WINEPREFIX=$(WINTEST_PREFIX) WINEDLLOVERRIDES='mscoree,mshtml=' WINEDEBUG=-all wine )$(WINTEST)
+
+test: $(TEST) $(HIDTEST) wintest
 	$(TEST)
 	$(HIDTEST)
 
@@ -104,4 +118,4 @@ version:
 clean:
 	rm -rf build dist
 
-.PHONY: all plugins dist version clean sim test exetest
+.PHONY: all plugins dist version clean sim test wintest exetest

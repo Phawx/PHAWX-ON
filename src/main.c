@@ -78,31 +78,46 @@ static void tray_menu(int x, int y)
     }
 }
 
+/* "On" means that the task starts this very exe. */
 int app_autostart_get(void)
 {
-    if (autostart_state < 0) autostart_state = ph_run(L"schtasks.exe /query /tn \"PhawxON\"", 5000) == 0;
-    return autostart_state;
+    if (autostart_state < 0) autostart_state = task_state();
+    return autostart_state == TASK_ON || autostart_state == TASK_OLD;
 }
+
+#define EXTRACT_AGAIN L"Extract the zip again into Program Files"
 
 int app_autostart_set(int on)
 {
-    wchar_t exe[MAX_PATH], cmd[1024];
     on = on != 0;
     if (on == app_autostart_get()) return 0;
-    DWORD len = GetModuleFileNameW(NULL, exe, MAX_PATH);
-    if (!len || len >= MAX_PATH) return -1;
-    if (on && !ph_path_protected(exe)) {
-        ui_toast(L"Move Phawx ON to Program Files to enable autostart");
-        return -1;
-    }
-    if (on)
-        ph_swprintf(cmd, PH_ARRAY(cmd),
-                    L"schtasks.exe /create /f /tn \"PhawxON\" /sc onlogon /rl highest /delay 0000:05 /tr \"\\\"%s\\\" /tray\"", exe);
-    else
-        lstrcpyW(cmd, L"schtasks.exe /delete /f /tn \"PhawxON\"");
-    int r = ph_run(cmd, 10000);
+    if (on && !ph_exe_safe()) { ui_toast(EXTRACT_AGAIN); return -1; }
+    int r = task_set(on);
     autostart_state = -1;
-    return r == 0 ? 0 : -1;
+    return r;
+}
+
+/* Once per folder: a task from 1.5 or older gets the settings it needs on battery,
+   and one whose Phawx ON was renamed or moved follows it here. The folder's hash is
+   remembered, so other starts do not ask the Task Scheduler. */
+static void autostart_check(void)
+{
+    wchar_t exe[MAX_PATH];
+    unsigned h = 2166136261u;
+    DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
+    if (!n || n >= MAX_PATH) return;
+    for (DWORD i = 0; i < n; i++) h = (h ^ exe[i]) * 16777619u;
+    int seen = (int)(h >> 1 | 1);
+    if (cfg_get_int("global", "app.task", 0) == seen) return;
+    int st = autostart_state = task_state();
+    if (st < 0) return;
+    if (st == TASK_OLD || st == TASK_MOVED) {
+        /* tried again at the next start, by then perhaps from a safe folder */
+        if (!ph_exe_safe() || task_set(1)) return;
+        autostart_state = TASK_ON;
+        ph_log("autostart: task repaired");
+    }
+    cfg_set_int("global", "app.task", seen);
 }
 
 /* Settings are saved into the active game profile for CF_PROFILE controls, and into
@@ -324,6 +339,13 @@ static int act_logs(ph_ctl *c, int32_t v)
 
 static int set_autostart(ph_ctl *c, int32_t v) { (void)c; return app_autostart_set(v) == 0 ? 0 : -1; }
 static int get_autostart(ph_ctl *c, int32_t *o) { (void)c; *o = app_autostart_get(); return 0; }
+static int sub_autostart(const ph_ctl *c, wchar_t *b, int n)
+{
+    (void)c;
+    if (!ph_exe_safe()) { lstrcpynW(b, EXTRACT_AGAIN, n); return TONE_BAD; }
+    lstrcpynW(b, autostart_state == TASK_OTHER ? L"Now starts a copy in another folder" : L"Hidden in the tray when you sign in", n);
+    return TONE_DIM;
+}
 static int act_combo(ph_ctl *c, int32_t v) { (void)c; (void)v; input_capture_combo(); ui_toast(L"Hold the new button combo..."); return 0; }
 static int set_adv(ph_ctl *c, int32_t v) { (void)c; advanced = v; ui_refresh(); return 0; }
 static int set_uiscale(ph_ctl *c, int32_t v) { (void)c; ui_set_scale(v); return 0; }
@@ -373,7 +395,7 @@ static void fmt_ver(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 static ph_ctl app_ctls[] = {
     { .key = NULL, .label = L"Menu", .type = CT_HEADER, .page = PG_SETTINGS, .order = 0 },
     { .key = "app.combo", .label = L"Open menu combo", .type = CT_ACTION, .page = PG_SETTINGS, .set = act_combo, .fmt = fmt_combo, .flags = CF_NOSAVE, .order = 1 },
-    { .key = "app.autostart", .label = L"Start with Windows", .type = CT_TOGGLE, .page = PG_SETTINGS, .set = set_autostart, .get = get_autostart, .flags = CF_NOSAVE, .order = 2 },
+    { .key = "app.autostart", .label = L"Start with Windows", .type = CT_TOGGLE, .page = PG_SETTINGS, .set = set_autostart, .get = get_autostart, .sub = sub_autostart, .flags = CF_NOSAVE, .order = 2 },
     { .key = "app.advanced", .label = L"Show advanced options", .type = CT_TOGGLE, .page = PG_SETTINGS, .set = set_adv, .order = 3 },
     { .key = "app.stepkeys", .label = L"TDP and GPU hotkeys", .type = CT_TOGGLE, .page = PG_SETTINGS, .def = 1,
       .set = set_stepkeys, .sub = sub_stepkeys, .order = 5 },
@@ -571,6 +593,13 @@ void cfg_mark_dirty(void)
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
 {
     (void)prev; (void)show;
+    /* elevated: DLLs loaded by name come from System32 only, never the current directory
+       or PATH (users can write to parts of PATH). The exe's own folder, which plugins may
+       use, is added when only administrators can write there. */
+    SetDllDirectoryW(L"");
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    LoadLibraryExW(L"powrprof.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);   /* needed at once and always */
+    if (ph_exe_safe()) SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     g_inst = hi;
     int restart = cmd && wcsstr(cmd, L"/restart") != NULL;
     HANDLE mtx = CreateMutexW(NULL, TRUE, L"Local\\PhawxON.single");
@@ -586,10 +615,6 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
             return 0;
         }
     }
-    /* elevated: DLLs loaded by name come from the exe folder and System32 only,
-       never the current directory or PATH (users can write to parts of PATH) */
-    SetDllDirectoryW(L"");
-    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     restore_done = CreateEventW(NULL, TRUE, FALSE, NULL);
     SetUnhandledExceptionFilter(crash_filter);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -658,6 +683,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     if (restart) ui_show_page(PG_PLUGINS);
     else if (cmd && !wcsstr(cmd, L"/tray") && !cfg_get_int("global", "app.silent", 0)) ui_show(1);
     app_tray_update();
+    if (!ph_exe_safe()) ui_toast(L"Unsafe folder. " EXTRACT_AGAIN);
+    autostart_check();
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 
     MSG msg;

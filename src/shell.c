@@ -6,6 +6,8 @@
 #include <shobjidl.h>
 #include <shlguid.h>
 #include <shlobj.h>
+#include <sddl.h>
+#include <taskschd.h>
 #undef ShellExecute   /* the ANSI/Unicode macro would rename IShellDispatch2's method */
 
 /* Phawx ON runs elevated, and ShellExecute from here would start the browser (and
@@ -108,3 +110,153 @@ int ph_open_url(const wchar_t *target)
     CloseHandle(t);
     return 0;
 }
+
+/* ---------- "Start with Windows" ----------
+   A task made by schtasks.exe gets the Task Scheduler's defaults: not started on
+   battery, closed when the charger is pulled and after 72 hours. schtasks can only
+   change those through an XML file, so the task is registered over COM instead. */
+
+static const GUID clsid_tasks = { 0x0f87369f, 0xa4e5, 0x4cfc, { 0xbd, 0x3e, 0x73, 0xe6, 0x15, 0x45, 0x72, 0xdd } };
+static const GUID iid_tasks = { 0x2faba4c7, 0x4da9, 0x4013, { 0x96, 0x97, 0x20, 0xcc, 0x3f, 0xd4, 0x0f, 0x85 } };
+
+static const wchar_t *const run_always[] = {
+    L"<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+    L"<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+    L"<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+};
+
+#define PH_TASK L"PhawxON"
+
+static ITaskFolder *task_root(void)
+{
+    ITaskService *ts = NULL;
+    ITaskFolder *f = NULL;
+    VARIANT none;
+    VariantInit(&none);
+    if (FAILED(CoCreateInstance(&clsid_tasks, NULL, CLSCTX_INPROC_SERVER, &iid_tasks, (void **)&ts)) || !ts) return NULL;
+    BSTR root = SysAllocString(L"\\");
+    if (!root || FAILED(ITaskService_Connect(ts, none, none, none, none)) || FAILED(ITaskService_GetFolder(ts, root, &f)))
+        f = NULL;
+    SysFreeString(root);
+    ITaskService_Release(ts);
+    return f;
+}
+
+/* a path as XML text; in a path only & needs it */
+static void xml_path(const wchar_t *s, wchar_t *out, int n)
+{
+    int k = 0;
+    for (; *s && k < n - 6; s++) {
+        out[k++] = *s;
+        if (*s == L'&') { lstrcpyW(out + k, L"amp;"); k += 4; }
+    }
+    out[k] = 0;
+}
+
+/* the program a task's XML starts, without quotes, as XML text */
+static int task_exe(const wchar_t *xml, wchar_t *out, int n)
+{
+    const wchar_t *s = wcsstr(xml, L"<Command>"), *e = s ? wcsstr(s, L"</Command>") : NULL;
+    if (!e) return -1;
+    s += 9;
+    if (*s == L'"') s++;
+    if (e > s && e[-1] == L'"') e--;
+    lstrcpynW(out, s, e - s + 1 < n ? (int)(e - s) + 1 : n);
+    return 0;
+}
+
+static int task_read(ITaskFolder *f, const wchar_t *exe)
+{
+    IRegisteredTask *t = NULL;
+    BSTR name = SysAllocString(PH_TASK), xml = NULL;
+    wchar_t cmd[MAX_PATH + 32], me[MAX_PATH + 32];
+    VARIANT_BOOL en = VARIANT_FALSE;
+    int st = -1;
+    HRESULT hr = name ? ITaskFolder_GetTask(f, name, &t) : E_OUTOFMEMORY;
+    SysFreeString(name);
+    if (FAILED(hr) || !t) return hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ? TASK_NONE : -1;
+    if (SUCCEEDED(IRegisteredTask_get_Xml(t, &xml)) && xml && SUCCEEDED(IRegisteredTask_get_Enabled(t, &en))) {
+        xml_path(exe, me, PH_ARRAY(me));
+        if (!en || task_exe(xml, cmd, PH_ARRAY(cmd))) {
+            st = TASK_NONE;                 /* switched off in the Task Scheduler, or not ours: left as it is */
+        } else if (lstrcmpiW(cmd, me)) {
+            st = GetFileAttributesW(cmd) == INVALID_FILE_ATTRIBUTES && !wcschr(cmd, L'&') ? TASK_MOVED : TASK_OTHER;
+        } else {
+            st = TASK_ON;
+            for (int i = 0; i < PH_ARRAY(run_always); i++)
+                if (!wcsstr(xml, run_always[i])) st = TASK_OLD;
+        }
+    }
+    SysFreeString(xml);
+    IRegisteredTask_Release(t);
+    return st;
+}
+
+static wchar_t *user_sid(void)
+{
+    HANDLE tok;
+    wchar_t *s = NULL;
+    union { TOKEN_USER u; BYTE b[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]; } tu;
+    DWORD n;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return NULL;
+    if (!GetTokenInformation(tok, TokenUser, &tu, sizeof tu, &n) || !ConvertSidToStringSidW(tu.u.User.Sid, &s)) s = NULL;
+    CloseHandle(tok);
+    return s;
+}
+
+static int task_write(ITaskFolder *f, const wchar_t *exe)
+{
+    wchar_t cmd[MAX_PATH + 32], x[1600], *sid = user_sid();
+    IRegisteredTask *t = NULL;
+    VARIANT none;
+    VariantInit(&none);
+    if (!sid) return -1;
+    xml_path(exe, cmd, PH_ARRAY(cmd));
+    /* five seconds after this user signs in, with the full administrator token */
+    ph_swprintf(x, PH_ARRAY(x),
+        L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">"
+        L"<Triggers><LogonTrigger><UserId>%s</UserId><Delay>PT5S</Delay></LogonTrigger></Triggers>"
+        L"<Principals><Principal id=\"Author\"><UserId>%s</UserId><LogonType>InteractiveToken</LogonType>"
+        L"<RunLevel>HighestAvailable</RunLevel></Principal></Principals>"
+        L"<Settings>%s%s%s</Settings>"
+        L"<Actions Context=\"Author\"><Exec><Command>\"%s\"</Command><Arguments>/tray</Arguments></Exec></Actions></Task>",
+        sid, sid, run_always[0], run_always[1], run_always[2], cmd);
+    LocalFree(sid);
+    BSTR name = SysAllocString(PH_TASK), xml = SysAllocString(x);
+    HRESULT hr = name && xml ? ITaskFolder_RegisterTask(f, name, xml, TASK_CREATE_OR_UPDATE, none, none,
+                                                        TASK_LOGON_INTERACTIVE_TOKEN, none, &t) : E_OUTOFMEMORY;
+    if (t) IRegisteredTask_Release(t);
+    SysFreeString(name);
+    SysFreeString(xml);
+    if (FAILED(hr)) ph_log("task: not registered (%lx)", hr);
+    return FAILED(hr) ? -1 : 0;
+}
+
+static int task_delete(ITaskFolder *f)
+{
+    BSTR name = SysAllocString(PH_TASK);
+    HRESULT hr = name ? ITaskFolder_DeleteTask(f, name, 0) : E_OUTOFMEMORY;
+    SysFreeString(name);
+    return SUCCEEDED(hr) || hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ? 0 : -1;
+}
+
+enum { T_READ, T_WRITE, T_DELETE };
+
+static int task_do(int what)
+{
+    wchar_t exe[MAX_PATH];
+    DWORD len = GetModuleFileNameW(NULL, exe, MAX_PATH);
+    int r = -1;
+    if (!len || len >= MAX_PATH) return -1;
+    HRESULT co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    ITaskFolder *f = task_root();
+    if (f) {
+        r = what == T_READ ? task_read(f, exe) : what == T_WRITE ? task_write(f, exe) : task_delete(f);
+        ITaskFolder_Release(f);
+    }
+    if (SUCCEEDED(co)) CoUninitialize();
+    return r;
+}
+
+int task_state(void) { return task_do(T_READ); }
+int task_set(int on) { return task_do(on ? T_WRITE : T_DELETE); }

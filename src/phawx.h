@@ -400,13 +400,19 @@ int  app_autostart_get(void);
 int  app_autostart_set(int on);
 int  ph_advanced(void);
 
+/* ---------- the "Start with Windows" task (shell.c) ---------- */
+/* TASK_OLD starts this exe, but not on battery (made by 1.5 or older); TASK_MOVED and
+   TASK_OTHER start another path, one that is gone and one that is there */
+enum { TASK_NONE, TASK_ON, TASK_OLD, TASK_MOVED, TASK_OTHER };
+int  task_state(void);                  /* TASK_*, -1 = Windows did not say */
+int  task_set(int on);                  /* make it, or replace what is there, for this exe; or delete it */
+
 /* ---------- utilities (util.c) ---------- */
 void  ph_log(const char *fmt, ...);
 int   ph_snprintf(char *b, int n, const char *fmt, ...);
 int   ph_swprintf(wchar_t *b, int n, const wchar_t *fmt, ...);
 uint64_t ph_ms(void);
 double   ph_qpc_ms(void);
-int   ph_run(const wchar_t *cmdline, int wait_ms);   /* hidden process, returns exit code or -1 */
 int   reg_get_dword(HKEY root, const wchar_t *path, const wchar_t *name, DWORD *v);
 int   reg_set_dword(HKEY root, const wchar_t *path, const wchar_t *name, DWORD v);
 int   reg_del_value(HKEY root, const wchar_t *path, const wchar_t *name);
@@ -415,7 +421,9 @@ int   reg_set_str(HKEY root, const wchar_t *path, const wchar_t *name, const wch
 int   reg_set_bin(HKEY root, const wchar_t *path, const wchar_t *name, const void *d, DWORD n);
 int   gpu_class_keys(const wchar_t *ven, wchar_t keys[][128], int max);  /* display class driver keys for PCI\VEN_xxxx */
 int   ph_exe_dir(wchar_t *out, int n);                  /* folder of PhawxON.exe, no trailing slash */
-int   ph_path_protected(const wchar_t *path);           /* inside Program Files (admin-only writes) */
+int   ph_path_protected(const wchar_t *path);           /* inside Program Files, by its name alone */
+int   ph_path_safe(const wchar_t *path);                /* ... and only administrators can change it */
+int   ph_exe_safe(void);                                /* ph_path_safe of PhawxON.exe, asked once */
 int   ph_file_version(const wchar_t *path, int ver[3], wchar_t *desc, int ndesc); /* product version + FileDescription */
 int   ph_file_string(const wchar_t *path, const wchar_t *name, wchar_t *out, int n); /* a StringFileInfo value */
 int   ph_program_files(wchar_t *out, int n);            /* the real Program Files, not %ProgramFiles% */

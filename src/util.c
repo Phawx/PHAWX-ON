@@ -5,6 +5,41 @@
 #include <winver.h>
 #include <objbase.h>
 #include <shlobj.h>
+#include <powrprof.h>
+#include <aclapi.h>
+
+/* ---------- system DLLs loaded at run time ----------
+   Windows resolves the import table before any of our code runs and looks in the
+   exe's own folder first, except for its "known DLLs". powrprof and version are not
+   among those, so a stray file next to the exe would run as administrator. These
+   stand in for the imports (the link leaves both libraries out) and load from
+   System32 only. A function added to the list needs a line here. */
+static void *sys_fn(const wchar_t *dll, const char *name)
+{
+    HMODULE m = LoadLibraryExW(dll, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    return m ? (void *)GetProcAddress(m, name) : NULL;
+}
+
+#define SYSFN(dll, ret, fail, name, params, args)               \
+    ret WINAPI name params                                      \
+    {                                                           \
+        static ret (WINAPI *f) params;                          \
+        if (!f) f = (ret (WINAPI *) params)sys_fn(dll, #name);  \
+        return f ? f args : fail;                               \
+    }
+#define PW L"powrprof.dll"
+#define NOFN ERROR_PROC_NOT_FOUND
+typedef const GUID *cguid;
+SYSFN(PW, BOOLEAN, FALSE, GetPwrCapabilities, (PSYSTEM_POWER_CAPABILITIES c), (c))
+SYSFN(PW, DWORD, NOFN, PowerGetActiveScheme, (HKEY r, GUID **s), (r, s))
+SYSFN(PW, DWORD, NOFN, PowerSetActiveScheme, (HKEY r, cguid s), (r, s))
+SYSFN(PW, DWORD, NOFN, PowerReadACValueIndex, (HKEY r, cguid s, cguid u, cguid g, LPDWORD v), (r, s, u, g, v))
+SYSFN(PW, DWORD, NOFN, PowerReadDCValueIndex, (HKEY r, cguid s, cguid u, cguid g, LPDWORD v), (r, s, u, g, v))
+SYSFN(PW, DWORD, NOFN, PowerWriteACValueIndex, (HKEY r, cguid s, cguid u, cguid g, DWORD v), (r, s, u, g, v))
+SYSFN(PW, DWORD, NOFN, PowerWriteDCValueIndex, (HKEY r, cguid s, cguid u, cguid g, DWORD v), (r, s, u, g, v))
+SYSFN(L"version.dll", DWORD, 0, GetFileVersionInfoSizeW, (LPCWSTR p, LPDWORD h), (p, h))
+SYSFN(L"version.dll", WINBOOL, FALSE, GetFileVersionInfoW, (LPCWSTR p, DWORD h, DWORD n, LPVOID d), (p, h, n, d))
+SYSFN(L"version.dll", WINBOOL, FALSE, VerQueryValueW, (LPCVOID b, LPCWSTR q, LPVOID *v, PUINT n), (b, q, v, n))
 
 static HANDLE heap;
 
@@ -79,37 +114,6 @@ double ph_qpc_ms(void)
     }
     QueryPerformanceCounter(&t);
     return (double)t.QuadPart * inv;
-}
-
-int ph_run(const wchar_t *cmdline, int wait_ms)
-{
-    STARTUPINFOW si = { sizeof si };
-    PROCESS_INFORMATION pi;
-    wchar_t buf[2048], app[MAX_PATH], *ap = NULL;
-    lstrcpynW(buf, cmdline, PH_ARRAY(buf));
-    /* bare program names resolve to System32 only, never the exe or current directory */
-    int n = 0;
-    while (buf[n] && buf[n] != L' ' && buf[n] != L'"') n++;
-    if (n && buf[n] != L'"' && !wmemchr(buf, L'\\', n) && !wmemchr(buf, L'/', n) && !wmemchr(buf, L':', n)) {
-        UINT sl = GetSystemDirectoryW(app, MAX_PATH);
-        if (!sl || sl + n + 2 > MAX_PATH) return -1;
-        app[sl] = L'\\';
-        wmemcpy(app + sl + 1, buf, n);
-        app[sl + 1 + n] = 0;
-        ap = app;
-    }
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    if (!CreateProcessW(ap, buf, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) return -1;
-    DWORD code = 0;
-    if (wait_ms) {
-        if (WaitForSingleObject(pi.hProcess, wait_ms < 0 ? INFINITE : (DWORD)wait_ms) != WAIT_OBJECT_0 ||
-            !GetExitCodeProcess(pi.hProcess, &code))
-            code = (DWORD)-1;
-    }
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return (int)code;
 }
 
 int reg_get_dword(HKEY root, const wchar_t *path, const wchar_t *name, DWORD *v)
@@ -215,22 +219,111 @@ int ph_program_files(wchar_t *out, int n)
     return out[0] ? 0 : -1;
 }
 
-/* Under Program Files, where only administrators can write. Anything that runs
-   elevated from a folder must live there (autostart task, plugins). */
-int ph_path_protected(const wchar_t *path)
+/* length of the Program Files folder that path is in, 0 = in neither */
+static int in_program_files(const wchar_t *path)
 {
     for (int i = 0; i < PH_ARRAY(folder_ids); i++) {
         PWSTR pf = NULL;
         int hit = 0;
         if (SUCCEEDED(SHGetKnownFolderPath(&folder_ids[i], 0, NULL, &pf)) && pf) {
             int n = lstrlenW(pf);
-            hit = n > 2 && !_wcsnicmp(path, pf, (size_t)n) && path[n] == L'\\';
+            hit = n > 2 && !_wcsnicmp(path, pf, (size_t)n) && path[n] == L'\\' ? n : 0;
         }
         CoTaskMemFree(pf);
-        if (hit) return 1;
+        if (hit) return hit;
     }
     return 0;
 }
+
+/* Administrators, SYSTEM or TrustedInstaller; with placeholders also CREATOR OWNER and
+   OWNER RIGHTS, which give a right to nobody but the (checked) owner */
+static int sid_trusted(PSID sid, int placeholders)
+{
+    static const struct { BYTE auth, n; DWORD sub[6]; } ok[] = {
+        { 5, 2, { 32, 544 } },
+        { 5, 1, { 18 } },
+        { 5, 6, { 80, 956008885, 3418522649u, 1831038044, 1853292631, 2271478464u } },
+        { 3, 1, { 0 } },
+        { 3, 1, { 4 } },
+    };
+    if (!sid || !IsValidSid(sid)) return 0;
+    const SID *s = sid;
+    for (int i = 0; i < (placeholders ? PH_ARRAY(ok) : 3); i++)
+        if (s->IdentifierAuthority.Value[5] == ok[i].auth && !memcmp(s->IdentifierAuthority.Value, "\0\0\0\0", 5) &&
+            s->SubAuthorityCount == ok[i].n && !memcmp(s->SubAuthority, ok[i].sub, ok[i].n * sizeof(DWORD)))
+            return 1;
+    return 0;
+}
+
+#define CAN_CHANGE (FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD | \
+                    DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL)
+
+/* Nobody but administrators and Windows can change what this owner and DACL protect.
+   An owner can always rewrite the DACL, so a user who owns the file fails however
+   strict the DACL looks: that is what a folder moved out of Downloads is like. */
+static int acl_safe(PSID owner, PACL acl)
+{
+    if (!sid_trusted(owner, 0) || !acl) return 0;     /* no DACL: everyone may do everything */
+    for (DWORD i = 0; i < acl->AceCount; i++) {
+        ACE_HEADER *h;
+        if (!GetAce(acl, i, (void **)&h)) return 0;
+        if (h->AceFlags & INHERIT_ONLY_ACE) continue;  /* only for files made in it later */
+        if (h->AceType == ACCESS_DENIED_ACE_TYPE) continue;
+        ACCESS_ALLOWED_ACE *a = (ACCESS_ALLOWED_ACE *)h;
+        if (h->AceType != ACCESS_ALLOWED_ACE_TYPE && h->AceType != ACCESS_ALLOWED_CALLBACK_ACE_TYPE) return 0;
+        if ((a->Mask & CAN_CHANGE) && !sid_trusted(&a->SidStart, 1)) return 0;
+    }
+    return 1;
+}
+
+static int node_safe(wchar_t *path)
+{
+    PSID owner = NULL;
+    PACL acl = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    /* a link, whose target may be anywhere */
+    DWORD a = GetFileAttributesW(path);
+    if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_REPARSE_POINT)) return 0;
+    if (GetNamedSecurityInfoW(path, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                              &owner, NULL, &acl, NULL, &sd))
+        return 0;
+    int ok = acl_safe(owner, acl);
+    LocalFree(sd);
+    return ok;
+}
+
+/* Under Program Files, and it and every folder on the way can be changed by
+   administrators only. Anything that runs elevated without a prompt must pass
+   (autostart task, plugins). From the top down: a folder that passed keeps the names
+   in it from being swapped afterwards. */
+int ph_path_safe(const wchar_t *path)
+{
+    wchar_t p[MAX_PATH];
+    int n = in_program_files(path);
+    if (!n || lstrlenW(path) >= MAX_PATH) return 0;
+    lstrcpynW(p, path, MAX_PATH);
+    for (int i = n + 1;; i++) {
+        wchar_t c = p[i];
+        if (c && c != L'\\') continue;
+        p[i] = 0;
+        if (!node_safe(p)) { ph_log("not safe, others can change it: %ls", p); return 0; }
+        if (!c) return 1;
+        p[i] = c;
+    }
+}
+
+int ph_exe_safe(void)
+{
+    static int safe = -1;
+    wchar_t p[MAX_PATH];
+    if (safe < 0) {
+        DWORD n = GetModuleFileNameW(NULL, p, MAX_PATH);
+        safe = n && n < MAX_PATH && ph_path_safe(p);
+    }
+    return safe;
+}
+
+int ph_path_protected(const wchar_t *path) { return in_program_files(path) != 0; }
 
 /* Reads the version resource without running any code from the file. */
 static BYTE *ver_load(const wchar_t *path)
