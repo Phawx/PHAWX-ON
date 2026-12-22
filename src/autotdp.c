@@ -572,8 +572,11 @@ static int kn_target(const knob *k, uint64_t now)
 {
     int d = kn_dir(k), v = k->cur + d * k->step * (1 << PH_CLAMP(k->miss, 0, 2));
     if (d < 0 ? v < k->limit : v > k->limit) v = k->limit;
-    while (v != k->cur && kn_bad(k, v, now)) v -= d * k->step;
-    return v;
+    while (d < 0 ? v < k->cur : v > k->cur) {
+        if (!kn_bad(k, v, now)) return v;
+        v -= d * k->step;
+    }
+    return k->cur;
 }
 
 static int kn_home(void)
@@ -1499,7 +1502,7 @@ static DWORD WINAPI worker(LPVOID p)
             if (!handled && !stuck) {
                 if (back) { jump_t = now; good = 0.0f; }
                 /* the GPU's memory goes through the uncore too */
-                if (tr.kind == TK_NONE && bn == 2 && (d >= big || gpu_top)) kn_back1(KN_UNC, 1, now);
+                if (tr.kind == TK_NONE && (bn == 2 ? d >= big || gpu_top : bn == 1 && cpu_top)) kn_back1(KN_UNC, 1, now);
                 if (tr.kind == TK_NONE && !kn_home() && (bn != 2 || (gpu_top && cpu_top)))
                     kn_back(d >= big || (gpu_top && cpu_top), now);
                 float fac = 1.0f + d * 0.6f * (float)ra;

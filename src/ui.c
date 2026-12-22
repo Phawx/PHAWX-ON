@@ -535,6 +535,14 @@ static void apply_val(ph_ctl *c, int32_t v, int confirmed)
     inval();
 }
 
+/* a change from outside the menu that needs its questions */
+void ui_change(ph_ctl *c, int32_t v)
+{
+    if (!hw || trial.c || conf) return;
+    ui_show(1);
+    apply_val(c, v, 0);
+}
+
 static void commit_pending(void)
 {
     if (!pend) return;

@@ -4,7 +4,7 @@ hib() { get_hw pw_$1_${PLAN}_9d7815a664 "$2"; }
 MM='HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management'
 echo "Windows' own values and ours"
 ini "[global]" "app.migrated=1" "power.hibernate=7200" "power.sleepnet=0" "power.waketimer=0" "power.aspm=2" "power.nvmeidle=50" "power.nowake=1" "app.hwinfo=1" "cpu.tdp=9000"
-start; is "hibernate, plugged in" "$(hib ac 0)" 7200; is "on battery" "$(hib dc 10800)" 7200
+wine reg add "HKCU\\Software\\HWiNFO64" /f >/dev/null 2>&1; start; is "hibernate, plugged in" "$(hib ac 0)" 7200; is "on battery" "$(hib dc 10800)" 7200
 is "network asleep" "$(get_hw pw_ac_${PLAN}_f15576e8d9 1)" 0; is "timers" "$(get_hw pw_ac_${PLAN}_bd3b718a6d 1)" 0; is "PCI Express" "$(get_hw pw_ac_${PLAN}_ee12f906f5 1)" 2
 is "keyboard" "$(get_hw wake_0 1)" 0; is "network card" "$(get_hw wake_1 1)" 0; is "one that never could" "$(get_hw wake_2 none)" none
 intel && is "TDP for HWiNFO" "$(reg_get 'HKCU\Software\HWiNFO64\Sensors\Custom\Phawx ON\Power0' Value)" 9.0

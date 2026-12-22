@@ -419,12 +419,8 @@ static void uv_find(igpu *g, int idx)
     p.Version = 1;
     if (g->integrated || !g->can_freq || !igcl.ocprops || !igcl.waiver || !igcl.getoff || !igcl.setoff) return;
     if (igcl.ocprops(g->dev, &p) != CTL_OK || !p.bSupported || !p.gpuFrequencyOffset.bSupported || !p.gpuFrequencyOffset.bRelative ||
-        p.gpuFrequencyOffset.units != CTL_UNITS_FREQUENCY_MHZ || p.gpuFrequencyOffset.max < 15 || igcl.getoff(g->dev, &g->off_orig) != CTL_OK)
+        p.gpuFrequencyOffset.units != CTL_UNITS_FREQUENCY_MHZ || p.gpuFrequencyOffset.max < 15 || g->uv_on || igcl.getoff(g->dev, &g->off_orig) != CTL_OK)
         return;
-    if (g->left.off_set) {
-        igcl.setoff(g->dev, g->left.off);
-        g->off_orig = g->left.off;
-    }
     int hi = (int)p.gpuFrequencyOffset.max;
     if (g->off_orig < 0 || g->off_orig >= hi) return;       /* the user's own tuning in another program */
     g->uv = (ph_uv){ .key = "arc.uv", .label = L"GPU undervolt", .unit = L"MHz", .step = 15, .put = uv_apply, .arg = idx, .page = PG_GPU,
@@ -571,6 +567,21 @@ static int load_syms(void)
     SYM(getoff, "ctlOverclockGpuFrequencyOffsetGet");
     SYM(setoff, "ctlOverclockGpuFrequencyOffsetSet");
     return igcl.init && igcl.close && igcl.enumdev && igcl.devprops;
+}
+
+/* an ended run's offset first: the highest clock moves with it */
+static void left_offset(igpu *g)
+{
+    double now = -1;
+    if (!g->left.off_set || !igcl.setoff || !igcl.getoff) return;
+    if (igcl.waiver) igcl.waiver(g->dev);           /* the user took it in the run that set the offset */
+    if (igcl.setoff(g->dev, g->left.off) == CTL_OK && igcl.getoff(g->dev, &now) == CTL_OK && now < g->left.off + 1 && now > g->left.off - 1) {
+        g->left.off_set = 0;
+        return;
+    }
+    ph_log("intel gpu: the offset of an ended run could not be taken back");
+    g->uv_on = 1;                                   /* still there: it stays noted, and the clock held */
+    g->off_orig = g->left.off;
 }
 
 /* for gpu/intel_display.c */
@@ -756,6 +767,7 @@ static int ig_init(void)
         if (!p.name[0] || !MultiByteToWideChar(CP_UTF8, 0, p.name, -1, g->name, PH_ARRAY(g->name)))
             lstrcpynW(g->name, integ ? L"Intel Graphics" : L"Intel Arc", PH_ARRAY(g->name));
         if (jr_get(JR_BOOT, jname(g), &g->left, sizeof g->left) != sizeof g->left) memset(&g->left, 0, sizeof g->left);
+        left_offset(g);
         find_freq(g);
         gpus[ngpu++] = g;
         if (integ) have_i = 1; else have_d = 1;
@@ -771,7 +783,7 @@ static int ig_init(void)
 static void ig_shutdown(void)
 {
     if (!api) { unload(); return; }
-    for (int i = 0; i < ngpu; i++) if (gpus[i]->uv_on) uv_put(&gpus[i]->uv, gpus[i]->uv.orig);
+    for (int i = 0; i < ngpu; i++) if (gpus[i]->uv_on && gpus[i]->uv.put) uv_put(&gpus[i]->uv, gpus[i]->uv.orig);
     ph_drop_power_reader(PWR_GPU, read_power);
     intel_display_shutdown();
     lk();

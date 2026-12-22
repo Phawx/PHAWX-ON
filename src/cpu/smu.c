@@ -140,6 +140,7 @@ static int wait_rsp(const mbox *m, uint32_t *r)
     }
 }
 
+/* 0 done, > 0 refused, -1 not sent, -2 sent but without an answer: the chip may have taken it */
 static int send(int w, uint32_t id, uint32_t a[6])
 {
     if (!mb) return -1;
@@ -150,7 +151,9 @@ static int send(int w, uint32_t id, uint32_t a[6])
     if (wait_rsp(m, &r) || smn_wr(m->rsp, 0)) goto out;
     for (int i = 0; i < 6; i++)
         if (smn_wr(m->arg + 4u * i, a[i])) goto out;
-    if (smn_wr(m->msg, id) || wait_rsp(m, &r)) goto out;
+    if (smn_wr(m->msg, id)) goto out;
+    rc = -2;
+    if (wait_rsp(m, &r)) goto out;
     if (r != RSP_OK) { rc = (int)r; goto out; }
     for (int i = 0; i < 6; i++)
         if (smn_rd(m->arg + 4u * i, &a[i])) goto out;
@@ -256,14 +259,31 @@ int smu_init(void)
     return 0;
 }
 
+/* AMD's own rating by model; a model that is not listed gets the lowest of its family, because
+   this clock is an order and not a limit */
 int smu_gfx_top(void)
 {
-    static const int16_t top[AF_COUNT] = {
-        [AF_RENOIR] = 2100, [AF_LUCIENNE] = 2000, [AF_CEZANNE] = 2100, [AF_VANGOGH] = 1600, [AF_REMBRANDT] = 2400,
-        [AF_MENDOCINO] = 1900, [AF_PHOENIX] = 2800, [AF_HAWKPOINT] = 2800, [AF_KRACKAN] = 3000, [AF_STRIX] = 2900,
-        [AF_STRIXHALO] = 2900
+    static const struct { const wchar_t *name; int16_t mhz; } m[] = {
+        { L"4980U", 1950 }, { L"4800U", 1750 }, { L"4900H", 1750 }, { L"4750U", 1600 }, { L"4700U", 1600 }, { L"4800H", 1600 },
+        { L"4600", 1500 }, { L"4680U", 1500 }, { L"4650U", 1500 }, { L"4500U", 1500 },
+        { L"5700U", 1900 }, { L"5500U", 1800 },
+        { L"5980H", 2100 }, { L"5900H", 2100 }, { L"5800", 2000 }, { L"5825", 2000 }, { L"5850U", 2000 }, { L"5875U", 2000 }, { L"7730U", 2000 },
+        { L"5600", 1800 }, { L"5625", 1800 }, { L"5650U", 1800 }, { L"5675U", 1800 }, { L"7530U", 1800 }, { L"7430U", 1800 },
+        { L"6980H", 2400 }, { L"6900H", 2400 }, { L"6800", 2200 }, { L"6850", 2200 }, { L"7735", 2200 }, { L"7736", 2200 }, { L"Z2 Go", 2200 },
+        { L"6600", 1900 }, { L"6650", 1900 }, { L"7535", 1900 },
+        { L"7940H", 2800 }, { L"8945H", 2800 }, { L"7840", 2700 }, { L"8840", 2700 }, { L"8845H", 2700 }, { L"Z1 Extreme", 2700 },
+        { L"7640", 2600 }, { L"8640", 2600 }, { L"8645H", 2600 }, { L"8745H", 2600 },
+        { L"AI 7 350", 3000 }, { L"AI 7 PRO 350", 3000 }, { L"AI 5 340", 2900 }, { L"AI 5 PRO 340", 2900 },
+        { L"MAX+ 395", 2900 },
     };
-    return fam >= 0 ? top[fam] : 0;
+    static const int16_t least[AF_COUNT] = {
+        [AF_RENOIR] = 1400, [AF_LUCIENNE] = 1500, [AF_CEZANNE] = 1600, [AF_VANGOGH] = 1600, [AF_REMBRANDT] = 1800,
+        [AF_MENDOCINO] = 1900, [AF_PHOENIX] = 2500, [AF_HAWKPOINT] = 2500, [AF_KRACKAN] = 2800, [AF_STRIX] = 2800,
+        [AF_STRIXHALO] = 2800
+    };
+    if (fam < 0 || !least[fam]) return 0;
+    for (int i = 0; i < PH_ARRAY(m); i++) if (m[i].mhz >= least[fam] && wcsstr(g_plat.cpu_name, m[i].name)) return m[i].mhz;
+    return least[fam];
 }
 
 int smu_family(void) { return fam; }
@@ -291,18 +311,20 @@ int smu_has(int s)
     return 0;
 }
 
+/* 0 done, 1 this chip has none, -1 refused or not sent, -2 not known */
 int smu_set(int s, uint32_t v)
 {
-    int tried = 0;
+    int tried = 0, lost = 0;
     if (!mb || fam == AF_UNKNOWN) return -1;
     for (int i = 0; i < PH_ARRAY(cmds); i++) {
         if (cmds[i].s != s || !(cmds[i].fams & B(fam)) || !mb_ok[cmds[i].mb] || dead[i]) continue;
         int rc = send1(cmds[i].mb, cmds[i].msg, v);
         if (rc == 0) return 0;
         if (rc == RSP_UNKNOWN) dead[i] = 1;
+        else if (rc == -2) lost = 1;
         else tried = 1;
     }
-    return tried ? -1 : 1;
+    return lost ? -2 : tried ? -1 : 1;
 }
 
 int smu_pm_refresh(void)

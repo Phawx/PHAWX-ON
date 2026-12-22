@@ -183,7 +183,17 @@ static void do_target(void)
     ui_toast(m);
 }
 
-static void do_rate(void) { next_of("display.refresh", L"Only one refresh rate here"); }
+/* through the menu, which asks "Keep this mode?" and goes back by itself without an answer */
+static void do_rate(void)
+{
+    ph_ctl *c = ph_ctl_find("display.refresh");
+    int n = 0;
+    int32_t v;
+    while (c && c->choices && c->choices[n]) n++;
+    if (n < 2 || (c->flags & CF_HIDDEN)) { ui_toast(L"Only one refresh rate here"); return; }
+    if (c->active || !c->get || c->get(c, &v)) v = c->val;
+    ui_change(c, (v + 1) % n);
+}
 static void do_mode(void) { next_of("power.mode", L"No power modes here"); }
 static void do_fan(void) { next_of("dev.fanmode", L"No fan control here"); }
 static void do_profiles(void) { next_of("app.profiles", L""); }
@@ -276,7 +286,7 @@ static void stop_waiting(void)
 void hotkeys_tick(void)
 {
     if (waiting < 0) return;
-    if (ph_ms() > wait_end || down(VK_ESCAPE)) { stop_waiting(); return; }
+    if (ph_ms() > wait_end || down(VK_ESCAPE) || !ui_visible()) { stop_waiting(); return; }
     int mod = (down(VK_CONTROL) ? MOD_CONTROL : 0) | (down(VK_MENU) ? MOD_ALT : 0) | (down(VK_SHIFT) ? MOD_SHIFT : 0) |
               (down(VK_LWIN) || down(VK_RWIN) ? MOD_WIN : 0);
     for (int vk = VK_BACK; vk < 0xFF; vk++) {
@@ -291,7 +301,11 @@ void hotkeys_tick(void)
         cfg_set_int("global", acts[i].key, k);
         cfg_mark_dirty();
         stop_waiting();
-        if (taken[i]) ui_toast(L"Another program has these keys");
+        if (taken[i]) { ui_toast(L"Another program has these keys"); return; }
+        wchar_t nm[64], m[128];
+        key_name(k, nm, PH_ARRAY(nm));
+        ph_swprintf(m, PH_ARRAY(m), L"%s: %s", acts[i].label, nm);
+        ui_toast(m);
         return;
     }
 }
@@ -334,7 +348,9 @@ void hotkeys_stop(void)
 /* ---------- HWiNFO ----------
    HWiNFO shows what it finds under this key as sensors of its own. */
 
-#define HWI_KEY L"Software\\HWiNFO64\\Sensors\\Custom\\Phawx ON"
+#define HWI_APP L"Software\\HWiNFO64"
+#define HWI_CUSTOM HWI_APP L"\\Sensors\\Custom"
+#define HWI_KEY HWI_CUSTOM L"\\Phawx ON"
 
 static void sensor(const wchar_t *sub, const wchar_t *name, int milli)
 {
@@ -343,6 +359,11 @@ static void sensor(const wchar_t *sub, const wchar_t *name, int milli)
     if (milli < 0) { RegDeleteKeyW(HKEY_CURRENT_USER, p); return; }
     ph_swprintf(v, PH_ARRAY(v), L"%d.%d", milli / 1000, milli / 100 % 10);
     HKEY k;
+    /* HWiNFO's own keys must stay the lasting kind, or it could keep nothing below them */
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, HWI_APP, 0, KEY_READ, &k)) return;
+    RegCloseKey(k);
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, HWI_CUSTOM, 0, NULL, 0, KEY_READ, NULL, &k, NULL)) return;
+    RegCloseKey(k);
     if (RegCreateKeyExW(HKEY_CURRENT_USER, p, 0, NULL, REG_OPTION_VOLATILE, KEY_SET_VALUE, NULL, &k, NULL)) return;
     RegSetValueExW(k, L"Name", 0, REG_SZ, (const BYTE *)name, (DWORD)((size_t)(lstrlenW(name) + 1) * sizeof *name));
     RegSetValueExW(k, L"Value", 0, REG_SZ, (const BYTE *)v, (DWORD)((size_t)(lstrlenW(v) + 1) * sizeof *v));
@@ -378,15 +399,15 @@ static int set_hwi(ph_ctl *c, int32_t on)
     return 0;
 }
 
-static ph_ctl hwi_row = { .key = "app.hwinfo", .label = L"Show limits in HWiNFO", .type = CT_TOGGLE, .page = PG_SETTINGS, .order = 18,
+static ph_ctl hwi_row = { .key = "app.hwinfo", .label = L"Show limits in HWiNFO", .type = CT_TOGGLE, .page = PG_SETTINGS, .order = 17,
                           .set = set_hwi };
 
 void hotkeys_register_ctls(void)
 {
     presets_register();
-    rows[0] = (ph_ctl){ .label = L"Hotkeys", .type = CT_HEADER, .page = PG_SETTINGS, .order = 6 };
+    rows[0] = (ph_ctl){ .label = L"Hotkeys", .type = CT_HEADER, .page = PG_SETTINGS, .order = 18 };
     for (int i = 0; i < NA; i++)
-        rows[1 + i] = (ph_ctl){ .key = acts[i].key, .label = acts[i].label, .type = CT_ACTION, .page = PG_SETTINGS, .order = 8,
+        rows[1 + i] = (ph_ctl){ .key = acts[i].key, .label = acts[i].label, .type = CT_ACTION, .page = PG_SETTINGS, .order = 19,
                                 .flags = CF_NOSAVE | CF_OPTIONAL | CF_NOPIN, .set = act_keys, .fmt = fmt_keys,
                                 .release = rel_keys, .arg = i };
     ph_register_ctls(rows, 1 + NA);

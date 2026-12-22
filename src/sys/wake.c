@@ -71,15 +71,19 @@ static int count(void)
     return n;
 }
 
+/* one that is unplugged now stays in the journal: a later run gives it back */
 static void give_back(void)
 {
-    if (!names[0]) return;
-    if (p_open(0)) {
-        for (wchar_t *p = names; *p; p += lstrlenW(p) + 1) p_state(p, ARM, NULL);
-        p_close();
+    if (!names[0] || !p_open(0)) return;
+    int at = 0;
+    for (wchar_t *p = names; *p; ) {
+        int n = lstrlenW(p) + 1;
+        if (p_state(p, ARM, NULL) != ERROR_SUCCESS) { memmove(names + at, p, (size_t)n * sizeof *p); at += n; }
+        p += n;
     }
-    names[0] = names[1] = 0;
-    journal(0);
+    names[at] = 0;
+    p_close();
+    journal(at);
 }
 
 static int set_nowake(ph_ctl *c, int32_t on)
@@ -113,6 +117,7 @@ static int sub_nowake(const ph_ctl *c, wchar_t *b, int n)
 static const GUID g_lid = { 0xba3e0f4d, 0xb817, 0x4094, { 0xa2, 0xd1, 0xd5, 0x63, 0x79, 0xe6, 0xa0, 0xf3 } };
 static const GUID g_screen = { 0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 } };
 static volatile LONG lid_open = 1, screen_on = 1, resleep;
+static volatile LONG alone;         /* awake, and nobody has shown up since */
 static HPOWERNOTIFY h_lid, h_screen;
 static PTP_TIMER timer;
 
@@ -123,12 +128,12 @@ static ULONG CALLBACK on_change(PVOID ctx, ULONG type, PVOID set)
     if (type != PBT_POWERSETTINGCHANGE || !s || s->DataLength < sizeof(DWORD)) return 0;
     DWORD v;
     memcpy(&v, s->Data, sizeof v);
-    if (IsEqualGUID(&s->PowerSetting, &g_lid)) InterlockedExchange(&lid_open, v != 0);
-    if (IsEqualGUID(&s->PowerSetting, &g_screen)) InterlockedExchange(&screen_on, v != 0);
+    if (IsEqualGUID(&s->PowerSetting, &g_lid)) { InterlockedExchange(&lid_open, v != 0); if (v) InterlockedExchange(&alone, 0); }
+    if (IsEqualGUID(&s->PowerSetting, &g_screen)) { InterlockedExchange(&screen_on, v != 0); if (v) InterlockedExchange(&alone, 0); }
     return 0;
 }
 
-static int in_a_bag(void) { return resleep && !lid_open && !screen_on && !platform_on_ac(); }
+static int in_a_bag(void) { return resleep && alone && !lid_open && !screen_on && !platform_on_ac(); }
 
 static VOID CALLBACK look(PTP_CALLBACK_INSTANCE i, PVOID ctx, PTP_TIMER t)
 {
@@ -159,9 +164,16 @@ static int set_resleep(ph_ctl *c, int32_t on)
     return 0;
 }
 
-static void wk_resume(void)
+/* PBT_APM*: Windows says "suspend" when somebody pressed a key or opened the lid, after "automatic" */
+void wake_event(int what)
 {
+    if (what != PBT_APMRESUMEAUTOMATIC) {
+        InterlockedExchange(&alone, 0);
+        if (timer) SetThreadpoolTimer(timer, NULL, 0, 0);
+        return;
+    }
     if (!resleep) return;
+    InterlockedExchange(&alone, 1);
     if (!timer) timer = CreateThreadpoolTimer(look, NULL, NULL);
     /* long enough to open the lid, plug in, or let Windows finish what it woke for */
     ULARGE_INTEGER u = { .QuadPart = (ULONGLONG)-(30ll * 10000000) };
@@ -215,4 +227,4 @@ static void wk_shutdown(void)
     if (p_open) give_back();
 }
 
-ph_backend bk_wake = { .id = "wake", .name = L"Waking from sleep", .kind = BK_SYS, .init = wk_init, .shutdown = wk_shutdown, .resume = wk_resume };
+ph_backend bk_wake = { .id = "wake", .name = L"Waking from sleep", .kind = BK_SYS, .init = wk_init, .shutdown = wk_shutdown };

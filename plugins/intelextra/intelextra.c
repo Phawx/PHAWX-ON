@@ -174,21 +174,34 @@ static void original(int i, uint64_t now)
 static CRITICAL_SECTION cs;
 static HANDLE th, stop;
 static volatile LONG lifting;
+static uint64_t ours;                               /* the last value written, 0 = none */
 
-/* never lower than the firmware's, never lower than the TDP in use */
+static int tdp_set(void)
+{
+    int32_t v;
+    int a = 0, b = 0;
+    if (H->ctl_get(SELF, "cpu.tdp", &v, &a)) a = 0;
+    if (H->ctl_get(SELF, "cpu.tdpboost", &v, &b)) b = 0;
+    return a || b;
+}
+
+/* never lower than the firmware's, never lower than the TDP the user has set */
 static int lift(void)
 {
     uint64_t m, now, to;
-    int r = 0;
+    int r = 0, on = tdp_set();
     if (H->msr_read(SELF, 0x610, -1, &m) || !PL(m) || !PL2(m)) return -1;
     EnterCriticalSection(&cs);
     now = LIMIT;
+    /* the firmware has written another one since, on battery for example: that is what goes back */
+    if (now != ours && now != orig[V_LIMIT] && !LOCKED(now) && PL(now)) orig[V_LIMIT] = now;
     to = orig[V_LIMIT];
+    if (!on) m = 0;
     if (PL(to) < PL(m)) to = (to & ~0x7FFFull) | PL(m);
     if (PL2(to) < PL2(m)) to = (to & ~(0x7FFFull << 32)) | (uint64_t)PL2(m) << 32;
     if (lifting && now != to) {
         if (LOCKED(now)) r = -1;
-        else { LIMIT = to; if (LIMIT != to) r = -1; }
+        else { ours = to; LIMIT = to; if (LIMIT != to) r = -1; }
     }
     LeaveCriticalSection(&cs);
     return r;
@@ -207,7 +220,9 @@ static int limit_back(void)
     EnterCriticalSection(&cs);
     InterlockedExchange(&lifting, 0);
     int r = 0;
-    if (changed[V_LIMIT]) { LIMIT = orig[V_LIMIT]; r = LIMIT == orig[V_LIMIT] ? 0 : -1; }
+    /* what is there now is the firmware's own if it is not what was written here */
+    if (changed[V_LIMIT] && ours && LIMIT != ours) { ours = 0; LeaveCriticalSection(&cs); return 0; }
+    if (changed[V_LIMIT]) { ours = 0; LIMIT = orig[V_LIMIT]; r = LIMIT == orig[V_LIMIT] ? 0 : -1; }
     LeaveCriticalSection(&cs);
     return r;
 }

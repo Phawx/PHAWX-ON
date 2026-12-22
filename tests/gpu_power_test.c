@@ -124,6 +124,7 @@ void wp_release(ph_ctl *c) { (void)c; }
 const GUID GUID_SUB_IGFX_;
 int jr_get(int boot, const wchar_t *name, void *d, DWORD n) { (void)boot; (void)name; (void)d; (void)n; return 0; }
 void jr_put(int boot, const wchar_t *name, const void *d, DWORD n) { (void)boot; (void)name; (void)d; (void)n; }
+void jr_flush(void) {}
 int rv_set(const ph_rv *r, DWORD v) { (void)r; (void)v; return -1; }
 int rv_back(const ph_rv *r, DWORD *was) { (void)r; (void)was; return 0; }
 int ph_restoring(void) { return 0; }

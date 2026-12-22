@@ -37,7 +37,9 @@ static uint64_t cut(uint64_t v, int r)
     return v;
 }
 
-static int put(int i, uint64_t v)
+static CRITICAL_SECTION rcs;                    /* wrote, regs and the journal: AutoTDP's worker and the main thread */
+
+static int put_locked(int i, uint64_t v)
 {
     uint64_t back;
     int was = wrote;
@@ -50,7 +52,7 @@ static int put(int i, uint64_t v)
     if (drv_wrmsr(msr_of[i], v) || drv_rdmsr(msr_of[i], &back) || back != v) {
         drv_wrmsr(msr_of[i], old);
         regs[i].now = old;
-        wrote = was;
+        if (!(was & (1 << i))) wrote &= ~(1 << i);
         journal();
         return -1;
     }
@@ -59,6 +61,14 @@ static int put(int i, uint64_t v)
         journal();
     }
     return 0;
+}
+
+static int put(int i, uint64_t v)
+{
+    ph_lock(&rcs);
+    int r = put_locked(i, v);
+    LeaveCriticalSection(&rcs);
+    return r;
 }
 
 /* ---------- turbo limits ---------- */
@@ -145,17 +155,19 @@ static ph_clk unc_clk = { .name = L"Uncore", .step_mhz = 100, .set_max = unc_max
 
 /* ---------- voltage offsets: the overclocking mailbox ----------
    Bit 63 starts a command, 42:40 pick the plane, 39:32 the command (0x10 read, 0x11 write),
-   31:21 hold the offset in 1/1.024 mV, signed. A chip with undervolt protection answers with
+   31:21 hold the offset in 1/1.024 mV, signed. The bits below (a fixed voltage, a ratio) are the
+   firmware's and stay as they are. A chip with undervolt protection answers with
    the old offset. */
 
 enum { PL_CORE = 1 << 0, PL_GT = 1 << 1, PL_CACHE = 1 << 2, PL_SA = 1 << 3, PL_ALL = 5 };
 
 typedef struct { int32_t orig[PL_ALL]; uint32_t mask; } volts;
+static uint32_t rest[PL_ALL];                   /* bits 20:0 as read */
 static volts vj;                                /* raw 11-bit offsets from before the first write */
 
 static int mbox(int plane, int wr, int32_t raw, int32_t *out)
 {
-    uint64_t v = 1ull << 63 | (uint64_t)plane << 40 | (uint64_t)(wr ? 0x11 : 0x10) << 32 | ((uint64_t)((uint32_t)raw & 0x7FF) << 21);
+    uint64_t v = 1ull << 63 | (uint64_t)plane << 40 | (uint64_t)(wr ? 0x11 : 0x10) << 32 | (wr ? (uint64_t)((uint32_t)raw & 0x7FF) << 21 | rest[plane] : 0);
     if (drv_wrmsr(MSR_OC_MAILBOX, v)) return -1;
     for (int i = 0;; i++) {
         if (drv_rdmsr(MSR_OC_MAILBOX, &v)) return -1;
@@ -165,6 +177,7 @@ static int mbox(int plane, int wr, int32_t raw, int32_t *out)
     }
     if (wr) return 0;
     if ((v >> 32) & 0xFF) return -1;            /* this plane does not answer */
+    rest[plane] = (uint32_t)v & 0x1FFFFF;
     int32_t r = (int32_t)(v >> 21) & 0x7FF;
     *out = r & 0x400 ? r - 0x800 : r;
     return 0;
@@ -173,6 +186,7 @@ static int mbox(int plane, int wr, int32_t raw, int32_t *out)
 static int plane_put(int plane, int32_t raw)
 {
     int32_t b;
+    if (mbox(plane, 0, 0, &b)) return -1;       /* what is below the offset now */
     return mbox(plane, 1, raw, NULL) || mbox(plane, 0, 0, &b) || b != raw ? -1 : 0;
 }
 
@@ -190,9 +204,9 @@ static int uv_apply(ph_uv *u, int v)
     for (int p = 0; p < PL_ALL && !r; p++)
         if (u->arg & (1 << p)) r = plane_put(p, v == u->orig ? vj.orig[p] : to_raw(v));
     if (r && v != u->orig) {                    /* not half of it */
-        for (int p = 0; p < PL_ALL; p++) if (u->arg & (1 << p)) plane_put(p, u->now == u->orig ? vj.orig[p] : to_raw(u->now));
-        vj.mask = m;
-        vjournal();
+        int bad = 0;
+        for (int p = 0; p < PL_ALL; p++) if (u->arg & (1 << p)) bad |= plane_put(p, u->now == u->orig ? vj.orig[p] : to_raw(u->now));
+        if (!bad) { vj.mask = m; vjournal(); }
         return -1;
     }
     if (!r && v == u->orig) { vj.mask &= ~(uint32_t)u->arg; vjournal(); }
@@ -268,6 +282,7 @@ static int it_init(void)
     reg j[R_N];
     if (!drv_ok()) return 0;
     InitializeCriticalSection(&cs);
+    InitializeCriticalSection(&rcs);
     int left = jr_get(JR_BOOT, L"IntelClocks", j, sizeof j) == sizeof j;
     for (int i = 0; i < R_N; i++) {
         uint64_t v;
@@ -312,7 +327,7 @@ static int it_init(void)
 
 static void it_shutdown(void)
 {
-    for (int i = 0; i < PH_ARRAY(uvs); i++) if (uvs[i].put && uvs[i].now != uvs[i].orig) uv_put(&uvs[i], uvs[i].orig);
+    for (int i = 0; i < PH_ARRAY(uvs); i++) if (uvs[i].now != uvs[i].orig || (vj.mask & (uint32_t)uvs[i].arg)) uv_put(&uvs[i], uvs[i].orig);
     for (int i = 0; i < R_N; i++) if (wrote & (1 << i)) put(i, regs[i].orig);
 }
 

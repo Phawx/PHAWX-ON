@@ -584,7 +584,7 @@ static ph_ctl ctls[] = {
 
     HD(L"Sleep", PG_SYSTEM, 13, 0, 0),
     SL("power.hibernate", L"Hibernate after sleeping", PG_SYSTEM, 14, CF_OPTIONAL, 0, 43200, 900, 0, NULL, fmt_after, M_HIBER, 0),
-    SL("power.budget", L"Hibernate after losing", PG_SYSTEM, 15, CF_OPTIONAL, 0, 50, 1, 5, L"%", fmt_pct, M_BUDGET, A_OLD),
+    SL("power.budget", L"Hibernate after battery loss", PG_SYSTEM, 15, CF_OPTIONAL, 0, 50, 1, 5, L"%", fmt_pct, M_BUDGET, A_OLD),
     CH("power.sleepnet", L"Network while asleep", PG_SYSTEM, 16, CF_OPTIONAL, net_ch, 1, M_SBNET, 0),
     CH("power.waketimer", L"Timers that wake the PC", PG_SYSTEM, 17, CF_OPTIONAL, timer_ch, 1, M_WAKET, 0),
 

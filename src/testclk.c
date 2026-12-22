@@ -25,13 +25,13 @@
 
 #define SETTLE_MS 350
 #define MAX_PTS   12
-#define HOT_C     97
+#define HOT_C     93
 
 typedef struct { int mhz; double work, work2, mw; int n; } pt;
 
 typedef struct {
     int tested, reacts;
-    int floor, ceil;            /* 0 = leave AutoTDP's own */
+    int floor, ceil;            /* 0 = none needed; ceil -1 = not known this time */
 } rail;
 
 enum { TC_IDLE, TC_RUN, TC_DONE };
@@ -47,7 +47,8 @@ static int ram_mts, ram_gbs;
 static volatile LONG step_i, step_n;    /* progress */
 static const wchar_t *volatile what;
 static volatile LONG now_mhz, now_mw;
-static int was_auto, tdp_set, tdp_active;
+static int was_auto, tdp_set, tdp_active, tdp_low;
+static int32_t tdp_ask;                 /* the TDP row's first question, which an answer takes away */
 static int32_t tdp_val;
 static wchar_t lines[8][96];
 static int nlines, held;
@@ -128,6 +129,7 @@ static void judge_unc(rail *r, const pt *p, int n, int step, int top)
 
 static int over(void) { return stop_tc; }
 
+static int hots;                        /* points that were measured too hot after all */
 static int cool_ms;                     /* time left for waiting until the chip is cooler */
 
 static void rest(int ms) { for (int t = 0; t < ms && !over(); t += 50) Sleep(50); }
@@ -146,7 +148,7 @@ static double power_now(void)
 static int sample(ph_clk *d, int mhz, int ms, double *work, double *mw)
 {
     for (int go = 0;; go++) {
-        if (d && d->set_max(d, mhz)) return -1;
+        if (over() || (d && d->set_max(d, mhz))) return -1;
         InterlockedExchange(&now_mhz, mhz);
         rest(SETTLE_MS);
         power_now();                                /* the counters start here */
@@ -161,8 +163,10 @@ static int sample(ph_clk *d, int mhz, int ms, double *work, double *mw)
         if (over()) return -1;
         double dt = ph_qpc_ms() - t0;
         *work = (ld_done() - w0) / dt * 1000.0;
+        if (*work <= 0) return -1;                  /* the load has ended, with the graphics driver for example */
         if (mw) *mw = n ? sum / n : 0;
-        if (hot * 125 < ms / 2 || go || cool_ms <= 0) return 0;
+        if (hot * 125 < ms / 2) return 0;
+        if (go || cool_ms <= 0) { hots++; return 0; }
         if (d) d->set_max(d, d->min_mhz);
         for (int i = 0; i < 40 && !over() && cool_ms > 0 && !ph_cpu_temp(&c) && c > 80; i++, cool_ms -= 500) rest(500);
     }
@@ -226,7 +230,8 @@ static void test_cpu(double idle)
     int n = points(c_cpu, one, N_CPU, 20), step = c_cpu->step_mhz > 0 ? c_cpu->step_mhz : 100;
     memcpy(all, one, sizeof all);
     what = L"CPU, one core";
-    int bad = begin(LD_CORE) || sweep(c_cpu, one, n, 500, 0);
+    hots = 0;
+    int bad = begin(LD_CORE) || sweep(c_cpu, one, n, 500, 0), hot_one = hots;
     ld_end();
     if (bad || over()) return;
     what = L"CPU, all cores";
@@ -235,6 +240,7 @@ static void test_cpu(double idle)
     c_cpu->reset(c_cpu);
     if (bad || over()) return;
     judge(&r_cpu, one, n, 0, step, c_cpu->max_mhz);
+    if (hot_one) r_cpu.ceil = -1;                   /* where the cooler ends, not the chip */
     r_cpu.floor = 0;
     if (r_cpu.reacts) {
         rail a;
@@ -258,11 +264,14 @@ static void test_gpu(double idle)
         if (!bad) fixed_ok = half < hi * 0.85 && half > hi * 0.25 ? 1 : -1;
         if (bad || fixed_ok < 0) { c_gpu->reset(c_gpu); ld_end(); r_gpu.tested = !bad; return; }
     }
+    hots = 0;
     bad = sweep(c_gpu, p, n, 900, 0);
     c_gpu->reset(c_gpu);
     ld_end();
     if (bad || over()) return;
     judge(&r_gpu, p, n, idle, step, c_gpu->max_mhz);
+    /* the GPU's end under a low TDP or a hot cooler is not the GPU's own */
+    if (tdp_low || hots) r_gpu.ceil = -1;
     for (int i = 0; i < n; i++) ph_log("test clocks: GPU %d MHz: %.0f at %.1f W", p[i].mhz, p[i].work, p[i].mw / 1000);
 }
 
@@ -314,7 +323,7 @@ static DWORD WINAPI tc_worker(LPVOID p)
 static void put(const char *key, int v)
 {
     ph_ctl *c = ph_ctl_find(key);
-    if (!c || (c->flags & CF_HIDDEN)) return;
+    if (v < 0 || !c || (c->flags & CF_HIDDEN)) return;
     if (v > 0) ph_ctl_apply(c, PH_CLAMP(v, c->min, c->max));
     else ph_ctl_reset(c);
 }
@@ -324,9 +333,10 @@ static void line(const wchar_t *name, const rail *r, const ph_clk *d)
     if (!d || nlines >= PH_ARRAY(lines)) return;
     wchar_t *b = lines[nlines++];
     const int n = PH_ARRAY(lines[0]);
-    int hi = r->ceil ? r->ceil : d->max_mhz;
+    int hi = r->ceil > 0 ? r->ceil : d->max_mhz;
     if (!r->tested) ph_swprintf(b, n, L"%s: could not be tested", name);
     else if (!r->reacts) ph_swprintf(b, n, L"%s: does not follow the clock limit", name);
+    else if (r->ceil < 0) ph_swprintf(b, n, L"%s: top clock not found, %s", name, d == c_gpu && tdp_low ? L"the TDP is too low" : L"too hot");
     else if (r->floor) ph_swprintf(b, n, L"%s: %d to %d MHz", name, r->floor, hi);
     else ph_swprintf(b, n, L"%s: up to %d MHz", name, hi);
 }
@@ -351,9 +361,9 @@ static void results(void)
     held = r_cpu.reacts || r_gpu.reacts || r_unc.reacts;
     if (!held) { InterlockedCompareExchange(&why, END_NOTHING, END_OK); return; }
     char t[160];
-    int hc = c_cpu && r_cpu.reacts ? r_cpu.ceil ? r_cpu.ceil : c_cpu->max_mhz : 0;
-    int hg = c_gpu && r_gpu.reacts ? r_gpu.ceil ? r_gpu.ceil : c_gpu->max_mhz : 0;
-    int hu = c_unc && r_unc.reacts ? r_unc.ceil ? r_unc.ceil : c_unc->max_mhz : 0;
+    int hc = c_cpu && r_cpu.reacts ? r_cpu.ceil > 0 ? r_cpu.ceil : c_cpu->max_mhz : 0;
+    int hg = c_gpu && r_gpu.reacts ? r_gpu.ceil > 0 ? r_gpu.ceil : c_gpu->max_mhz : 0;
+    int hu = c_unc && r_unc.reacts ? r_unc.ceil > 0 ? r_unc.ceil : c_unc->max_mhz : 0;
     ph_snprintf(t, sizeof t, "%d %d %d %d", hc, hg, hu, ram_mts);
     cfg_set_str("global", "tc.result", t);
     cfg_mark_dirty();
@@ -365,6 +375,11 @@ static void put_back(void)
     if (c_cpu) c_cpu->reset(c_cpu);
     if (c_gpu) c_gpu->reset(c_gpu);
     if (c_unc) c_unc->reset(c_unc);
+    static const char *const own[] = { "auto.cpumax", "auto.gpumax" };      /* the user's limits went with it */
+    for (int i = 0; i < 2 && !was_auto; i++) {
+        ph_ctl *c = ph_ctl_find(own[i]);
+        if (c && c->active && c->val > 0 && !(c->flags & CF_HIDDEN)) ph_ctl_apply(c, c->val);
+    }
     if (tdp_set) {
         ph_ctl *t = ph_tdp_ctl();
         tdp_set = 0;
@@ -516,16 +531,19 @@ static void open_tdp(void)
 {
     ph_ctl *t = ph_tdp_ctl();
     int32_t v = 0;
-    tdp_set = 0;
-    if (!t || (t->flags & CF_HIDDEN) || !g_plat.on_ac || t->ask <= 0) return;
-    int32_t want = t->ask < t->max ? t->ask : t->max;
+    tdp_set = tdp_low = 0;
+    if (!t || (t->flags & CF_HIDDEN) || tdp_ask <= 0) return;
+    int32_t want = tdp_ask < t->max ? tdp_ask : t->max;
     if (t->active) v = t->val;
     else if (!t->get || t->get(t, &v)) return;
     if (v >= want) return;
+    tdp_low = 1;
+    if (!g_plat.on_ac) return;
     tdp_active = t->active;
     tdp_val = t->val;
     tdp_set = 1;
     if (ph_ctl_apply(t, want)) ph_log("test clocks: the TDP could not be raised");
+    else tdp_low = 0;
 }
 
 static int act_test(ph_ctl *c, int32_t v)
@@ -590,6 +608,8 @@ void testclk_crash(void)
 {
     InterlockedExchange(&stop_tc, 1);
     ld_abandon();
+    HANDLE h = worker_h;
+    if (h && GetThreadId(h) != GetCurrentThreadId()) WaitForSingleObject(h, 300);     /* or it sets one more clock after them */
 }
 
 /* ---------- rows ---------- */
@@ -639,6 +659,8 @@ void testclk_register_ctls(void)
         L"work, close games, plug in the charger, and do not use the PC until it is done. This iGPU then keeps a fixed clock until "
         L"the PC sleeps or restarts.";
     ph_clk *g = ph_gpu_clk_at(0);
+    ph_ctl *t = ph_tdp_ctl();
+    tdp_ask = t ? t->ask : 0;
     if (!ph_cpu_clk() && !g && !ph_unc_clk()) return;
     rows[1].desc = g && g->fixed ? fixed : plain;
     ph_register_ctls(rows, PH_ARRAY(rows));

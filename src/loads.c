@@ -280,15 +280,23 @@ static DWORD WINAPI gpu_thread(LPVOID p)
     (void)p;
     double n = 0;
     int at = 0;
+    /* Sleep(1) can take 16 ms, longer than all that is queued: the GPU would wait for the CPU */
+    HANDLE tm = CreateWaitableTimerExW(NULL, NULL, 2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
     for (int i = 0; i < INFLIGHT; i++) gpu_kick(i);
     while (!stop) {
         int r = gpu_done(at);
         if (r < 0) break;
-        if (!r) { Sleep(1); continue; }
+        if (!r) {
+            LARGE_INTEGER due = { .QuadPart = -5000 };              /* 0.5 ms */
+            if (!tm || !SetWaitableTimer(tm, &due, 0, NULL, NULL, FALSE)) Sleep(0);
+            else WaitForSingleObject(tm, 20);
+            continue;
+        }
         slots[0].done = n += 1.0;
         gpu_kick(at);
         at = (at + 1) % INFLIGHT;
     }
+    if (tm) CloseHandle(tm);
     return 0;
 }
 

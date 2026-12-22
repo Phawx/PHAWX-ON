@@ -921,6 +921,7 @@ static int uv_apply(ph_uv *u, int v)
     volt_written = 1;
     volt_now = volt_orig + v;
     journal();
+    jr_flush();                                     /* the driver keeps it, also when Windows goes down now */
     r = hw_volt(volt_now);
     if (r) { volt_written = was; volt_now = old; }
     else if (!v) volt_written = 0;
@@ -1357,7 +1358,8 @@ static int amd_init(void)
 {
     if (!cs_ok) { InitializeCriticalSection(&cs); cs_ok = 1; }
     lstrcpynW(dev_name, L"AMD Radeon GPU", PH_ARRAY(dev_name));
-    if (jr_get(JR_ANY, L"RadeonTuning", &left, sizeof left) != sizeof left) memset(&left, 0, sizeof left);
+    memset(&left, 0, sizeof left);                  /* 1.6.0 wrote less of it */
+    if (jr_get(JR_ANY, L"RadeonTuning", &left, sizeof left) < (int)offsetof(saved, volt_set)) memset(&left, 0, sizeof left);
     vendor_open();
     if (left.clk && have_clk) { applied = pmode_set = 1; apply_clk(); }
     if (left.plim_set && have_plim && plim_orig == left.plim) { plim_written = 1; plim_back(); }
@@ -1423,7 +1425,7 @@ static void amd_shutdown(void)
     if (!cs_ok) return;
     ph_set_igpu_reader(NULL);
     radeon_display_shutdown();
-    if (uv.now) uv_put(&uv, 0);
+    if (uv.now || volt_written) uv_put(&uv, 0);
     DWORD was[RS_N];
     int hit[RS_N];
     for (int i = 0; i < RS_FRTINIT; i++) hit[i] = rs_back(i, &was[i]);

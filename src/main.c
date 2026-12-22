@@ -650,8 +650,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_PH_TRAY:
         switch (LOWORD(l)) {
         case NIN_SELECT:
-        case NIN_KEYSELECT: ui_toggle(); break;
-        case WM_CONTEXTMENU: tray_menu((short)LOWORD(w), (short)HIWORD(w)); break;
+        case NIN_KEYSELECT: if (!testclk_open()) ui_toggle(); break;
+        case WM_CONTEXTMENU: if (!testclk_running()) tray_menu((short)LOWORD(w), (short)HIWORD(w)); break;
         }
         return 0;
     case WM_PH_TOGGLE:
@@ -674,6 +674,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_PH_DIRTY: SetTimer(h, TM_SAVE, 2000, NULL); return 0;
     case WM_TIMER:
         if (w == TM_SAVE) {
+            if (testclk_running()) return 0;    /* the TDP in force then is the test's */
             if (ui_mode_trial()) return 0;      /* nothing is saved before "Keep this mode?" is answered */
             KillTimer(h, TM_SAVE);
             app_save();
@@ -688,6 +689,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         return 0;
     case WM_POWERBROADCAST:
         if (cleaned) return TRUE;       /* logging off: everything is back already */
+        if (w == PBT_APMSUSPEND || w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) wake_event((int)w);
         if (w == PBT_APMSUSPEND) testclk_abort(1);
         if (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) {
             static uint64_t last;

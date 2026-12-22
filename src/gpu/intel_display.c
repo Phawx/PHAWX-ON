@@ -27,7 +27,7 @@ static struct {
     int (*retro)(void *dev, retro_t *);
 } fn;
 
-#define MAX_OUT 8
+#define MAX_OUT 24
 #define MAX_DEV 2
 static void *out[MAX_OUT], *dev[MAX_DEV];
 static uint32_t can[MAX_OUT], rcan[MAX_DEV];
@@ -51,6 +51,14 @@ static int fit_read(int i, scaling_t *s)
     return fn.get(out[i], s) ? -1 : 0;
 }
 
+/* what the screen on this output can do now, 0 = none there */
+static uint32_t fit_can(int i)
+{
+    caps_t c = { .Size = sizeof c };
+    can[i] = fn.caps(out[i], &c) ? 0 : c.types & 15;
+    return can[i];
+}
+
 static int retro_read(int i, retro_t *r)
 {
     *r = (retro_t){ .Size = sizeof *r, .Get = true };
@@ -62,23 +70,32 @@ static int fit_put(uint32_t flag)
 {
     int done = 0, bad = 0;
     igcl_lock();
-    if (flag && !sv.fit_set) {
-        for (int i = 0; i < nout; i++) sv.fit_ok[i] = !fit_read(i, &sv.fit[i]);
-        sv.fit_set = 1;
+    /* the driver lists every output, also those with nothing plugged in now */
+    for (int i = 0; flag && i < nout; i++) {
+        scaling_t s;
+        if (sv.fit_ok[i] || !fit_can(i) || fit_read(i, &s)) continue;
+        sv.fit[i] = s;
+        sv.fit_ok[i] = sv.fit_set = 1;
         journal();
     }
     for (int i = 0; i < nout; i++) {
         scaling_t s, now;
-        if (!sv.fit_ok[i] || (flag && !(can[i] & flag))) continue;
+        if (!sv.fit_ok[i] || !fit_can(i) || (flag && !(can[i] & flag))) continue;
         s = sv.fit[i];
         if (flag) { s.Enable = true; s.ScalingType = flag; s.CustomScalingX = s.CustomScalingY = 0; }
         s.Size = sizeof s;
         s.Version = 0;
         s.HardwareModeSet = false;
-        if (!fit_read(i, &now) && now.ScalingType == s.ScalingType && now.Enable == s.Enable) { done++; continue; }
-        if (fn.set(out[i], &s)) bad = 1; else done++;
+        if (!fit_read(i, &now) && now.ScalingType == s.ScalingType && now.Enable == s.Enable) { }
+        else if (fn.set(out[i], &s)) { bad = 1; continue; }
+        done++;
+        if (!flag) sv.fit_ok[i] = 0;
     }
-    if (!flag && !bad) { sv.fit_set = 0; journal(); }
+    if (!flag) {
+        sv.fit_set = 0;
+        for (int i = 0; i < MAX_OUT; i++) sv.fit_set |= sv.fit_ok[i];
+        journal();
+    }
     igcl_unlock();
     return done && !bad ? 0 : -1;
 }
@@ -113,7 +130,7 @@ static int fit_get(ph_ctl *c, int32_t *v)
     igcl_lock();
     for (int i = 0; i < nout && r; i++) {
         scaling_t s;
-        if (fit_read(i, &s)) continue;
+        if (!can[i] || fit_read(i, &s)) continue;
         for (int k = 0; fit_ch[k]; k++) if (s.ScalingType & fit_flag[k]) { *v = k; r = 0; break; }
     }
     igcl_unlock();
@@ -176,11 +193,8 @@ void intel_display_init(HMODULE lib, void *const *gpus, int n)
         if (no > 16) no = 16;
         if (fn.outputs(gpus[i], &no, o)) continue;
         for (uint32_t j = 0; j < no && j < 16 && nout < MAX_OUT; j++) {
-            scaling_t s;
-            c = (caps_t){ .Size = sizeof c };
             out[nout] = o[j];
-            if (!o[j] || fn.caps(o[j], &c) || !(c.types & 15) || fit_read(nout, &s)) continue;    /* nothing connected there */
-            fit_all |= can[nout++] = c.types;
+            if (o[j]) fit_all |= fit_can(nout++);
         }
     }
     k = 0;
@@ -189,14 +203,14 @@ void intel_display_init(HMODULE lib, void *const *gpus, int n)
     k = 0;
     for (int i = 0; i < PH_ARRAY(RETRO); i++) if (!i || (retro_all & RETRO[i].flag)) { retro_ch[k] = RETRO[i].name; retro_flag[k++] = RETRO[i].flag; }
     retro_ch[k] = NULL;
-    if (!nout && !ndev) return;
+    if (!fit_all && !ndev) return;
     if (jr_get(JR_ANY, L"IntelDisplay", &sv, sizeof sv) != sizeof sv) ZeroMemory(&sv, sizeof sv);
     if (sv.fit_set) fit_put(0);                     /* left by a run that was ended */
     if (sv.retro_set) retro_put(-1);
-    if (!nout) ctls[1].flags |= CF_HIDDEN;
+    if (!fit_all) ctls[1].flags |= CF_HIDDEN;
     if (!ndev) ctls[2].flags |= CF_HIDDEN;
     int32_t v;
-    if (nout && !fit_get(NULL, &v)) ctls[1].def = v;
+    if (fit_all && !fit_get(NULL, &v)) ctls[1].def = v;
     if (ndev && !retro_get(NULL, &v)) ctls[2].def = v;
     ph_register_ctls(ctls, PH_ARRAY(ctls));
 }

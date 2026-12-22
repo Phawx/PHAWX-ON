@@ -17,19 +17,19 @@ static int fails, checks;
 
 static ph_ctl *rows[64];
 static int nrows, saves;
-static BYTE jd[2][512];
+static BYTE jd[2][2048];
 static int jn[2];
-static char rates[8][24];
+static char rates[8][40];
 static int nrates;
 static wchar_t toast[128];
 
 void ph_register_ctls(ph_ctl *c, int n) { while (n--) rows[nrows++] = c++; }
 static ph_ctl *row(const char *k) { for (int i = 0; i < nrows; i++) if (rows[i]->key && !strcmp(rows[i]->key, k)) return rows[i]; return NULL; }
 static int jx(const wchar_t *n) { return !wcscmp(n, L"IntelDisplay"); }
-void jr_put(int s, const wchar_t *n, const void *d, DWORD len) { CHECK(s == JR_ANY && len <= 512); if (len) memcpy(jd[jx(n)], d, len); jn[jx(n)] = (int)len; }
+void jr_put(int s, const wchar_t *n, const void *d, DWORD len) { CHECK(s == JR_ANY && len <= 2048); if (len) memcpy(jd[jx(n)], d, len); jn[jx(n)] = (int)len; }
 int jr_get(int s, const wchar_t *n, void *d, DWORD cap) { (void)s; int i = jx(n); if (!jn[i] || (DWORD)jn[i] > cap) return 0; memcpy(d, jd[i], jn[i]); return jn[i]; }
 void cfg_mark_dirty(void) { saves++; }
-int cfg_set_str(const char *s, const char *k, const char *v) { (void)s; (void)v; lstrcpynA(rates[nrates++], k, 24); return 0; }
+int cfg_set_str(const char *s, const char *k, const char *v) { (void)s; (void)v; lstrcpynA(rates[nrates++], k, 40); return 0; }
 int cfg_get_str(const char *s, const char *k, char *b, int n) { (void)s; for (int i = 0; i < nrates; i++) if (!strcmp(rates[i], k)) { lstrcpynA(b, "1", n); return 1; } return 0; }
 void cfg_clear(const char *s) { (void)s; nrates = 0; }
 void ui_toast(const wchar_t *t) { lstrcpynW(toast, t, 128); }
@@ -47,6 +47,7 @@ static obj pool[4096];
 static int npool, live, depth, refuse;
 
 typedef struct { int w, h, hz, scan, standard; long clock; int t[11]; } mode;
+static int unplugged;
 static mode modes[2][8], now_mode[2];
 static int nmodes[2];
 static struct { int have, v, lv; } st[2][24];           /* by screen or GPU, by the slot that hands it out */
@@ -60,7 +61,7 @@ static int __stdcall sys_ds(obj *o, obj **r) { (void)o; *r = mk(O_DS, 0, 0); ret
 static int __stdcall sys_3d(obj *o, obj **r) { (void)o; *r = mk(O_3D, 0, 0); return 0; }
 static int __stdcall ds_list(obj *o, obj **r) { (void)o; *r = mk(O_LIST, 0, 0); return 0; }
 static uint32_t __stdcall l_begin(obj *o) { (void)o; return 0; }
-static uint32_t __stdcall l_end(obj *o) { return o->type == O_LIST ? 2 : (uint32_t)nmodes[o->a]; }
+static uint32_t __stdcall l_end(obj *o) { return o->type == O_LIST ? unplugged ? 1u : 2u : (uint32_t)nmodes[o->a]; }
 static int __stdcall l_at(obj *o, uint32_t i, obj **r) { *r = o->type == O_LIST ? mk(O_DISP, (int)i, 0) : mk(O_RES, o->a, (int)i); return 0; }
 #define DS(slot) static int __stdcall ds_##slot(obj *o, obj *d, obj **r) { (void)o; CHECK(d->type == O_DISP && d->refs == 1); *r = mk(slot == 18 ? O_CUSTOM : O_SET, d->a, slot); return 0; }
 DS(10) DS(11) DS(12) DS(13) DS(18) DS(19)
@@ -90,6 +91,9 @@ static int __stdcall s5(obj *o, intptr_t v)
 static int __stdcall s6(obj *o, intptr_t v) { CHECK(o->a == 100 && o->b != 7 && o->b != 11); *val(o) = o->b == 12 ? (uint8_t)v : (int)v; return 0; }
 static int __stdcall s7(obj *o, int v) { CHECK(o->a == 100 && o->b >= 12); s3d[o->b][2] = v; return 0; }
 
+static uint64_t uids[2] = { 0x1234567890ull, 0x99ull };
+static int __stdcall d_uid(obj *o, size_t *id) { *id = (size_t)uids[o->a]; return 0; }
+
 static int __stdcall c_list(obj *o, obj **r) { *r = mk(O_RLIST, o->a, 0); return 0; }
 static int __stdcall c_now(obj *o, obj **r) { *r = mk(O_RES, o->a, -1); return 0; }
 static mode work;
@@ -116,6 +120,7 @@ static void adlx(void)
     g[7] = (void *)t3_7; g[8] = (void *)t3_8; g[11] = (void *)t3_11; g[12] = (void *)t3_12; g[13] = (void *)t3_13;
     for (int t = O_LIST; t <= O_RLIST; t += O_RLIST - O_LIST) { VT[t][5] = (void *)l_begin; VT[t][6] = (void *)l_end; VT[t][11] = (void *)l_at; }
     VT[O_SET][3] = (void *)set_sup; VT[O_SET][4] = (void *)s4; VT[O_SET][5] = (void *)s5; VT[O_SET][6] = (void *)s6; VT[O_SET][7] = (void *)s7;
+    VT[O_DISP][13] = (void *)d_uid;
     VT[O_CUSTOM][3] = (void *)c_sup; VT[O_CUSTOM][4] = (void *)c_list; VT[O_CUSTOM][5] = (void *)c_now; VT[O_CUSTOM][6] = (void *)c_new; VT[O_CUSTOM][7] = (void *)c_del;
     VT[O_RES][3] = (void *)r_get; VT[O_RES][4] = (void *)r_set;
     sys_o = mk(O_SYS, 0, 0);
@@ -187,6 +192,20 @@ static void radeon(void)
     radeon_display_shutdown();
     CHECK(same() && !jn[0]);
 
+    /* the second screen is gone at the end of the run, and back in a later one */
+    c = row("radeon.scalemode");
+    CHECK(!c->set(c, 0));
+    unplugged = 1;
+    radeon_display_shutdown();
+    CHECK(st[0][12].v == 1 && st[1][12].v == 0 && jn[0] > 0);
+    nrows = 0;
+    radeon_display_init();
+    CHECK(jn[0] > 0);
+    unplugged = 0;
+    nrows = 0;
+    radeon_display_init();
+    CHECK(same() && !jn[0]);
+
     /* a refresh rate of one's own */
     row("radeon.newrate")->val = 45;
     c = row("radeon.addrate");
@@ -211,12 +230,12 @@ typedef struct { uint32_t Size; uint8_t Version; bool Enable; uint32_t type, x, 
 typedef struct { uint32_t Size; uint8_t Version; bool Get, Enable; uint32_t type; } retro_t;
 static scaling_t isc = { .Enable = true, .type = 1 };
 static retro_t irt;
-static int ilock, no_retro;
+static int ilock, no_retro, plugged;
 void igcl_lock(void) { ilock++; CHECK(ilock == 1); }
 void igcl_unlock(void) { ilock--; }
 
 static int i_outputs(void *d, uint32_t *n, void **o) { CHECK(d == (void *)7); if (o) { o[0] = (void *)1; o[1] = (void *)2; } *n = 2; return 0; }
-static int i_caps(void *o, caps_t *c) { CHECK(c->Size == 12); if (o == (void *)2) return 0x40000001; c->types = 1 | 4 | 8; return 0; }
+static int i_caps(void *o, caps_t *c) { CHECK(c->Size == 12); if (o == (void *)2 && !plugged) return 0x40000001; c->types = 1 | 4 | 8; return 0; }
 static int i_get(void *o, scaling_t *s) { CHECK(o == (void *)1 && s->Size == 28); s->Enable = isc.Enable; s->type = isc.type; s->x = isc.x; s->y = isc.y; return 0; }
 static int i_set(void *o, scaling_t *s) { CHECK(o == (void *)1 && s->Size == 28 && !s->modeset); isc = *s; return 0; }
 static int i_rcaps(void *d, caps_t *c) { (void)d; c->types = no_retro ? 0 : 1; return 0; }

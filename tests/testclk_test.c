@@ -131,12 +131,15 @@ static int st_plain(ph_ctl *c, int32_t v) { (void)c; (void)v; return 0; }
 static int st_tdp(ph_ctl *c, int32_t v) { (void)c; m.tdp = v; return 0; }
 static int gt_tdp(ph_ctl *c, int32_t *v) { (void)c; *v = m.tdp; return 0; }
 static int st_fix(ph_ctl *c, int32_t v) { (void)c; k_gpu.off = !v; return 0; }
-enum { T_CC, T_CF, T_GC, T_GF, T_UC, T_UF, T_FIX, T_TDP, T_N };
+enum { T_CC, T_CF, T_GC, T_GF, T_UC, T_UF, T_FIX, T_TDP, T_CM, T_N };
+static int applied;
+static int st_own(ph_ctl *c, int32_t v) { (void)c; (void)v; applied++; return 0; }
 #define SL(k, mx) { .key = k, .type = CT_SLIDER, .max = mx, .set = st_plain }
 static ph_ctl tab[T_N] = {
     SL("auto.cpuceil", 5100), SL("auto.cpufloor", 5100), SL("auto.gpuceil", 2800), SL("auto.gpufloor", 2800), SL("auto.uncceil", 4000),
     SL("auto.uncfloor", 4000), { .key = "gpu.igpufix", .type = CT_TOGGLE, .max = 1, .set = st_fix },
     { .key = "cpu.tdp", .min = 4000, .max = 60000, .ask = 30000, .set = st_tdp, .get = gt_tdp, .def = 15000 },
+    { .key = "auto.cpumax", .type = CT_SLIDER, .max = 5100, .set = st_own },
 };
 ph_ctl *ph_ctl_find(const char *k) { for (int i = 0; i < T_N; i++) if (!strcmp(tab[i].key, k)) return &tab[i]; return NULL; }
 ph_ctl *ph_tdp_ctl(void) { return &tab[T_TDP]; }
@@ -204,7 +207,12 @@ int main(void)
     CHECK(m.tdp == 45000);
     /* on battery the TDP is left alone */
     chip(); g_plat.on_ac = 0; go(); g_plat.on_ac = 1;
-    CHECK(near_(V(T_GC), 1500, 75));
+    CHECK(!V(T_GC) && V(T_CC) && m.tdp == 15000);           /* the 1500 MHz of 15 W are not where the GPU ends */
+    chip(); ph_ctl_apply(&tab[T_GC], 2250); g_plat.on_ac = 0; go(); g_plat.on_ac = 1;
+    CHECK(V(T_GC) == 2250);                                 /* and what the charger found stays */
+    /* a limit of the user's own is set again */
+    chip(); ph_ctl_apply(&tab[T_CM], 3000); applied = 0; go();
+    CHECK(applied == 1 && V(T_CM) == 3000);
     /* a clock that nothing listens to is no rail */
     chip(); m.deaf_cpu = m.deaf_gpu = 1; go();
     CHECK(!V(T_CC) && !V(T_CF) && !V(T_GC) && !V(T_GF) && !cfg[0]);
@@ -231,10 +239,10 @@ int main(void)
         for (int i = 0; i < T_TDP; i++) if (V(i)) { CHECK(!"changed after Stop"); break; }
         CHECK(auto_on && auto_starts == 1);
     }
-    /* hot: slower, but the same answer */
+    /* too hot throughout: slower, and no ends that are the cooler's */
     chip(); m.temp = 99; double t = go();
     printf("  too hot all the time: %.0f s\n", t);
-    CHECK(near_(V(T_CC), 4650, 100) && t < 240);
+    CHECK(!V(T_CC) && !V(T_GC) && t < 240);
     printf("Test clocks: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

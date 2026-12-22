@@ -54,11 +54,17 @@ static void journal(void)
 /* AutoTDP moves the clocks all the time: that they were written is enough */
 static int blind_clk(int s) { return s == S_MAX_GFXCLK || s == S_MIN_GFXCLK || s == S_GFX_CLK; }
 
+static CRITICAL_SECTION wcs;                    /* wrote, now and the journal: AutoTDP's worker and the main thread */
+static int wcs_ready;
+static void wlk(void) { if (wcs_ready) ph_lock(&wcs); }
+static void wulk(void) { if (wcs_ready) LeaveCriticalSection(&wcs); }
+
 static int smu_apply(int s, int32_t v)
 {
-    uint32_t w = wrote;
+    wlk();
+    uint32_t w = wrote, bit = 1u << s;
     int32_t o = now[s];
-    wrote |= 1u << s;
+    wrote |= bit;
     if (!blind_clk(s)) {
         if (v != o) other[s] = 0;
         now[s] = v;
@@ -66,19 +72,20 @@ static int smu_apply(int s, int32_t v)
     }
     if (wrote != w || now[s] != o) journal();
     int r = smu_set(s, (uint32_t)v);
-    if (r) {
-        wrote = w;
+    if (r && r != -2) {                         /* -2: the chip may have taken it, so it stays noted */
+        if (!(w & bit)) wrote &= ~bit;
         now[s] = o;
         journal();
     }
+    wulk();
     return r;
 }
 
 static void smu_done(int s)
 {
-    if (!(wrote & (1u << s))) return;
-    wrote &= ~(1u << s);
-    journal();
+    wlk();
+    if (wrote & (1u << s)) { wrote &= ~(1u << s); journal(); }
+    wulk();
 }
 
 static int fail(ph_ctl *c, int r)
@@ -282,7 +289,7 @@ static int gfix_reset(ph_clk *d)
 {
     ph_ctl *c = &ctls[C_GCLK];
     if (!(wrote & (1u << S_GFX_CLK))) return 0;
-    return gfix_max(d, c->active ? c->val : gfix_top);
+    return gfix_max(d, c->active && !d->off && !(c->flags & CF_HIDDEN) ? c->val : gfix_top);
 }
 
 static int gfix_cur(ph_clk *d, int *mhz)
@@ -316,8 +323,8 @@ static ph_clk gfix_clk = {
 
 static int set_gfix(ph_ctl *c, int32_t on)
 {
+    gfix_clk.off = !on;                         /* first: from then on a reset means the highest clock */
     if (!on && !autotdp_running()) gfix_reset(&gfix_clk);
-    gfix_clk.off = !on;
     if (on) ctls[C_GCLK].flags &= (uint16_t)~CF_HIDDEN;
     else ctls[C_GCLK].flags |= CF_HIDDEN;
     autotdp_clks_changed();
@@ -344,14 +351,15 @@ static void release_gclk(ph_ctl *c)
 static int co_put(ph_uv *u, int v)
 {
     int r = smu_apply(u->arg, (int32_t)smu_co(v));
+    if (r == -2 && v && !smu_apply(u->arg, (int32_t)smu_co(u->now))) { if (!u->now) smu_done(u->arg); return -1; }
     if (!r && !v) smu_done(u->arg);
     return r;
 }
 
 static ph_uv uvs[] = {
-    { .key = "cpu.co", .label = L"CPU undervolt (Curve Optimizer)", .deepest = -40, .step = 1, .put = co_put, .arg = S_CO_ALL,
+    { .key = "cpu.co", .label = L"CPU undervolt (Curve Optimizer)", .deepest = -40, .step = 1, .put = co_put, .arg = S_CO_ALL, .sub = L"Default is AMD's curve, not the BIOS's own",
       .page = PG_CPU, .order = 121 },
-    { .key = "gpu.co", .label = L"iGPU undervolt (Curve Optimizer)", .deepest = -40, .step = 1, .put = co_put, .arg = S_CO_GFX,
+    { .key = "gpu.co", .label = L"iGPU undervolt (Curve Optimizer)", .deepest = -40, .step = 1, .put = co_put, .arg = S_CO_GFX, .sub = L"Default is AMD's curve, not the BIOS's own",
       .page = PG_GPU, .order = 305 },
 };
 static ph_ctl uv_hdr = { .label = L"CPU voltage", .type = CT_HEADER, .page = PG_CPU, .order = 120 };
@@ -824,6 +832,7 @@ static int amd_probe(void) { return g_plat.vendor == VENDOR_AMD; }
 
 static int amd_init(void)
 {
+    if (!wcs_ready) { InitializeCriticalSection(&wcs); wcs_ready = 1; }
     for (int i = 0; i < S_COUNT; i++) { orig[i] = -1; now[i] = other[i] = 0; }
     saved j;
     if (jr_get(JR_BOOT, L"Smu", &j, sizeof j) != sizeof j) j = (saved){ .cc6 = ~0ull, .cpb = -1 };

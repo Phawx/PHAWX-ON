@@ -19,6 +19,8 @@ static ph_uv *list[MAX_UV];
 static int n_uv, waiting;
 static entry noted[MAX_UV];
 static int n_noted;
+static entry kept[MAX_UV];                      /* an ended run's, where nobody could put them back */
+static int n_kept;
 static CRITICAL_SECTION cs;
 static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
 
@@ -58,6 +60,7 @@ static void note(const ph_uv *u, int v)
         lstrcpynA(e[n].key, list[i]->key, (int)sizeof e[n].key);
         e[n++].v = x;
     }
+    for (int i = 0; i < n_kept && n < MAX_UV; i++) e[n++] = kept[i];
     if (n == n_noted && !memcmp(e, noted, sizeof e)) return;
     memcpy(noted, e, sizeof e);
     n_noted = n;
@@ -104,7 +107,7 @@ static int row_sub(const ph_ctl *c, wchar_t *b, int n)
 {
     const ph_uv *u = c->ctx;
     if (waiting && c->active) { lstrcpynW(b, L"Not in use: Windows went down with it", n); return TONE_BAD; }
-    lstrcpynW(b, u->deepest > 0 ? L"A higher clock at the same voltage" : L"Further left is less voltage", n);
+    lstrcpynW(b, u->sub ? u->sub : u->deepest > 0 ? L"Saves power together with a max GPU clock" : L"Further left is less voltage", n);
     return TONE_DIM;
 }
 
@@ -170,8 +173,18 @@ static ph_ctl wait_row = {
 
 void uv_register_ctls(void)
 {
-    /* by now the backends have put back what an ended run left in the hardware */
+    /* by now the backends have put back what an ended run left in the hardware, unless one could
+       not start: then it is still there, and the marker with it */
+    entry e[MAX_UV];
+    DWORD one;
     LK();
+    n_kept = 0;
+    if (jr_get(JR_BOOT, JNAME, &one, sizeof one))
+        for (int i = 0, n = jr_get(JR_ANY, JNAME, e, sizeof e) / (int)sizeof e[0]; i < n; i++) {
+            int at = 0;
+            while (at < n_uv && strcmp(list[at]->key, e[i].key)) at++;
+            if (at == n_uv) kept[n_kept++] = e[i];
+        }
     n_noted = -1;
     note(NULL, 0);
     UL();

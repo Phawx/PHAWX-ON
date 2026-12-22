@@ -29,7 +29,7 @@ uint32_t smu_version(void);
 int      smu_has(int s);
 int      smu_set(int s, uint32_t v);       /* 0 ok, 1 unsupported by firmware, -1 failed */
 #define smu_co(v) ((uint32_t)(v) & 0xFFFFFu)   /* 20-bit two's complement */
-int      smu_gfx_top(void);                /* the highest iGPU clock AMD rates this family for, 0 = not known */
+int      smu_gfx_top(void);                /* the highest iGPU clock AMD rates this chip for, 0 = not known */
 int      smu_pm_ok(void);
 int      smu_tctl(int *celsius);     /* Tctl from the SMN thermal register, without the PM table */
 int      smu_pm_refresh(void);

@@ -436,6 +436,18 @@ static int nv_init(void)
     if (!MultiByteToWideChar(CP_UTF8, 0, nm, -1, dev_name, PH_ARRAY(dev_name)))
         lstrcpynW(dev_name, L"NVIDIA GPU", PH_ARRAY(dev_name));
 
+    unsigned int pmin = 0, pmax = 0, pcur = 0;
+    /* left by a run that was ended */
+    saved j;
+    if (jr_get(JR_BOOT, L"Nvidia", &j, sizeof j) == sizeof j) {
+        int v, lo, hi;
+        if (j.vf_set && !vf_get(&v, &lo, &hi)) vf_set(j.vf);
+        if (j.locked && nv.resetlock) nv.resetlock(dev);
+        if (j.plimit && nv.plimit && nv.setplimit && nv.plimit(dev, &pcur) == NVML_SUCCESS && pcur == j.now)
+            nv.setplimit(dev, j.plimit);
+        ph_log("nvidia: released what an unclean exit left");
+    }
+    journal();
     unsigned int mx = 0;
     if (nv.maxclock && nv.maxclock(dev, NVML_CLOCK_GRAPHICS, &mx) == NVML_SUCCESS && mx > 300)
         hw_max = (int)mx;
@@ -456,18 +468,6 @@ static int nv_init(void)
         ctls[C_MIN].flags |= CF_HIDDEN;
     }
 
-    unsigned int pmin = 0, pmax = 0, pcur = 0;
-    /* left by a run that was ended */
-    saved j;
-    if (jr_get(JR_BOOT, L"Nvidia", &j, sizeof j) == sizeof j) {
-        int v, lo, hi;
-        if (j.vf_set && !vf_get(&v, &lo, &hi)) vf_set(j.vf);
-        if (j.locked && nv.resetlock) nv.resetlock(dev);
-        if (j.plimit && nv.plimit && nv.setplimit && nv.plimit(dev, &pcur) == NVML_SUCCESS && pcur == j.now)
-            nv.setplimit(dev, j.plimit);
-        ph_log("nvidia: released what an unclean exit left");
-    }
-    journal();
     if (nv.plimit && nv.pconstraints && nv.setplimit &&
         nv.pconstraints(dev, &pmin, &pmax) == NVML_SUCCESS && pmax > pmin + 1000 &&
         nv.plimit(dev, &pcur) == NVML_SUCCESS) {
@@ -497,7 +497,7 @@ static int nv_init(void)
 static void nv_shutdown(void)
 {
     if (!inited) { unload(); return; }
-    if (uv.now != uv.orig) uv_put(&uv, uv.orig);
+    if (uv.now != uv.orig || vf_on) uv_put(&uv, uv.orig);
     lk();
     user_min = user_max = clk_min = clk_max = 0;
     apply_lock();

@@ -200,6 +200,7 @@ struct ph_uv {
     int  (*put)(ph_uv *u, int v);   /* write v (orig = as it was); 0 ok, 1 locked for good, -1 failed */
     int   arg, page, order, flags;  /* more CF_* */
     const wchar_t *desc;            /* optional: asked before the first use instead of the plain question */
+    const wchar_t *sub;             /* optional: the second line */
     /* undervolt.c */
     int     now;                    /* in force */
     ph_ctl  row;
@@ -473,6 +474,7 @@ void ui_toggle(void);
 void ui_show(int show);
 void ui_show_page(int pg);
 int  ui_visible(void);
+void ui_change(ph_ctl *c, int32_t v);     /* as if set in the menu, which opens */
 void ui_set_scale(int pct);                   /* Settings -> UI scale, % of the monitor's own */
 void ui_nav(int action);
 void ui_hold(int src, int down);        /* HOLD_* source pressed / released */
@@ -494,6 +496,8 @@ void igcl_lock(void);
 void igcl_unlock(void);
 void intel_display_init(HMODULE lib, void *const *gpus, int n);
 void intel_display_shutdown(void);
+
+void wake_event(int what);                 /* sys/wake.c: PBT_APMSUSPEND, PBT_APMRESUME* */
 
 /* ---------- presets, the user's hotkeys, HWiNFO (hotkeys.c) ---------- */
 #define HK_USER   10        /* WM_HOTKEY ids from here on */
