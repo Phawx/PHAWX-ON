@@ -75,7 +75,7 @@ SIM = build/autotdp_sim.exe
 $(SIM): tests/autotdp_sim.c tests/sim_fps.c tests/sim.h $(SIM_SRC)/autotdp.c $(SIM_SRC)/fps.c $(wildcard $(SIM_SRC)/foreground.c) $(SIM_SRC)/phawx.h
 	@mkdir -p build
 	$(CC) -O2 -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type \
-		-DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -I$(SIM_SRC) -o $@ tests/autotdp_sim.c tests/sim_fps.c -luser32
+		-DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -I$(SIM_SRC) -o $@ tests/autotdp_sim.c tests/sim_fps.c -luser32 -lgdi32
 
 # what a Radeon or Arc card adds to AutoTDP's power reading (tests/gpu_power_test.c)
 GPT = build/gpu_power_test.exe

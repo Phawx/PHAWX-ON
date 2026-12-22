@@ -90,9 +90,9 @@ typedef struct {
     ph_clk  *d;
     int      floor, ceil, step;
     int      applied;                   /* -1 = not known, or it could not be set */
-    int      failed;
+    int      failed;                    /* calls in a row that the driver refused */
     uint64_t fail_t;
-    int      touched;
+    int      touched;                   /* there may be a cap on it */
 } dom;
 
 static HANDLE thr, stop_ev;
@@ -109,10 +109,12 @@ static uint64_t last_change;        /* when AutoTDP last changed a cap or a sett
 #define CAP_PROBE_MAX 300000
 #define PROBE_MS      3000
 #define AWAY_MS       60000         /* a game back this soon goes on where its search was */
-#define RETRY_MS      1000          /* a clock that could not be set */
+#define RETRY_MS      1000          /* a clock that could not be set, or not be freed */
 #define COMMIT_MS     400           /* winpower has made a new power setting active by then */
+#define LOAD_MS       30000         /* a loading screen that draws slowly may last this long */
 #define FAIL_MS       3000          /* a drop this soon after a quick clock step is blamed on it */
 #define CHECK_MS      1000          /* for Windows to park cores after a new limit */
+#define TM_CAPS       15            /* the main window's timer for caps_timer */
 #define EPP_STEP      20
 #define EPP_MAX       60
 
@@ -186,6 +188,13 @@ static int dom_q(dom *x, int v)
     return PH_CLAMP(v, x->floor, x->ceil);
 }
 
+static void dom_failed(dom *x)
+{
+    x->applied = -1;
+    x->failed++;
+    x->fail_t = ph_ms();
+}
+
 static void dom_apply(dom *x, int force)
 {
     if (!x->d) return;
@@ -199,19 +208,24 @@ static void dom_apply(dom *x, int force)
         if (moved) last_change = ph_ms();
     } else {
         if (!x->failed) ph_log("autotdp: cannot set %ls to %d MHz", x->d->name ? x->d->name : L"the clock", x->cur);
-        x->applied = -1;
-        x->failed = 1;
-        x->fail_t = ph_ms();
+        dom_failed(x);
     }
 }
 
-static void dom_release(dom *x)
+/* the cap off; -1 = the driver refused, and the next call tries again */
+static int dom_release(dom *x)
 {
     if (x->d && x->touched) {
-        if (!x->d->reset || x->d->reset(x->d)) x->d->set_max(x->d, x->d->max_mhz);
+        if (x->failed && ph_ms() - x->fail_t < RETRY_MS) return -1;
+        if ((!x->d->reset || x->d->reset(x->d)) && x->d->set_max(x->d, x->d->max_mhz)) {
+            dom_failed(x);
+            return -1;
+        }
+        x->failed = 0;
     }
     x->touched = 0;
     x->applied = -1;
+    return 0;
 }
 
 /* Outside a game: only a maximum the user set stays. */
@@ -1052,7 +1066,7 @@ static void publish(uint64_t now, int target, float fps, int cmax, float gs, int
     LK();
     st.cpu_mhz = dc.d && dc.applied > 0 ? dc.applied : 0;
     st.gpu_mhz = dg.d && dg.applied > 0 ? dg.applied : 0;
-    st.clk_fail = dc.failed | dg.failed << 1;
+    st.clk_fail = (dc.failed > 0) | (dg.failed > 0) << 1;
     st.target = target;
     st.fps = fps;
     st.cpu_util = cmax;
@@ -1082,6 +1096,17 @@ static void probe_begin(float fps, uint64_t now)
     probe_t = now;
     top_sum = 0.0;
     top_n = 0;
+}
+
+/* another target in the same game: from where the search stands. For a lower one, what cost
+   frames before may be tried again. */
+static void retarget(int lower)
+{
+    tr_cancel();
+    cap_target = 0.0f;
+    if (!lower) return;
+    dc.bad = dg.bad = 0;
+    for (int i = 0; i < KN_N; i++) kn[i].bad_t = kn[i].next_t = 0;
 }
 
 static void leave(const wchar_t *exe, int target, int at_full, uint64_t now)
@@ -1144,9 +1169,8 @@ static DWORD WINAPI worker(LPVOID p)
 
         ph_clk *g = ph_gpu_clk();
         if (!dom_usable(g)) g = NULL;
-        if (g != dg.d) {
+        if (g != dg.d && (dom_release(&dg) == 0 || dg.failed > 10)) {
             tr_cancel();
-            dom_release(&dg);
             memset(&dg, 0, sizeof dg);
             dg.applied = -1;
             dg.d = g;
@@ -1181,13 +1205,19 @@ static DWORD WINAPI worker(LPVOID p)
             publish(now, target, 0.0f, -1, -1.0f, 0);
             continue;
         }
-        /* a profile's target comes a moment after its game */
         if (idle || target != last_target) {
+            /* a profile's target comes a moment after its game */
+            if (idle || now - game_t < 5000) {
+                lstrcpynW(exe, f.exe, PH_ARRAY(exe));
+                enter(exe, target, now);
+                game_t = now;
+            } else {
+                if (jump_t || probe_t) mark_load(&jump);
+                retarget(target < last_target);
+            }
             idle = 0;
             last_target = target;
-            lstrcpynW(exe, f.exe, PH_ARRAY(exe));
-            enter(exe, target, now);
-            game_t = stable_since = fps_ok_t = cap_t = now;
+            stable_since = fps_ok_t = cap_t = now;
             jump_t = probe_t = top_since = moved_t = 0;
             probe_ms = CAP_PROBE_MS;
             below_n = 0;
@@ -1297,7 +1327,9 @@ static DWORD WINAPI worker(LPVOID p)
            speed and the other one is not at its own limit */
         int stuck = all_top || (bn == 2 && gpu_top && cs_ < 0.88f) ||
                     (bn == 1 && cpu_top && kn_home() && gs >= 0.0f && gs < 0.88f);
-        if (below && stuck && tr.kind == TK_NONE && !lower_dom) {
+        /* far below right after a jump is most likely a loading screen: the kept place waits for it */
+        int loading = jump_t && now - jump_t < LOAD_MS && ff < eff * 0.5f;
+        if (below && stuck && tr.kind == TK_NONE && !lower_dom && !loading) {
             if (!top_since) { top_since = now; top_sum = 0.0; top_n = 0; }
             top_sum += ff;
             top_n++;
@@ -1450,16 +1482,54 @@ static void notify(int on)
     }
 }
 
+/* AutoTDP is off and there may be a cap that a driver would not take off (caps_off):
+   again, less and less often, until it is gone */
+static void CALLBACK caps_timer(HWND h, UINT m, UINT_PTR id, DWORD t)
+{
+    (void)m; (void)t;
+    KillTimer(h, id);
+    if (!g_main || running || !(dc.touched | dg.touched)) return;   /* closed, or the worker does it */
+    EnterCriticalSection(&op);
+    int left = dom_release(&dc) | dom_release(&dg);
+    LeaveCriticalSection(&op);
+    if (left) {
+        SetTimer(h, id, (UINT)IMIN(2000 * IMAX(dc.failed, dg.failed), 60000), caps_timer);
+        return;
+    }
+    ph_log("autotdp: the clock limits are gone now");
+    for (int k = K_CPUMAX; k <= K_GPUMAX; k++)      /* the user's own went with it */
+        if (ctls[k].active && ctls[k].val > 0) ph_ctl_apply(&ctls[k], ctls[k].val);
+}
+
+/* A driver may refuse just now: a few tries, more when the app closes, as there is no later
+   then but the backends' own shutdown. */
+static void caps_off(void)
+{
+    for (int i = 0;; i++) {
+        dc.failed = dg.failed = 0;
+        if (!(dom_release(&dc) | dom_release(&dg))) return;
+        if (i == (g_main ? 2 : 10)) break;
+        Sleep(100);
+    }
+    ph_log("autotdp: the driver keeps a clock limit");
+    if (g_main) SetTimer(g_main, TM_CAPS, 2000, caps_timer);
+}
+
+static void dom_start(dom *x, ph_clk *d)
+{
+    int left = x->touched && x->d == d;
+    memset(x, 0, sizeof *x);
+    x->d = dom_usable(d) ? d : NULL;
+    x->applied = -1;
+    x->touched = left;
+}
+
 static int start_locked(void)
 {
     if (running) return 0;
     sync_cfg();
-    ph_clk *c = ph_cpu_clk(), *g = ph_gpu_clk();
-    memset(&dc, 0, sizeof dc);
-    memset(&dg, 0, sizeof dg);
-    dc.applied = dg.applied = -1;
-    dc.d = dom_usable(c) ? c : NULL;
-    dg.d = dom_usable(g) ? g : NULL;
+    dom_start(&dc, ph_cpu_clk());
+    dom_start(&dg, ph_gpu_clk());
     if (!dc.d && !dg.d) {
         ph_log("autotdp: no clock domains");
         return -1;
@@ -1527,16 +1597,14 @@ void autotdp_stop(void)
 {
     InitOnceExecuteOnce(&cs_once, cs_init, NULL, NULL);
     EnterCriticalSection(&op);
-    if (!running) { LeaveCriticalSection(&op); return; }
+    if (!running) { caps_off(); LeaveCriticalSection(&op); return; }
     if (thr) {
         SetEvent(stop_ev);
         WaitForSingleObject(thr, INFINITE);
         CloseHandle(thr);
         thr = NULL;
     }
-    dom_release(&dc);
-    dom_release(&dg);
-    dc.d = dg.d = NULL;
+    caps_off();
     kn_restore();
     if (logging) { slog_close(); logging = 0; }   /* the worker has stopped: its file is ours */
     InterlockedExchange(&running, 0);
@@ -1782,11 +1850,12 @@ static void cat(wchar_t *b, int n, const wchar_t *s)
     if (k < n - 1) lstrcpynW(b + k, s, n - k);
 }
 
-/* what it draws, and what it has set: "9.8 W system · 6/8 cores · EPP 20 · trying cores" (or GPU-bound) */
+/* what it draws, what it has set and what it tries: "9.8 W · trying 6/8 cores · EPP 20" (or
+   "trying CPU" for its clock, else the part that is the limit). It must fit beside its label
+   (texts_fit in tests/autotdp_sim.c). */
 static void fmt_power(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 {
     (void)c; (void)v;
-    static const wchar_t *const what[] = { L"", L"CPU clock", L"GPU clock", L"cores", L"P-cores", L"EPP" };
     ph_auto_state s;
     wchar_t t[48];
     autotdp_state(&s);
@@ -1794,22 +1863,21 @@ static void fmt_power(const ph_ctl *c, int32_t v, wchar_t *b, int n)
     b[0] = 0;
     if (!s.running || s.fps <= 0.0f) { lstrcpynW(b, L"--", n); return; }
     if (s.power_mw >= 0) {
-        ph_swprintf(t, PH_ARRAY(t), L"%d.%d W%s", s.power_mw / 1000, s.power_mw % 1000 / 100,
-                    s.power_src == PSRC_SYSTEM ? L" system" : L" CPU+GPU");
+        if (s.power_mw < 100000) ph_swprintf(t, PH_ARRAY(t), L"%d.%d W", s.power_mw / 1000, s.power_mw % 1000 / 100);
+        else ph_swprintf(t, PH_ARRAY(t), L"%d W", s.power_mw / 1000);
         cat(b, n, t);
     }
     if (s.cores_max > 0) {
-        ph_swprintf(t, PH_ARRAY(t), L"%d/%d cores", s.cores_on >= 0 ? s.cores_on : s.cores, s.cores_max);
+        ph_swprintf(t, PH_ARRAY(t), L"%s%d/%d cores", s.trial == TK_CORE0 || s.trial == TK_CORE1 ? L"trying " : L"",
+                    s.cores_on >= 0 ? s.cores_on : s.cores, s.cores_max);
         cat(b, n, t);
     }
     if (s.epp >= 0) {
-        ph_swprintf(t, PH_ARRAY(t), L"EPP %d", s.epp);
+        ph_swprintf(t, PH_ARRAY(t), L"%sEPP %d", s.trial == TK_EPP ? L"trying " : L"", s.epp);
         cat(b, n, t);
     }
-    if (s.trial > 0 && s.trial < PH_ARRAY(what)) {
-        ph_swprintf(t, PH_ARRAY(t), L"trying %s", s.trial == TK_CORE0 && g_plat.hybrid ? L"E-cores" : what[s.trial]);
-        cat(b, n, t);
-    } else if (s.bottleneck) cat(b, n, s.bottleneck == 2 ? L"GPU-bound" : L"CPU-bound");
+    if (s.trial == TK_CPU || s.trial == TK_GPU) cat(b, n, s.trial == TK_CPU ? L"trying CPU" : L"trying GPU");
+    else if (!s.trial && s.bottleneck) cat(b, n, s.bottleneck == 2 ? L"GPU-bound" : L"CPU-bound");
     if (!b[0]) lstrcpynW(b, L"No power reading", n);
 }
 

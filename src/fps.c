@@ -312,17 +312,23 @@ static int track(DWORD pid)
     return r == PMS_SUCCESS || r == PMS_ALREADY_TRACKING;
 }
 
-/* AutoTDP tunes only for games: a program that covers its whole screen (a maximized
-   window with a title bar does not count) or that has a saved profile */
+/* AutoTDP tunes only for games: a program that has a saved profile or covers its whole
+   screen (a maximized window with a title bar does not count). A window without any frame
+   may also leave black bars on two sides, or a pixel somewhere, but not the taskbar: such
+   a program is only maximized. */
 static int full_screen(HWND w)
 {
     RECT r;
     MONITORINFO mi = { sizeof mi };
     if (!GetWindowRect(w, &r) || !GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mi)) return 0;
-    if (r.left > mi.rcMonitor.left || r.top > mi.rcMonitor.top || r.right < mi.rcMonitor.right ||
-        r.bottom < mi.rcMonitor.bottom)
-        return 0;
-    return !IsZoomed(w) || (GetWindowLongPtrW(w, GWL_STYLE) & WS_CAPTION) != WS_CAPTION;
+    LONG_PTR style = GetWindowLongPtrW(w, GWL_STYLE);
+    int zoomed = IsZoomed(w), work = EqualRect(&r, &mi.rcWork);
+    int mw = mi.rcMonitor.right - mi.rcMonitor.left, mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    IntersectRect(&r, &r, &mi.rcMonitor);
+    int rw = r.right - r.left, rh = r.bottom - r.top;
+    if (rw == mw && rh == mh) return !zoomed || (style & WS_CAPTION) != WS_CAPTION;
+    return !(style & (WS_CAPTION | WS_THICKFRAME)) && !zoomed && !work && rw * 4 >= mw * 3 && rh * 4 >= mh * 3 &&
+           (rw * 100 >= mw * 99 || rh * 100 >= mh * 99);
 }
 
 static void check_fg(uint64_t now)
@@ -402,7 +408,8 @@ static int consume(void)
 static inline frame *back(int i) { return &ring[(rhead - 1 - i) & RMASK]; }
 
 /* skip1: without one frame far slower than the rest, so that a stutter does not look
-   like a slow scene; a scene that did get slower shows with its second frame */
+   like a slow scene; a scene that did get slower shows with its second frame. Nor is it a
+   stutter when another frame is nearly as slow, as with unevenly paced generated frames. */
 static float win_fps(int64_t now, int stalled, double wms, int minf, int skip1)
 {
     int64_t w = (int64_t)(wms * qpf / 1000.0);
@@ -418,11 +425,16 @@ static float win_fps(int64_t now, int stalled, double wms, int minf, int skip1)
         else break;
     }
     if (k < 2 || first >= end) return 0.0f;
-    double span = (double)(end - first), top = 0;
+    double span = (double)(end - first), top = 0, next = 0;
     if (skip1 && k >= 4) {
-        for (int i = 0; i < k - 1; i++) if (back(i)->ft > top) top = back(i)->ft;
+        for (int i = 0; i < k - 1; i++) {
+            double t = back(i)->ft;
+            if (t > top) { next = top; top = t; }
+            else if (t > next) next = t;
+        }
+        int lone = next < top * 0.8;
         top *= qpf / 1000.0;
-        if (top * (k - 2) > (span - top) * 1.5) { span -= top; k--; }
+        if (lone && top * (k - 2) > (span - top) * 1.5) { span -= top; k--; }
     }
     return (float)((k - 1) * qpf / span);
 }
