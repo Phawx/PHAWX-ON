@@ -21,17 +21,19 @@ HWND g_main;
 ph_backend bk_drv, bk_intel, bk_amd, bk_winpower, bk_nvidia, bk_amdgpu, bk_intelgpu, bk_display, bk_tweaks, bk_devices,
     bk_hwinfo, bk_plugins;
 static int own, has_pad, key_ok = 1, refuse, pm = 2, on;
+static ph_auto_state as;
+static ph_fps fr;
 static const wchar_t *profile = L"";
 int autotdp_owns(const ph_ctl *c) { return own && (c->flags & CF_AUTOTDP); }
 int autotdp_live(const ph_ctl *c, int32_t *o) { (void)c; (void)o; return 0; }
 int autotdp_running(void) { return on; }
 int autotdp_start(void) { return 0; }
 void autotdp_stop(void) {}
-void autotdp_state(ph_auto_state *s) { memset(s, 0, sizeof *s); }
+void autotdp_state(ph_auto_state *s) { *s = as; }
 int fps_start(void) { return 0; }
 void fps_stop(void) {}
 int fps_status(void) { return pm; }
-int fps_sample(ph_fps *f) { (void)f; return 0; }
+int fps_sample(ph_fps *f) { *f = fr; return fr.fps > 0; }
 void input_menu_open(int o) { (void)o; }
 int input_has_pad(void) { return has_pad; }
 int app_menu_key(void) { return key_ok; }
@@ -78,7 +80,8 @@ static ph_ctl t[] = {
     { .key = "x.fan.speed", .label = L"Manual fan speed", .type = CT_SLIDER, .order = 3, .min = 10, .max = 100, .step = 5, .flags = CF_PROFILE },
     { .key = "t.list", .label = L"List", .type = CT_CHOICE, .order = 4, .choices = cl_ch },
 };
-static ph_clk cpu = { .name = L"test", .min_mhz = 400, .max_mhz = 4700 };
+static int cur_clk(ph_clk *d, int *mhz) { (void)d; *mhz = 3888; return 0; }
+static ph_clk cpu = { .name = L"test", .min_mhz = 400, .max_mhz = 4700, .cur = cur_clk }, gpu = { .name = L"test", .max_mhz = 2800, .cur = cur_clk };
 
 static int row(const ph_ctl *c) { for (int i = 0; i < nrows; i++) if (rows[i] == c) return i; return -1; }
 static double lum(COLORREF c)
@@ -91,6 +94,29 @@ static double lum(COLORREF c)
     return l;
 }
 
+/* the widest of the texts a source file says with `call`, up to its next line */
+static int widest(HDC dc, HFONT f, const char *path, const char *call, int max)
+{
+    static char src[200000];
+    static wchar_t s[200];
+    FILE *h = fopen(path, "rb");
+    int n = 0;
+    if (!h) return -1;
+    src[fread(src, 1, sizeof src - 1, h)] = 0;
+    fclose(h);
+    for (char *p = src; (p = strstr(p, call)); ) {
+        for (p += strlen(call); *p && *p != '\n'; p++) {
+            if (p[0] != 'L' || p[1] != '"') continue;
+            int k = 0;
+            for (p += 2; *p != '"' && k < 199; p++) s[k++] = (unsigned char)*p;
+            s[k] = 0;
+            n++;
+            if (text_w(dc, f, s) * 108 / 100 > max) { printf("  %s: \"%ls\" is too wide\n", path, s); return -1; }
+        }
+    }
+    return n;
+}
+
 int main(void)
 {
     wchar_t b[128], tmp[MAX_PATH];
@@ -98,6 +124,7 @@ int main(void)
     ph_swprintf(ini, MAX_PATH, L"%sphawx_ui_test_%lu.ini", tmp, GetCurrentProcessId());
     ui_tid = GetCurrentThreadId();
     ph_register_cpu_clk(&cpu);
+    ph_register_gpu_clk(&gpu);
     ph_register_ctls(t, PH_ARRAY(t));
     clock_limits();
     hw = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 1, 1, NULL, NULL, NULL, NULL);
@@ -154,6 +181,29 @@ int main(void)
     }
     conf = NULL;
     CHECK((lum(C_DIM) + 0.05) / (lum(C_HDR) + 0.05) >= 4.5);
+
+    printf("the live line and the toasts fit\n");
+    int room = pw - S(56) - S(PAD);
+    fr.fps = 118; fr.low1 = 104;
+    for (on = 0; on < 2; on++) {
+        as = (ph_auto_state){ .target = 120, .power_mw = 128800, .cpu_mhz = 3850, .gpu_mhz = 2800 };
+        update_live(); TEXT_IS(live, on ? L"118/120 FPS \x00B7 128.8 W \x00B7 CPU \x2264" L"3.8 \x00B7 GPU \x2264" L"2.8 GHz" :
+                                          L"118 FPS (1% 104) \x00B7 CPU 3.8 GHz \x00B7 GPU 3.8 GHz");
+        CHECK(text_w(dc, f_small, live) * 108 / 100 <= room);
+    }
+    on = 1; as.gpu_mhz = 0; as.power_mw = -1; as.target = 0;
+    update_live(); TEXT_IS(live, L"118 FPS (1% 104) \x00B7 CPU \x2264" L"3.8 GHz");
+    fr.fps = 0; as.cpu_mhz = 0; as.target = 60; update_live(); TEXT_IS(live, L"AutoTDP waiting for a game");
+    on = 0;
+    CHECK(widest(dc, f_body, "src/main.c", "ui_toast(", pw - S(24) - S(28)) > 5);
+    /* beside "Default (Auto)" and its arrows */
+    CHECK(widest(dc, f_small, "src/sys/devices.c", "lstrcpynW(b, ", pw - 2 * S(PAD) - S(IND) - S(8) - text_w(dc, f_body, L"\x2039 Default (Auto)\x2039 ")) > 0);
+
+    printf("a question does not outlive the settings it was asked about\n");
+    ask(&t[0], 30, CK_HIGH); set_pending(&t[0], 31, 1); ui_drop();
+    CHECK(!conf && !pend);
+    trial.c = &t[4]; ask(&t[4], 1, CK_MODE); ui_drop(); CHECK(conf);     /* a mode on trial needs its answer */
+    trial.c = NULL; conf = NULL;
     DeleteDC(dc);
     DeleteFileW(ini);
     printf("%d checks, %d failed\n", checks, fails);

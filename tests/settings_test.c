@@ -88,27 +88,97 @@ static void test_monitor(void)
     CHECK(!wcscmp(ini_get(L"global", L"display.refresh@TV"), L"<none>"));
 }
 
-static void test_kept(void)
+static int32_t in_ini(const wchar_t *sec) { const wchar_t *v = ini_get(sec, L"cpu.tdp"); return v[0] == 'd' ? 0 : wcstol(v, NULL, 10) / 1000; }
+static int in_force(void) { return tdp->active ? tdp->val / 1000 : 0; }
+
+/* what main.c does when the program in front has no profile, and for Save profile there */
+static void save_game(const wchar_t *exe)
 {
-    printf("the global set as it was before the game\n");
+    cfg_front(exe);
+    cfg_save_profile(exe);
+    cfg_front_saved();
+}
+
+static void global_20(void)
+{
+    ini_reset(); fresh();
+    ini_put(L"global", L"cpu.tdp", L"20000");
+    cfg_load();
+    cfg_front(NULL);
+    cfg_front_sync(1);
+}
+
+static void test_front(void)
+{
+    printf("what was changed in a game is its profile's alone\n");
     for (int bat = 0; bat < 2; bat++) {
         ini_reset(); fresh();
         g_plat.on_ac = !bat;
         ini_put(L"global", L"cpu.tdp", L"21000");
         ini_put(L"dc", L"cpu.tdp", L"9000");
         cfg_load();
-        ph_kept *k = cfg_keep(NULL);
+        cfg_front(NULL);
+        cfg_front(L"g.exe");
         cfg_dc_edit(tdp, 0, 18000); cfg_dc_edit(tdp, 1, 7000); cfg_dc_edit(tgt, 0, 2);
         cfg_save();                             /* the 2 s save while the game is in front */
         CHECK(!wcscmp(ini_get(L"global", L"cpu.tdp"), L"18000"));
-        cfg_save_profile(L"g.exe");
-        cfg_save_kept(k);
+        save_game(L"g.exe");
         CHECK(!wcscmp(ini_get(L"global", L"cpu.tdp"), L"21000") && !wcscmp(ini_get(L"dc", L"cpu.tdp"), L"9000"));
         CHECK(!wcscmp(ini_get(L"global", L"auto.target"), L"d"));
         CHECK(!wcscmp(ini_get(L"game:g.exe", L"cpu.tdp"), L"18000") && !wcscmp(ini_get(L"dc:game:g.exe", L"cpu.tdp"), L"7000"));
         CHECK(tdp->val == (bat ? 7000 : 18000) && tdp->active && cfg_dc_in() == bat);   /* the game keeps running on its own */
-        free(k);
     }
+
+    printf("... also after a look at other programs, or a restart of the game\n");
+    global_20(); cfg_front(L"g.exe"); ph_ctl_apply(tdp, 14000);
+    cfg_front(L"browser.exe"); cfg_save(); cfg_front(L""); cfg_front(L"G.exe");
+    CHECK(in_ini(L"global") == 14);
+    save_game(L"g.exe");
+    CHECK(in_ini(L"game:g.exe") == 14 && in_ini(L"global") == 20 && in_force() == 14);
+
+    printf("... but not what was changed on the desktop in between\n");
+    global_20(); cfg_front(L"g.exe"); ph_ctl_apply(tdp, 14000);
+    cfg_front(L""); ph_ctl_apply(tdp, 25000); ph_ctl_apply(tgt, 1);
+    cfg_front(L"g.exe"); ph_ctl_apply(tdp, 12000); save_game(L"g.exe");
+    CHECK(in_ini(L"game:g.exe") == 12 && in_ini(L"global") == 25 && !wcscmp(ini_get(L"global", L"auto.target"), L"1"));
+
+    printf("two games without a profile\n");
+    global_20(); cfg_front(L"a.exe"); ph_ctl_apply(tdp, 14000);
+    cfg_front(L"b.exe"); ph_ctl_apply(tgt, 1);
+    cfg_front(L"a.exe"); ph_ctl_apply(tdp, 12000); save_game(L"a.exe");
+    CHECK(in_ini(L"game:a.exe") == 12 && in_ini(L"global") == 20 && !wcscmp(ini_get(L"global", L"auto.target"), L"1"));
+    ph_ctl_apply(tdp, 20000);                   /* leaving a.exe loads the global set */
+    save_game(L"b.exe");                        /* b.exe saw 14 W as global, before a.exe had it to itself */
+    CHECK(in_ini(L"global") == 20 && in_ini(L"game:b.exe") == 20);
+    CHECK(!wcscmp(ini_get(L"global", L"auto.target"), L"d") && !wcscmp(ini_get(L"game:b.exe", L"auto.target"), L"1"));
+
+    printf("more programs than are remembered\n");
+    global_20();
+    for (int i = 0; i < 6; i++) {
+        wchar_t e[] = L"0.exe"; e[0] += (wchar_t)i;
+        cfg_front(e); ph_ctl_apply(tdp, 10000 + 1000 * i);
+    }
+    save_game(L"5.exe");
+    CHECK(in_ini(L"game:5.exe") == 15 && in_ini(L"global") == 14);
+    ph_ctl_apply(tdp, 14000);
+    save_game(L"4.exe");                        /* the one before it still has its own */
+    CHECK(in_ini(L"global") == 13);
+
+    printf("Revert everything leaves nothing to bring back\n");
+    global_20(); cfg_front(L"g.exe"); ph_ctl_apply(tdp, 14000); cfg_front(L""); cfg_front(L"g.exe");
+    ph_ctl_reset(tdp); cfg_save_fresh(); cfg_front_sync(1);
+    ph_ctl_apply(tdp, 10000); save_game(L"g.exe");
+    CHECK(in_ini(L"game:g.exe") == 10 && in_ini(L"global") == 0);
+
+    printf("another monitor while the game is in front\n");
+    global_20(); ph_ctl_apply(&hz, 2); cfg_save();
+    cfg_front(L"g.exe"); ph_ctl_apply(tdp, 14000); cfg_front(L"b.exe"); cfg_front(L"g.exe");
+    cfg_save();
+    hz.choices = tv; hz.max = 1; lstrcpyA(cfg_monitor, "TV");
+    cfg_load_row(&hz, NULL); cfg_front_sync(0);
+    save_game(L"g.exe");
+    CHECK(!wcscmp(ini_get(L"global", L"display.refresh@TV"), L"<none>") && !wcscmp(ini_get(L"global", L"display.refresh@PNL"), L"144 Hz"));
+    CHECK(in_ini(L"game:g.exe") == 14 && in_ini(L"global") == 20);
 }
 
 static void test_ask(void)
@@ -136,7 +206,7 @@ int main(void)
     bk_intel.init();
     test_writes();
     test_monitor();
-    test_kept();
+    test_front();
     test_ask();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
