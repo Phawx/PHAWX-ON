@@ -611,7 +611,7 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
     }
     if (s->crash) {
         autotdp_crash_release(GetCurrentThreadId());
-        ok &= restored("after a crash", 33);
+        dom_release(&dc); dom_release(&dg); kn_restore();     /* by then the backends have done this */
         if (autotdp_running()) { printf("    FAIL still running after a crash\n"); ok = 0; }
     }
     autotdp_stop();

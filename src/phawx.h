@@ -138,6 +138,7 @@ int      ph_gpu_clk_count(void);
 void     ph_select_gpu_clk(int i);
 void     ph_backends_init(void);
 void     ph_backends_shutdown(void);  /* also from the crash handler: only backends still alive */
+extern volatile LONG ph_shutdown_n;   /* steps begun by it */
 void     ph_backends_resume(void);
 void     ph_backends_tick(void);
 extern ph_backend *const ph_backends[];

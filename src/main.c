@@ -455,8 +455,7 @@ static void app_cleanup(void)
 }
 
 static DWORD crash_tid;
-static volatile LONG crashed, respawns;
-static volatile DWORD restore_tid;
+static volatile LONG crashed;
 static HANDLE restore_done;
 
 /* also when a fault stopped app_cleanup halfway: ph_backends_shutdown then only
@@ -464,6 +463,7 @@ static HANDLE restore_done;
 static DWORD WINAPI crash_restore(LPVOID p)
 {
     (void)p;
+    ph_restore_tid = GetCurrentThreadId();
     fans_stop();
     autotdp_crash_release(crash_tid);
     ph_backends_shutdown();
@@ -473,12 +473,19 @@ static DWORD WINAPI crash_restore(LPVOID p)
     return 0;
 }
 
+/* The thread that crashed sees to it that the restore gets to its end. A step that takes
+   more than a second hangs in a library that the crash left locked, or has crashed as well:
+   it is left behind, and a fresh thread goes on with the next one. */
 static void run_restore(void)
 {
-    HANDLE t = CreateThread(NULL, 0, crash_restore, NULL, 0, NULL);
-    if (!t) return;
-    restore_tid = GetThreadId(t);
-    CloseHandle(t);
+    LONG at;
+    for (int i = 0; i < 8; i++) {
+        HANDLE t = CreateThread(NULL, 0, crash_restore, NULL, 0, NULL);
+        do {
+            at = ph_shutdown_n;
+            if (!t || WaitForSingleObject(t, 1000) == WAIT_OBJECT_0) return;
+        } while (ph_shutdown_n != at);
+    }
 }
 
 static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep)
@@ -489,11 +496,9 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep)
         g_main = NULL;
         crash_tid = GetCurrentThreadId();
         run_restore();
-    } else if (GetCurrentThreadId() == restore_tid) {
-        /* a second fault inside the restore: carry on from a fresh thread */
-        if (InterlockedIncrement(&respawns) <= 4) run_restore();
+    } else if (restore_done) {
+        WaitForSingleObject(restore_done, 15000);
     }
-    if (restore_done) WaitForSingleObject(restore_done, 4000);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -527,6 +532,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         else input_on_timer();
         return 0;
     case WM_POWERBROADCAST:
+        if (cleaned) return TRUE;       /* logging off: everything is back already */
         if (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) {
             static uint64_t last;
             if (ph_ms() - last > 3000) {
@@ -668,7 +674,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
 
     app_cleanup();
     /* a fault on another thread may be restoring right now: do not exit under it */
-    if (crashed && restore_done) WaitForSingleObject(restore_done, 5000);
+    if (crashed && restore_done) WaitForSingleObject(restore_done, 15000);
     if (ui_hwnd()) DestroyWindow(ui_hwnd());
     if (tray_icon) DestroyIcon(tray_icon);
     if (mtx) { ReleaseMutex(mtx); CloseHandle(mtx); }
