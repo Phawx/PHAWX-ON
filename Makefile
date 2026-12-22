@@ -56,6 +56,7 @@ plugins: $(PLUGINS)
 dist: $(OUT) $(PLUGINS)
 	@grep -q 'assemblyIdentity.*version="$(VERSION).0"' res/phawx.manifest || \
 		{ echo "res/phawx.manifest does not carry version $(VERSION).0 from src/version.h" >&2; exit 1; }
+	@sh tests/check_dist.sh $(OUT) $(CC:gcc=objdump)
 	@rm -rf dist/PhawxON
 	@mkdir -p dist/PhawxON/plugins/ryzenadj dist/PhawxON/plugins/rogally dist/PhawxON/plugins/legiongo \
 		dist/PhawxON/plugins/PawnIO/modules dist/PhawxON/sdk
