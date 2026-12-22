@@ -1,0 +1,15 @@
+# Tests of the built exe on made-up hardware
+
+`make exetest` runs the exe from `dist/PhawxON` under Wine, unchanged, with fake drivers from this folder:
+
+- `pawnio.c`: `PawnIOLib.dll` with Intel power limits (15 / 25 W at start), temperatures and an ACPI EC
+- `powrprof.c`: `powrprof.dll` with two power plans, the power mode, battery or charger, and a list of screen modes
+- `presentmon.c`: `PresentMonAPI2.dll` with frames for whatever window is in front
+- `nvml.c`: an NVIDIA card (copied into `system32` only by the cases that want one)
+
+The "hardware" is `C:\hw\state.txt` (`key value`, hex). Every write to it is logged in `C:\hw\log.txt`.
+`ctl.exe` stands in for Windows, a gamepad or a user: see the top of `ctl.c`.
+
+A case is `case_<name>.sh`; the helpers are in `lib.sh`. `V=1 tests/exe/run.sh <folder> <case>` shows one in full, and the
+folder can hold an older build, to see that a case fails there. This shows what Phawx ON does, not what real hardware or
+real Windows does with it. The runner's CPU decides the vendor: on an AMD machine the Intel cases are skipped.

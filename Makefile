@@ -94,10 +94,14 @@ test: $(TEST) $(HIDTEST)
 	$(TEST)
 	$(HIDTEST)
 
+# the built exe under wine on made-up hardware (tests/exe/README.md)
+exetest: dist
+	tests/exe/run.sh dist/PhawxON
+
 version:
 	@echo $(VERSION)
 
 clean:
 	rm -rf build dist
 
-.PHONY: all plugins dist version clean sim test
+.PHONY: all plugins dist version clean sim test exetest

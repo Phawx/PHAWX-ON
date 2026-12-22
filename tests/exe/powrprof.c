@@ -1,0 +1,220 @@
+/* fake powrprof.dll: two power plans (A active, B), values in C:\hw\state.txt; also patches GetSystemPowerStatus of
+ * the exe: "onbat 1" = on battery */
+#include "hw.h"
+#include <winnt.h>
+#define X __declspec(dllexport)
+static const GUID A = {0x381b4222, 0xf694, 0x41f0, {0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e}};
+static struct {
+    unsigned d1;
+    unsigned char last;
+    unsigned ac, dc;
+} df[] = {{0x36687f9e, 0x63, 33, 50},   {0x36687f9e, 0x64, 33, 50}, {0xea062031, 0x28, 100, 100},
+          {0xea062031, 0x29, 100, 100}, {0x0cc5b647, 0x83, 10, 10}, {0x0cc5b647, 0x84, 10, 10},
+          {0x75b0ae3f, 0, 0, 0},        {0x75b0ae3f, 1, 0, 0},      {0xbc5038f7, 0xec, 100, 100},
+          {0x893dee8e, 0x4c, 5, 5},     {0xbe337238, 0xc7, 2, 2},   {0x93b8b6dc, 0x5d, 5, 5},
+          {0xbae08b81, 0x4b, 5, 5}};
+static int bat(void)
+{
+    unsigned long long v = 0;
+    st_get("onbat", &v);
+    return v != 0;
+}
+static void key(char *k, const char *p, const GUID *s, const GUID *g)
+{
+    sprintf(k, "pw_%s_%08lx_%08lx%02x", p, s ? s->Data1 : 0, g->Data1, g->Data4[7]);
+}
+static DWORD rd(const char *p, const GUID *s, const GUID *g, DWORD *v)
+{
+    char k[96];
+    unsigned long long x;
+    key(k, p, s, g);
+    if (st_get(k, &x)) {
+        *v = (DWORD)x;
+        return 0;
+    }
+    for (int i = 0; i < (int)(sizeof df / sizeof *df); i++)
+        if (df[i].d1 == g->Data1 && df[i].last == g->Data4[7]) {
+            *v = p[0] == 'a' ? df[i].ac : df[i].dc;
+            return 0;
+        }
+    return 2;
+}
+static DWORD wr(const char *p, const GUID *s, const GUID *g, DWORD v)
+{
+    char k[96];
+    DWORD o = 0;
+    key(k, p, s, g);
+    rd(p, s, g, &o);
+    st_set(k, v);
+    hlog("POWER %s plan %08lx set %08lx%02x: %lu -> %lu", p, s->Data1, g->Data1, g->Data4[7], o, v);
+    return 0;
+}
+X DWORD WINAPI PowerReadACValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD *v)
+{
+    return rd("ac", s, g, v);
+}
+X DWORD WINAPI PowerReadDCValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD *v)
+{
+    return rd("dc", s, g, v);
+}
+X DWORD WINAPI PowerWriteACValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD v)
+{
+    return wr("ac", s, g, v);
+}
+X DWORD WINAPI PowerWriteDCValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD v)
+{
+    return wr("dc", s, g, v);
+}
+X DWORD WINAPI PowerGetActiveScheme(HKEY r, GUID **g)
+{
+    unsigned long long b = 0;
+    *g = LocalAlloc(0, sizeof(GUID));
+    **g = A;
+    if (st_get("planB", &b) && b) (*g)->Data1 = 0xBBBBBBBB;
+    return 0;
+}
+X DWORD WINAPI PowerSetActiveScheme(HKEY r, const GUID *g) { return 0; }
+X BOOLEAN WINAPI GetPwrCapabilities(void *p)
+{
+    memset(p, 0, 76);
+    {
+        SYSTEM_POWER_CAPABILITIES *q = p;
+        q->spare2[2] = 1;
+    }
+    return TRUE;
+}
+/* power mode ("overlay"), one per power source as Microsoft's page describes; 0 balanced 1 best efficiency 2 best
+ * performance */
+X DWORD WINAPI PowerSetActiveOverlayScheme(GUID g)
+{
+    int v = g.Data1 == 0x961cc777 ? 1 : g.Data1 == 0xded574b5 ? 2 : 0;
+    st_set(bat() ? "ov_dc" : "ov_ac", v);
+    hlog("POWER MODE %s = %d", bat() ? "dc" : "ac", v);
+    return 0;
+}
+X DWORD WINAPI PowerGetEffectiveOverlayScheme(GUID *g)
+{
+    static const GUID E = {0x961cc777, 0x2547, 0x4f9d, {0x81, 0x74, 0x7d, 0x86, 0x18, 0x1b, 0x8a, 0x7a}},
+                      P = {0xded574b5, 0x45a0, 0x4f42, {0x87, 0x37, 0x46, 0x34, 0x5c, 0x09, 0xc2, 0x38}};
+    unsigned long long v = 0;
+    st_get(bat() ? "ov_dc" : "ov_ac", &v);
+    memset(g, 0, 16);
+    if (v == 1) *g = E;
+    if (v == 2) *g = P;
+    return 0;
+}
+static BOOL WINAPI my_gsps(SYSTEM_POWER_STATUS *s)
+{
+    memset(s, 0, sizeof *s);
+    int b = bat();
+    s->ACLineStatus = b ? 0 : 1;
+    s->BatteryFlag = 1;
+    s->BatteryLifePercent = 80;
+    s->BatteryLifeTime = (DWORD)-1;
+    s->BatteryFullLifeTime = (DWORD)-1;
+    return TRUE;
+}
+
+#include <string.h>
+static const int M[][3] = {{1920, 1080, 60}, {1920, 1080, 120}, {1920, 1080, 144}, {1680, 1050, 60},
+                           {1600, 900, 60},  {1366, 768, 60},   {1280, 720, 60}};
+static void curm(int *w, int *h, int *z)
+{
+    unsigned long long v;
+    *w = 1920;
+    *h = 1080;
+    *z = 120;
+    if (st_get("disp_w", &v)) *w = v;
+    if (st_get("disp_h", &v)) *h = v;
+    if (st_get("disp_hz", &v)) *z = v;
+}
+static BOOL WINAPI my_eds(LPCWSTR d, DWORD i, DEVMODEW *m, DWORD f)
+{
+    int w, h, z;
+    if (i == (DWORD)-1)
+        curm(&w, &h, &z);
+    else if (i == (DWORD)-2) {
+        w = 1920;
+        h = 1080;
+        z = 120;
+    } else if (i < 7) {
+        w = M[i][0];
+        h = M[i][1];
+        z = M[i][2];
+    } else
+        return FALSE;
+    m->dmPelsWidth = w;
+    m->dmPelsHeight = h;
+    m->dmDisplayFrequency = z;
+    m->dmBitsPerPel = 32;
+    return TRUE;
+}
+static LONG WINAPI my_cds(LPCWSTR d, DEVMODEW *m, HWND x, DWORD f, void *p)
+{
+    int w = 1920, h = 1080, z = 120;
+    if (m) {
+        w = m->dmPelsWidth;
+        h = m->dmPelsHeight;
+        z = m->dmDisplayFrequency;
+    }
+    st_set("disp_w", w);
+    st_set("disp_h", h);
+    st_set("disp_hz", z);
+    hlog("DISPLAY %s %dx%d @ %d flags %lx", m ? "set" : "restore", w, h, z, f);
+    return 0;
+}
+static BOOL(WINAPI *r_wps)(LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR);
+static LONG ncall, nsame;
+static BOOL WINAPI my_wps(LPCWSTR a, LPCWSTR k, LPCWSTR v, LPCWSTR f)
+{
+    wchar_t o[512];
+    if (!r_wps) r_wps = WritePrivateProfileStringW;
+    ncall++;
+    if (k && v) {
+        GetPrivateProfileStringW(a, k, L"\x01", o, 512, f);
+        if (!lstrcmpW(o, v)) nsame++;
+    }
+    char t[96];
+    sprintf(t, "%ls / %ls", a, k ? k : L"-");
+    static DWORD last;
+    if (GetTickCount() - last > 1000)
+        hlog("INI burst starts (calls so far %ld, same value %ld) %s", ncall - 1, nsame, t);
+    last = GetTickCount();
+    BOOL b = r_wps(a, k, v, f);
+    {
+        FILE *g = fopen("C:\\hw\\ini.txt", "w");
+        if (g) {
+            fprintf(g, "calls %ld same-value %ld\n", ncall, nsame);
+            fclose(g);
+        }
+    }
+    return b;
+}
+BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID p)
+{
+    if (why == 1) {
+        char *b = (char *)GetModuleHandleA(NULL);
+        IMAGE_NT_HEADERS *nt = (void *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
+        IMAGE_IMPORT_DESCRIPTOR *d = (void *)(b + nt->OptionalHeader.DataDirectory[1].VirtualAddress);
+        for (; d->Name; d++)
+            if (!_stricmp(b + d->Name, "KERNEL32.dll") || !_stricmp(b + d->Name, "USER32.dll")) {
+                IMAGE_THUNK_DATA *o = (void *)(b + d->OriginalFirstThunk), *t = (void *)(b + d->FirstThunk);
+                for (; o->u1.AddressOfData; o++, t++) {
+                    if (o->u1.Ordinal >> 63) continue;
+                    IMAGE_IMPORT_BY_NAME *n = (void *)(b + o->u1.AddressOfData);
+                    void *rep = !strcmp((char *)n->Name, "GetSystemPowerStatus")         ? (void *)my_gsps
+                                : !strcmp((char *)n->Name, "EnumDisplaySettingsExW")     ? (void *)my_eds
+                                : !strcmp((char *)n->Name, "ChangeDisplaySettingsExW")   ? (void *)my_cds
+                                : !strcmp((char *)n->Name, "WritePrivateProfileStringW") ? (void *)my_wps
+                                                                                         : NULL;
+                    if (rep) {
+                        DWORD old;
+                        VirtualProtect(t, 8, PAGE_READWRITE, &old);
+                        t->u1.Function = (ULONG_PTR)rep;
+                        VirtualProtect(t, 8, old, &old);
+                    }
+                }
+            }
+    }
+    return TRUE;
+}
