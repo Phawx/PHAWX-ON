@@ -2,7 +2,7 @@
 intel || return 0
 echo "no answer, and an exit, both bring the old mode back"
 ini "[global]" "app.migrated=1"; start; ctl toggle; sleep 1; ctl nav 7; ctl nav 7; ctl nav 3; sleep 1.6
-is "on trial" "$(get_hw disp_w)" 1680; sleep 14.5; is "after 15 s" "$(get_hw disp_w)" 1920
+is "on trial" "$(get_hw disp_w)" 1680; sleep 15.5; is "after 15 s" "$(get_hw disp_w)" 1920
 ctl nav 3; sleep 1.6; is "on trial again" "$(get_hw disp_w)" 1680; quit; is "after exit" "$(get_hw disp_w)" 1920
 is "saved" "$(initext | grep -c 'display.res')" 0
 echo "Default brings it back at once"

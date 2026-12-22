@@ -14,7 +14,7 @@ quit() { ctl quit; for i in $(seq 40); do [ -z "$(apppid)" ] && return 0; sleep 
 app() { (setsid wine "$WINEPREFIX/drive_c/games/$1.exe" "$1" >/dev/null 2>&1 &); sleep 1.5; }       # start game1 | game2 | browser
 front() { ctl fg "$1"; ctl profile; sleep 0.7; }                                                 # bring it to the front
 set_hw() { sed -i "/^$1 /d" "$HW/state.txt" 2>/dev/null; echo "$1 $2" >>"$HW/state.txt"; }       # set_hw onbat 1 (values are hex)
-get_hw() { local v; v=$(tr -d '\r' <"$HW/state.txt" 2>/dev/null | awk -v k="$1" '$1==k{print $2}' | tail -1); [ -n "$v" ] && echo $((16#$v)) || echo "${2-}"; }
+get_hw() { local v; [ -e "$HW/state.txt" ] && [ ! -s "$HW/state.txt" ] && sleep 0.2; v=$(tr -d '\r' <"$HW/state.txt" 2>/dev/null | awk -v k="$1" '$1==k{print $2}' | tail -1); [ -n "$v" ] && echo $((16#$v)) || echo "${2-}"; }
 pl1() { local v; v=$(get_hw msr_610); [ -z "$v" ] && echo 15 || echo $(((v & 0x7fff) / 8)); }
 pl2() { local v; v=$(get_hw msr_610); [ -z "$v" ] && echo 25 || echo $((((v >> 32) & 0x7fff) / 8)); }
 PLAN=381b4222
