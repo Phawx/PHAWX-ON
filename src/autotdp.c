@@ -9,7 +9,8 @@
    - the CPU and GPU clock caps: up at once when frames fall short, down a step at a
      time while the frame rate holds;
    - how many cores Windows may keep unparked, per core type (CPMAXCORES);
-   - EPP, how eagerly the CPU clocks up inside the cap.
+   - EPP, how eagerly the CPU clocks up inside the cap;
+   - the uncore clock (Intel), which costs power that few games need.
    All of them are judged by what the machine then draws: the battery's discharge
    rate (the whole machine) while it runs on battery, the CPU package or APU and a
    discrete GPU otherwise. A lower clock is kept unless the draw goes up. Fewer cores
@@ -30,7 +31,8 @@
    crash. */
 
 ph_auto_cfg g_auto = {
-    .tolerance_pct = 3, .raise_aggr = 3, .lower_aggr = 2, .settle_ms = 2000, .manage_cores = 1, .epp_mode = EPP_TUNE
+    .tolerance_pct = 3, .raise_aggr = 3, .lower_aggr = 2, .settle_ms = 2000, .manage_cores = 1, .epp_mode = EPP_TUNE,
+    .manage_unc = 1
 };
 
 static const GUID G_EPP0 = { 0x36687f9e, 0xe3a5, 0x4dbf, { 0xb1, 0xdc, 0x15, 0xeb, 0x38, 0x1c, 0x68, 0x63 } };
@@ -88,7 +90,7 @@ typedef POS pos;
 typedef struct {
     POS;
     ph_clk  *d;
-    int      floor, ceil, step;
+    int      floor, ceil, step, fine;
     int      applied;                   /* -1 = not known, or it could not be set */
     int      failed;                    /* calls in a row that the driver refused */
     uint64_t fail_t;
@@ -133,7 +135,7 @@ static void UL(void) { LeaveCriticalSection(&cs); }
 
 enum {
     K_ON, K_TARGET, K_FPS, K_STATUS, K_POWER, K_NOGPU, K_NOGPU2, K_CPUMAX, K_GPUMAX, K_GPUDOM,
-    K_HDR, K_TOL, K_RAISE, K_LOWER, K_SETTLE, K_CPUFLOOR, K_CPUCEIL, K_GPUFLOOR, K_GPUCEIL, K_CORES, K_EPP,
+    K_HDR, K_TOL, K_RAISE, K_LOWER, K_SETTLE, K_CPUFLOOR, K_CPUCEIL, K_GPUFLOOR, K_GPUCEIL, K_UNCFLOOR, K_CORES, K_EPP, K_UNC,
     K_COUNT
 };
 
@@ -155,6 +157,7 @@ static void sync_cfg(void)
     g_auto.gpu_floor_mhz = V(K_GPUFLOOR);
     g_auto.gpu_ceil_mhz = V(K_GPUCEIL);
     g_auto.manage_cores = V(K_CORES);
+    g_auto.manage_unc = V(K_UNC);
     g_auto.epp_mode = PH_CLAMP(V(K_EPP), EPP_LEAVE, EPP_TUNE);
     uint16_t f = ctls[K_FPS].flags;
     uint16_t nf = mode == 2 ? (uint16_t)(f & ~CF_HIDDEN) : (uint16_t)(f | CF_HIDDEN);
@@ -173,6 +176,7 @@ static void dom_limits(dom *x, int floor_cfg, int ceil_cfg)
     ph_clk *d = x->d;
     int lo = d->min_mhz > 0 ? d->min_mhz : 100, hi = d->max_mhz;
     x->step = d->step_mhz > 0 ? d->step_mhz : 50;
+    x->fine = d->fine_mhz > 0 && d->fine_mhz < x->step ? d->fine_mhz : x->step;
     x->ceil = ceil_cfg > 0 ? PH_CLAMP(ceil_cfg, lo, hi) : hi;
     int af = lo + (hi - lo) / 4;
     x->floor = floor_cfg > 0 ? floor_cfg : af;
@@ -183,7 +187,7 @@ static void dom_limits(dom *x, int floor_cfg, int ceil_cfg)
 
 static int dom_q(dom *x, int v)
 {
-    int s = x->step > 0 ? x->step : 50;
+    int s = x->fine > 0 ? x->fine : 50;
     v = (v + s / 2) / s * s;
     return PH_CLAMP(v, x->floor, x->ceil);
 }
@@ -228,6 +232,23 @@ static int dom_release(dom *x)
     return 0;
 }
 
+/* A clock the chip was told to run at, but that it ignores: nothing AutoTDP does with it would
+   mean anything. Only a busy GPU above what was set counts; below it the power limit may be why. */
+static void follow_check(uint64_t now, int busy)
+{
+    static uint64_t t;
+    static int bad;
+    ph_clk *d = dg.d;
+    int mhz;
+    if (!d || !d->fixed || !d->cur || dg.applied <= 0 || now - last_change < 1500 || now - t < 250) return;
+    t = now;
+    if (dg.applied > d->max_mhz * 8 / 10 || busy < 80 || d->cur(d, &mhz)) return;
+    if (mhz * 100 <= dg.applied * 115) { bad = 0; return; }
+    if (++bad < 12) return;
+    bad = 0;
+    if (d->refused) d->refused(d);
+}
+
 /* Outside a game: only a maximum the user set stays. */
 static void dom_idle(dom *x, int force)
 {
@@ -255,15 +276,21 @@ static int bad_active(dom *x, uint64_t now)
 static void dom_mark_bad(dom *x, int v, uint64_t now)
 {
     int dd = v - x->bad;
-    x->bad_n = x->bad > 0 && dd <= x->step && dd >= -x->step ? x->bad_n + 1 : 1;
+    x->bad_n = x->bad > 0 && dd <= x->fine && dd >= -x->fine ? x->bad_n + 1 : 1;
     x->bad = v;
     x->bad_t = now;
 }
 
+/* The game draws a little more than the target: the last of it goes in small steps. Where it
+   limits itself, or is just at the target, they would only take longer. */
+static int finely;
+
+static int dom_step(const dom *x) { return finely ? x->fine : x->step; }
+
 static int dom_can_lower(dom *x, uint64_t now)
 {
     if (!x->d || x->failed || x->cur <= x->floor) return 0;
-    if (bad_active(x, now) && x->cur - x->step <= x->bad) return 0;
+    if (bad_active(x, now) && x->cur - dom_step(x) <= x->bad) return 0;
     return 1;
 }
 
@@ -500,7 +527,7 @@ static void trial_times(int sys, int parts, int structural, int *settle, int *me
 
 /* ---------- Windows settings the search moves ---------- */
 
-enum { KN_CORE0, KN_CORE1, KN_EPP, KN_N };  /* unparked cores of class 0 (E, or all) and 1 (P); EPP */
+enum { KN_CORE0, KN_CORE1, KN_EPP, KN_UNC, KN_N };  /* unparked cores of class 0 (E, or all) and 1 (P); EPP; uncore MHz */
 
 typedef struct {
     POS;
@@ -563,7 +590,8 @@ static void kn_setup(void)
     int n[2] = { g_plat.ncores0, g_plat.ncores1 };
     memset(kn, 0, sizeof kn);
     static const char *const keys[KN_N][3] = {
-        { "cpu.cores_e", "cpu.parkmin" }, { "cpu.cores_p", "cpu.parkmin_p" }, { "power.epp", "cpu.epp_e", "cpu.epp_p" }
+        { "cpu.cores_e", "cpu.parkmin" }, { "cpu.cores_p", "cpu.parkmin_p" }, { "power.epp", "cpu.epp_e", "cpu.epp_p" },
+        { "cpu.uncmax" }
     };
     for (int i = 0; i < KN_N; i++)
         for (int j = 0; j < 3; j++) user[i][j] = ph_ctl_find(keys[i][j]);
@@ -594,6 +622,13 @@ static void kn_setup(void)
     kn[KN_EPP].limit = EPP_MAX;
     kn[KN_EPP].step = EPP_STEP;
     kn[KN_EPP].applied = -1;
+    ph_clk *u = ph_unc_clk();
+    if (dom_usable(u)) {
+        kn[KN_UNC].n = 1;
+        kn[KN_UNC].own = kn[KN_UNC].home = kn[KN_UNC].cur = u->max_mhz;
+        kn[KN_UNC].limit = u->min_mhz;
+    }
+    kn[KN_UNC].applied = -1;
 }
 
 static void kn_home_to(int i, int home);
@@ -607,6 +642,17 @@ static void kn_sync(void)
         kn[i].on = g_auto.manage_cores && kn[i].home > kn[i].limit && !kn[i].broken;
     }
     kn[KN_EPP].on = g_auto.epp_mode == EPP_TUNE && g_plat.epp && !kn[KN_EPP].broken;
+    knob *u = &kn[KN_UNC];
+    if (u->n) {
+        /* the floor Test clocks found, else a third of the way up from the lowest */
+        ph_clk *d = ph_unc_clk();
+        int lo = d ? d->min_mhz : u->own, fl = V(K_UNCFLOOR) > 0 ? V(K_UNCFLOOR) : lo + (u->own - lo) / 3;
+        int home = row_on(user[KN_UNC][0]) ? PH_CLAMP(user[KN_UNC][0]->val, lo, u->own) : u->own;
+        u->limit = PH_CLAMP(fl / 100 * 100, lo, home);
+        u->step = IMAX(200, (home - u->limit) / 5 / 100 * 100);     /* big enough to show in the power reading */
+        if (home != u->home) kn_home_to(KN_UNC, home);
+        u->on = g_auto.manage_unc && u->home > u->limit && !u->broken;
+    }
 }
 
 /* a new game or target: start again from all cores and EPP 0 */
@@ -630,6 +676,13 @@ static ph_ctl *kn_row(int i, int j)
 
 static void kn_put_back(int i)
 {
+    if (i == KN_UNC) {
+        ph_clk *u = ph_unc_clk();
+        if (kn[i].saved && u && u->reset(u)) return;        /* refused: the next call tries again */
+        kn[i].saved = 0;
+        kn[i].applied = -1;
+        return;
+    }
     saved_pw *sv = kn_saved(i);
     for (int j = 0; j < 2; j++) pw_restore(&sv[j], kn_row(i, j));
     kn[i].saved = 0;
@@ -642,9 +695,9 @@ static void plan_check(void)
 {
     GUID g;
     int any = 0;
-    for (int i = 0; i < KN_N; i++) any |= kn[i].saved;
+    for (int i = 0; i < KN_UNC; i++) any |= kn[i].saved;
     if (!any || plan_now(&g) || IsEqualGUID(&g, &sv_plan)) return;
-    for (int i = 0; i < KN_N; i++) {
+    for (int i = 0; i < KN_UNC; i++) {
         saved_pw *sv = kn_saved(i);
         for (int j = 0; j < 2; j++) {
             if (!sv[j].ok) continue;
@@ -670,6 +723,24 @@ static void kn_write(int i, int want)
     saved_pw *sv = kn_saved(i);
     if (k->broken) want = -1;
     if (want == k->applied) return;
+    if (i == KN_UNC) {
+        ph_clk *u = ph_unc_clk();
+        if (want < 0) kn_put_back(i);
+        else {
+            k->saved = 1;
+            if (!u || u->set_max(u, want)) {
+                ph_log("autotdp: cannot change the uncore clock, leaving it alone");
+                kn_put_back(i);
+                k->broken = 1;
+                k->on = 0;
+                k->cur = k->home;
+                return;
+            }
+            k->applied = want;
+        }
+        last_change = ph_ms();
+        return;
+    }
     plan_check();
     if (want < 0) {
         if (k->saved) kn_put_back(i);
@@ -720,6 +791,9 @@ static void kn_apply(int game)
     if (!game || !e->on) e->cur = e->home;
     int m = g_auto.epp_mode;
     kn_write(KN_EPP, m == EPP_ZERO || (m == EPP_TUNE && game) ? e->cur : -1);
+    knob *u = &kn[KN_UNC];
+    if (!game || !u->on) u->cur = u->home;
+    if (u->n) kn_write(KN_UNC, u->cur < u->home ? u->cur : -1);
 }
 
 static void kn_restore(void)
@@ -730,7 +804,7 @@ static void kn_restore(void)
 
 /* ---------- trials ---------- */
 
-enum { TK_NONE, TK_CPU, TK_GPU, TK_CORE0, TK_CORE1, TK_EPP };
+enum { TK_NONE, TK_CPU, TK_GPU, TK_CORE0, TK_CORE1, TK_EPP, TK_UNC };
 enum { TR_KEEP, TR_GAIN, TR_HOLD };   /* keep unless it costs power / only if it saves power / if the frames held */
 enum { PH_CHECK, PH_SETTLE, PH_MEASURE };
 
@@ -762,6 +836,7 @@ static const char *tr_name(int kind)
     case TK_CORE0: return g_plat.hybrid ? "E-cores" : "cores";
     case TK_CORE1: return "P-cores";
     case TK_EPP: return "EPP";
+    case TK_UNC: return "uncore clock";
     }
     return "";
 }
@@ -839,7 +914,7 @@ static void kn_home_to(int i, int home)
     if (tr_knob() == k) tr_cancel();
     k->cur = k->cur == k->home ? home : IMIN(k->cur, home);
     k->home = home;
-    if (k->applied < 0) kn_user(i);
+    if (k->applied < 0 && i != KN_UNC) kn_user(i);
 }
 
 /* where a search stands */
@@ -851,7 +926,7 @@ typedef struct {
     uint64_t t;
 } mark;
 
-static void *const placed[2 + KN_N] = { &dc, &dg, &kn[0], &kn[1], &kn[2] };
+static void *const placed[2 + KN_N] = { &dc, &dg, &kn[0], &kn[1], &kn[2], &kn[3] };
 static mark away[2];                /* the last two games; kept over a stop, since a profile may turn AutoTDP on for its game only */
 static mark jump;                   /* before a jump to full speed, to go back to */
 
@@ -955,6 +1030,7 @@ static void search(uint64_t now, const ph_fps *f, float eff, float cs_, float gs
     int power = sys || parts;
 
     static int alt;
+    finely = avg > eff * 1.015f && f->fps > eff;
     int cl = dom_can_lower(&dc, now), gl = dom_can_lower(&dg, now);
     /* the part that keeps the frame rate below the target stays at full speed. Where the
        game limits itself, some room stays: it shows when the limit goes. */
@@ -976,10 +1052,16 @@ static void search(uint64_t now, const ph_fps *f, float eff, float cs_, float gs
         /* far from the limit (frames to spare, or the part mostly idle): quick
            steps watched for dropped frames only */
         float busy = x == &dc ? cs_ : gs;
-        int roomy = f->fps > eff * 1.08f || (busy >= 0.0f && busy < 0.6f);
-        if (f->fps > eff * 1.08f) s *= 2;
+        int above = f->fps > eff * 1.08f, roomy = above || (busy >= 0.0f && busy < 0.6f);
+        if (above) {
+            s *= 2;
+            /* frames nobody asked for, and this part makes them: its clock goes down by as much as
+               they are too many, short of the last few percent */
+            if (busy >= 0.88f && avg > eff * 1.08f) s = IMAX(s, x->cur - (int)((float)x->cur * PH_CLAMP(eff * 1.05f / avg, 0.75f, 1.0f)));
+        }
         int n = dom_q(x, x->cur - s);
-        if (bad_active(x, now) && n <= x->bad) n = dom_q(x, x->bad + x->step);
+        /* a value below cost frames: the last bit in small steps */
+        if (bad_active(x, now) && n <= x->bad) n = dom_q(x, finely ? IMAX(x->cur - (x->cur - x->bad) / 2, x->bad + x->fine) : x->bad + x->step);
         if (n < x->cur) {
             last_lower = now;
             if (power && !roomy) {
@@ -1009,11 +1091,12 @@ static void search(uint64_t now, const ph_fps *f, float eff, float cs_, float gs
         if (i == KN_EPP ? !power || cs_ >= 0.95f : cs_ >= 0.97f) continue;
         /* without a power reading, fewer cores only where the GPU is clearly the limit
            and the CPU mostly idles */
+        if (i == KN_UNC && !power) continue;
         int mode = power ? TR_GAIN : TR_HOLD;
         if (mode == TR_HOLD && !(bn == 2 && gs >= 0.9f && cmax >= 0 && cmax < 60)) continue;
         int to = kn_target(k, now);
         if (to == k->cur) continue;
-        if (i != KN_EPP && kn[KN_CORE0].cur + kn[KN_CORE1].cur - (k->cur - to) < 2) continue;
+        if (i <= KN_CORE1 && kn[KN_CORE0].cur + kn[KN_CORE1].cur - (k->cur - to) < 2) continue;
         trial_times(sys, parts, 1, &settle, &meas);
         if (now - last_change < (uint64_t)(settle + meas)) return;
         if (!tr_begin(TK_CORE0 + i, mode, k->cur, to, now, f->low1, settle, meas)) return;
@@ -1026,14 +1109,19 @@ static void search(uint64_t now, const ph_fps *f, float eff, float cs_, float gs
 
 /* frames fall short with fewer cores or a lazier EPP: back toward all cores and
    EPP 0, all the way if it is far off or the clocks are already at the top */
+static void kn_back1(int i, int all, uint64_t now)
+{
+    knob *k = &kn[i];
+    if (k->cur == k->home) return;
+    kn_mark_bad(k, k->cur, now);
+    k->cur = all ? k->home : k->cur - kn_dir(k) * k->step;
+    if (kn_dir(k) < 0 ? k->cur > k->home : k->cur < k->home) k->cur = k->home;
+}
+
 static void kn_back(int all, uint64_t now)
 {
-    for (int i = 0; i < KN_N; i++) {
-        knob *k = &kn[i];
-        if (k->cur == k->home) continue;
-        kn_mark_bad(k, k->cur, now);
-        k->cur = all ? k->home : k->cur - kn_dir(k) * k->step;
-    }
+    /* a slower uncore was only kept because it saves power with the clocks that make up for it */
+    for (int i = 0; i < KN_N; i++) if (i != KN_UNC || all) kn_back1(i, all, now);
 }
 
 /* ---------- session log: one row a second while a game runs, only when it is on ---------- */
@@ -1079,6 +1167,7 @@ static void publish(uint64_t now, int target, float fps, int cmax, float gs, int
     st.cores_on = act[0] >= 0 ? act[0] + act[1] : -1;
     for (int i = 0; i < 2; i++) st.cores_c[i] = kn[i].on ? kn[i].cur : -1;
     st.epp = kn[KN_EPP].applied;
+    st.unc_mhz = kn[KN_UNC].on ? kn[KN_UNC].applied > 0 ? kn[KN_UNC].applied : 0 : -1;
     st.trial = tr.kind;
     UL();
 }
@@ -1248,6 +1337,7 @@ static DWORD WINAPI worker(LPVOID p)
         /* busy parts of a frame, over the last half second like f.fps. The busiest logical
            CPU alone says little (some program's thread may never sleep), but where none is
            busy, the frame's CPU time was mostly waiting, as in a frame limiter. */
+        follow_check(now, gutil);
         float ft = 1000.0f / f.fps;
         gs = f.gpu_busy_ms > 0.0f ? f.gpu_busy_ms / ft : gutil >= 0 ? (float)gutil / 100.0f : -1.0f;
         cs_ = f.cpu_busy_ms > 0.0f ? f.cpu_busy_ms / ft : cmax >= 0 ? (float)cmax / 100.0f : -1.0f;
@@ -1383,7 +1473,7 @@ static DWORD WINAPI worker(LPVOID p)
                 dom *x = tr_dom();
                 if (d < big) {
                     dom_mark_bad(x, tr.to, now);
-                    x->cur = dom_q(x, tr.from + x->step);
+                    x->cur = dom_q(x, tr.from + (tr.from - tr.to < x->step ? x->fine : x->step));
                     handled = 1;
                 }
                 tr.kind = TK_NONE;
@@ -1401,12 +1491,14 @@ static DWORD WINAPI worker(LPVOID p)
                 }
             } else if (lower_dom && now - lower_t < FAIL_MS && d < big) {
                 dom_mark_bad(lower_dom, lower_dom->cur, now);
-                lower_dom->cur = dom_q(lower_dom, lower_prev + lower_dom->step);
+                lower_dom->cur = dom_q(lower_dom, lower_prev + (lower_prev - lower_dom->cur < lower_dom->step ? lower_dom->fine : lower_dom->step));
                 handled = 1;
             }
             lower_dom = NULL;
             if (!handled && !stuck) {
                 if (back) { jump_t = now; good = 0.0f; }
+                /* the GPU's memory goes through the uncore too */
+                if (tr.kind == TK_NONE && bn == 2 && (d >= big || gpu_top)) kn_back1(KN_UNC, 1, now);
                 if (tr.kind == TK_NONE && !kn_home() && (bn != 2 || (gpu_top && cpu_top)))
                     kn_back(d >= big || (gpu_top && cpu_top), now);
                 float fac = 1.0f + d * 0.6f * (float)ra;
@@ -1545,7 +1637,7 @@ static int start_locked(void)
     cap_target = 0.0f;
     probe_t = 0;
     lower_dom = NULL;
-    rr = 0;
+    rr = KN_UNC;
     last_lower = 0;
     last_change = ph_ms();
     pw_n = pw_i = 0;
@@ -1563,7 +1655,7 @@ static int start_locked(void)
     LK();
     memset(&st, 0, sizeof st);
     st.running = 1;
-    st.cpu_util = st.gpu_util = st.power_mw = st.cores_on = st.epp = st.cores_c[0] = st.cores_c[1] = -1;
+    st.cpu_util = st.gpu_util = st.power_mw = st.cores_on = st.epp = st.cores_c[0] = st.cores_c[1] = st.unc_mhz = -1;
     UL();
     fps_start();
     InterlockedExchange(&running, 1);
@@ -1667,6 +1759,12 @@ int autotdp_owns(const ph_ctl *c)
 {
     if (!running || !c || !(c->flags & CF_AUTOTDP)) return 0;
     if (epp_row(c)) return g_auto.epp_mode != EPP_LEAVE;
+    if (key_is(c, "cpu.uncmax")) {
+        LK();
+        int u = st.unc_mhz >= 0;
+        UL();
+        return u;
+    }
     int k = core_row(c);
     if (k < 0) return 1;
     LK();
@@ -1684,6 +1782,7 @@ int autotdp_live(const ph_ctl *c, int32_t *out)
     if (key_is(c, "auto.cpumax")) { v = s.cpu_mhz > 0 ? s.cpu_mhz : -1; kind = TK_CPU; }
     else if (key_is(c, "auto.gpumax")) { v = s.gpu_mhz > 0 ? s.gpu_mhz : -1; kind = TK_GPU; }
     else if (epp_row(c)) { v = s.epp; kind = TK_EPP; }
+    else if (key_is(c, "cpu.uncmax")) { v = s.unc_mhz > 0 ? s.unc_mhz : -1; kind = TK_UNC; }
     else if (k >= 0 && strncmp(c->key, "cpu.cores", 9) == 0) { v = s.cores_c[k]; kind = k ? TK_CORE1 : TK_CORE0; }
     if (v < 0) return 0;
     *out = v;
@@ -1838,6 +1937,12 @@ static void fmt_nogpu(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 {
     (void)v;
     ph_ctl *r = ph_ctl_find("radeon.frtc");
+    ph_clk *off = ph_gpu_clk_at(0);
+    if (off && off->off) {
+        lstrcpynW(b, c == &ctls[K_NOGPU] ? L"No GPU clock control yet: only the CPU is slowed." :
+                     L"Run Test clocks, or turn on iGPU clock control (GPU).", n);
+        return;
+    }
     lstrcpynW(b, c == &ctls[K_NOGPU] ? L"No GPU clock control here: only the CPU is slowed." :
               r && !(r->flags & CF_HIDDEN) ? L"Limit FPS in the game or by Radeon's Frame rate target." :
               L"To save GPU power, limit FPS in the game.", n);
@@ -1876,7 +1981,8 @@ static void fmt_power(const ph_ctl *c, int32_t v, wchar_t *b, int n)
         ph_swprintf(t, PH_ARRAY(t), L"%sEPP %d", s.trial == TK_EPP ? L"trying " : L"", s.epp);
         cat(b, n, t);
     }
-    if (s.trial == TK_CPU || s.trial == TK_GPU) cat(b, n, s.trial == TK_CPU ? L"trying CPU" : L"trying GPU");
+    if (s.trial == TK_CPU || s.trial == TK_GPU || s.trial == TK_UNC)
+        cat(b, n, s.trial == TK_CPU ? L"trying CPU" : s.trial == TK_GPU ? L"trying GPU" : L"trying uncore");
     else if (!s.trial && s.bottleneck) cat(b, n, s.bottleneck == 2 ? L"GPU-bound" : L"CPU-bound");
     if (!b[0]) lstrcpynW(b, L"No power reading", n);
 }
@@ -1931,11 +2037,38 @@ static ph_ctl ctls[K_COUNT] = {
                      .order = 407, .flags = TUNE, .min = 0, .step = 50, .unit = L"MHz", .fmt = fmt_mhz, .set = set_store },
     [K_GPUCEIL] = { .key = "auto.gpuceil", .label = L"AutoTDP GPU ceiling", .type = CT_SLIDER, .page = PG_CPU,
                     .order = 408, .flags = TUNE, .min = 0, .step = 50, .unit = L"MHz", .fmt = fmt_mhz, .set = set_store },
+    [K_UNCFLOOR] = { .key = "auto.uncfloor", .label = L"AutoTDP uncore floor", .type = CT_SLIDER, .page = PG_CPU,
+                     .order = 411, .flags = TUNE, .min = 0, .step = 100, .unit = L"MHz", .fmt = fmt_mhz, .set = set_store },
     [K_CORES] = { .key = "auto.cores", .label = L"Find the fewest cores", .type = CT_TOGGLE, .page = PG_CPU,
                   .order = 409, .flags = TUNE, .def = 1, .fmt = fmt_onoff, .set = set_store },
     [K_EPP] = { .key = "auto.epp0", .label = L"EPP while active", .type = CT_CHOICE, .page = PG_CPU,
                 .order = 410, .flags = CF_ADVANCED, .def = EPP_TUNE, .choices = epp_ch, .set = set_store },
+    [K_UNC] = { .key = "auto.unc", .label = L"Find the lowest uncore clock", .type = CT_TOGGLE, .page = PG_CPU,
+                .order = 412, .flags = TUNE, .def = 1, .fmt = fmt_onoff, .set = set_store },
 };
+
+/* the rows of the GPU clock follow the domain in use, which a chip may have only once the user allows it */
+static void gpu_rows(void)
+{
+    ph_clk *g = ph_gpu_clk();
+    int on = dom_usable(g);
+    show(K_GPUMAX, on);
+    show(K_GPUFLOOR, on);
+    show(K_GPUCEIL, on);
+    gpu_ranges(g);
+}
+
+void autotdp_clks_changed(void)
+{
+    if (!ctls[K_GPUMAX].max) return;        /* not registered yet */
+    gpu_rows();
+    if (running) {
+        int no = !dom_usable(ph_gpu_clk());
+        show(K_NOGPU, no);
+        show(K_NOGPU2, no);
+    }
+    ui_refresh();
+}
 
 void autotdp_register_ctls(void)
 {
@@ -1964,7 +2097,7 @@ void autotdp_register_ctls(void)
         ph_ctl *k[] = { &ctls[K_GPUFLOOR], &ctls[K_GPUCEIL] };
         for (int i = 0; i < 2; i++) { k[i]->max = gmax; k[i]->step = gstep; }
         ctls[K_GPUMAX].max = gmax;
-        gpu_ranges(ph_gpu_clk());
+        gpu_rows();
     } else {
         ctls[K_GPUMAX].flags |= CF_HIDDEN;
         ctls[K_GPUFLOOR].flags |= CF_HIDDEN;
@@ -1978,6 +2111,13 @@ void autotdp_register_ctls(void)
     /* with two cores or fewer there is nothing to park */
     if (g_plat.ncores < 3) ctls[K_CORES].flags |= CF_HIDDEN;
     if (!g_plat.epp) ctls[K_EPP].flags |= CF_HIDDEN;
+    ph_clk *u = ph_unc_clk();
+    if (dom_usable(u)) ctls[K_UNCFLOOR].max = u->max_mhz;
+    else {
+        ctls[K_UNCFLOOR].max = 10000;
+        ctls[K_UNCFLOOR].flags |= CF_HIDDEN;
+        ctls[K_UNC].flags |= CF_HIDDEN;
+    }
     ctls[K_ON].flags &= (uint16_t)~CF_HIDDEN;
     ctls[K_TARGET].flags &= (uint16_t)~CF_HIDDEN;
     ctls[K_STATUS].flags &= (uint16_t)~CF_HIDDEN;

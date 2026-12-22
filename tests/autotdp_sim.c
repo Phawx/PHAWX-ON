@@ -108,6 +108,7 @@ void fmt_pct(const ph_ctl *c, int32_t v, wchar_t *b, int n) { (void)c; ph_swprin
 void fmt_mhz(const ph_ctl *c, int32_t v, wchar_t *b, int n) { (void)c; ph_swprintf(b, n, L"%d MHz", v); }
 void ph_register_ctls(ph_ctl *c, int n) { for (int i = 0; i < n; i++) c[i].val = c[i].def; }
 int ui_visible(void) { return 0; }
+void ui_refresh(void) {}
 void ui_toast(const wchar_t *m) { (void)m; }
 void cfg_set_int(const char *s, const char *k, int v) { (void)s; (void)k; (void)v; }
 void cfg_mark_dirty(void) {}
@@ -157,13 +158,27 @@ static int gpu_set_max(ph_clk *d, int mhz)
 }
 static int gpu_reset(ph_clk *d) { return gpu_set_max(d, d->max_mhz); }
 
-static ph_clk cpu_clk = { .name = L"CPU", .min_mhz = 400, .max_mhz = 4800, .step_mhz = 100, .set_max = cpu_set_max,
+static ph_clk cpu_clk = { .name = L"CPU", .min_mhz = 400, .max_mhz = 4800, .step_mhz = 100, .fine_mhz = 50, .set_max = cpu_set_max,
                           .reset = cpu_reset };
-static ph_clk gpu_clk = { .name = L"GPU", .min_mhz = 300, .max_mhz = 2000, .step_mhz = 50, .set_max = gpu_set_max,
+static ph_clk gpu_clk = { .name = L"GPU", .min_mhz = 300, .max_mhz = 2000, .step_mhz = 50, .fine_mhz = 25, .set_max = gpu_set_max,
                           .reset = gpu_reset };
 
+/* a chip that ignores its fixed GPU clock */
+static int gpu_deaf, gpu_refused;
+static int gpu_cur(ph_clk *d, int *mhz) { *mhz = gpu_deaf ? d->max_mhz : cap_gpu; return 0; }
+static int gpu_util(ph_clk *d, int *pct);
+static void gpu_gone(ph_clk *d) { gpu_refused++; d->off = 1; }
+
+/* the uncore; the machine has one only in the scenarios that say so */
+#define UNC_TOP 4000
+static int has_unc, cap_unc = UNC_TOP;
+static int unc_set_max(ph_clk *d, int mhz) { (void)d; cap_unc = mhz; return 0; }
+static int unc_reset(ph_clk *d) { cap_unc = d->max_mhz; return 0; }
+static ph_clk unc_clk = { .name = L"Uncore", .min_mhz = 800, .max_mhz = UNC_TOP, .step_mhz = 100, .set_max = unc_set_max, .reset = unc_reset };
+ph_clk *ph_unc_clk(void) { return has_unc ? &unc_clk : NULL; }
+
 ph_clk *ph_cpu_clk(void) { return &cpu_clk; }
-ph_clk *ph_gpu_clk(void) { return no_gpu ? NULL : &gpu_clk; }
+ph_clk *ph_gpu_clk(void) { return no_gpu || gpu_clk.off ? NULL : &gpu_clk; }
 int ph_gpu_clk_count(void) { return !no_gpu; }
 ph_clk *ph_gpu_clk_at(int i) { (void)i; return &gpu_clk; }
 void ph_select_gpu_clk(int i) { (void)i; }
@@ -325,6 +340,9 @@ typedef struct {
     int   from, to, like;
     float over, off, sht, fmin; /* fmin: frames a second, counted */
     int   gap_s;
+    int   unc;                  /* the machine has an uncore clock */
+    float unc_c, unc_g;         /* how much longer the CPU's and the GPU's part take at half of it */
+    int   deaf;                 /* the GPU clock is a fixed one that the chip ignores */
     int   no_game;              /* nothing in front is a game: nothing is tuned, and it hardly wakes */
 } scen;
 
@@ -351,7 +369,7 @@ static int hitched, untold;
 
 /* over from..to, and the first ten seconds after a change */
 static int w_on;
-static double w_frames, w_p, w_f, w_n, w_short, w_gap, w_run, ch_short, w_cap, w_cores;
+static double w_frames, w_p, w_f, w_n, w_short, w_gap, w_run, ch_short, w_cap, w_cores, w_unc;
 static uint64_t refuse_end;
 static uint64_t back_t;             /* the game came back or appeared, and AutoTDP saw it */
 static int seen_ms = -1, was_game;
@@ -372,6 +390,14 @@ static int allowed(int cls, int n)
     DWORD pct = ws_get(cls ? &G_CPMAX1 : &G_CPMAX0);
     int k = S->round_up ? (int)((pct * (DWORD)n + 99) / 100) : (int)(pct * (DWORD)n / 100);
     return PH_CLAMP(k, 1, n);
+}
+
+static int unc_at = UNC_TOP;        /* what eval_at runs with */
+static double unc_slow(double part) { return 1.0 + part * ((double)UNC_TOP / unc_at - 1.0); }
+static double unc_w(void)
+{
+    double v = 0.65 + unc_at * 0.00011;
+    return S->unc ? 0.7 * unc_at / 1000.0 * v * v : 0.0;
 }
 
 static int epp_now(void) { return (int)ws_get(g_plat.hybrid ? &G_EPP1 : &G_EPP0); }
@@ -396,7 +422,9 @@ static void eval_at(int ccap, int gcap, int np, int ne, int epp, double wc, doub
     int fp = main_p ? np - 1 : 0, fe = main_p ? ne : ne - 1;
     int wp_ = IMIN(fp, S->threads), we = IMIN(fe, S->threads - wp_);
     double capw = wp_ * sp + we * se;
-    double wm = S->w_main * wc, wpar = S->w_par * wc, g = S->w_gpu * wg * gscale;
+    if (S->deaf) gcap = 2000;
+    double uc = unc_slow(S->unc_c), ug = unc_slow(S->unc_g);
+    double wm = S->w_main * wc * uc, wpar = S->w_par * wc * uc, g = S->w_gpu * wg * gscale * ug;
     double ftmin = limit_now > 0 ? 1000.0 / limit_now : 0.0, f = ccap;
     for (int pass = 0; pass < 2; pass++) {
         double tm = wm * 1000.0 / (f * s_main), tp = capw > 0 ? wpar * 1000.0 / (f * capw) : 0.0;
@@ -422,6 +450,7 @@ static void eval_at(int ccap, int gcap, int np, int ne, int epp, double wc, doub
     pc += 0.01 * ((NP - np) + (NE - ne));
     double gb = o->t_gpu / o->ft, vg = vgpu(gcap);
     o->p_gpu = 5.9 * gcap / 1000.0 * vg * vg * gb + 0.3 + 0.9 * gb;
+    pc += unc_w();
     o->p_cpu = pc;
     o->p_sys = (pc + o->p_gpu) * 1.1 + 3.5;
 }
@@ -566,6 +595,7 @@ static void plant(double dt)
     wob_c += -wob_c * a + nrand() * sqrt(a) * 0.05;
     wob_g += -wob_g * a + nrand() * sqrt(a) * 0.05;
     int np = cur_np(), ne = cur_ne();
+    unc_at = cap_unc;
     eval(cap_cpu, cap_gpu, np, ne, epp_now(), 1.0 + wob_c, 1.0 + wob_g, &now_pv);
     pv *o = &now_pv;
     draw_frames((double)T);
@@ -599,6 +629,7 @@ static void plant(double dt)
         w_p += o->p_sys * dt;
         w_f += o->fps * dt;
         w_cap += cap_cpu * dt;
+        w_unc += cap_unc * dt;
         w_cores += total * dt;
         if (is_short) { w_short += dt; w_run += dt; w_gap = fmax(w_gap, w_run); }
         else w_run = 0;
@@ -675,6 +706,8 @@ static void timers(int ms)
         if (timer_t && T >= timer_t) timer_f(g_main, WM_TIMER, 1, 0);
     }
 }
+
+static int gpu_util(ph_clk *d, int *pct) { (void)d; *pct = (int)(now_pv.t_gpu / now_pv.ft * 100); return 0; }
 
 static BOOL sim_close(HANDLE h) { return h == fake_thr ? TRUE : CloseHandle(h); }
 
@@ -756,22 +789,25 @@ static FARPROC sim_gpa(HMODULE m, LPCSTR name)
 
 /* ---------- the best the machine can do ---------- */
 
-typedef struct { double p; int c, g, np, ne, epp; } best;
+typedef struct { double p; int c, g, np, ne, epp, unc; } best;
 
 static best oracle(int target)
 {
-    best b = { 1e9, 0, 0, 0, 0, 0 };
+    best b = { 1e9 };
     int pmin = NE ? 2 : 2, emin = NE ? 1 : 0;
     for (int c = 1500; c <= 4800; c += 100)
         for (int g = S->no_gpu ? 2000 : 750; g <= 2000; g += 50)
             for (int np = pmin; np <= NP; np++)
                 for (int ne = emin; ne <= NE; ne++)
-                    for (int e = 0; e <= 60; e += 20) {
-                        pv o;
-                        eval(c, g, np, ne, e, 1.0, 1.0, &o);
-                        if (o.fps < target * 0.975 || o.p_sys >= b.p) continue;
-                        b = (best){ o.p_sys, c, g, np, ne, e };
-                    }
+                    for (int e = 0; e <= 60; e += 20)
+                        for (int u = S->unc ? 800 : UNC_TOP; u <= UNC_TOP; u += 400) {
+                            pv o;
+                            unc_at = u;
+                            eval(c, g, np, ne, e, 1.0, 1.0, &o);
+                            if (o.fps < target * 0.975 || o.p_sys >= b.p) continue;
+                            b = (best){ o.p_sys, c, g, np, ne, e, u };
+                        }
+    unc_at = UNC_TOP;
     return b;
 }
 
@@ -779,6 +815,7 @@ static best oracle(int target)
 static pv stock(void)
 {
     pv o;
+    unc_at = UNC_TOP;
     eval(4800, 2000, NP, NE, 33, 1.0, 1.0, &o);
     return o;
 }
@@ -862,6 +899,13 @@ static const scen scens[] = {
     { "a game without a frame, a line short of its screen", GAME45, 300, 1, .windowed = SIM_LINE, .from = 200, .over = 0.15f },
     { "a program without a frame, maximized", GAME45, 60, 1, .other_s = 1, .other_len = 59, .other_fps = 60, .other_kind = SIM_WORK, .no_game = 1 },
     { "a program with a frame as wide as the screen", GAME45, 60, 1, .other_s = 1, .other_len = 59, .other_fps = 60, .other_kind = SIM_WIDE, .no_game = 1 },
+    { "uncore clock, a game that hardly uses memory, hybrid", 1, 6, 12, 18, 4, 0, 60, 2000, 1, 1, 0, 1, 0, 700, 1,
+      .unc = 1, .unc_c = 0.04f, .unc_g = 0.03f, .from = 300, .over = 0.12f, .sht = 0.03f },
+    { "uncore clock, a game that lives off memory, hybrid", 1, 8, 20, 18, 4, 0, 60, 2000, 1, 1, 0, 1, 0, 700, 1,
+      .unc = 1, .unc_c = 0.5f, .unc_g = 0.5f, .from = 300, .over = 0.12f, .sht = 0.03f },
+    { "uncore clock, GPU work x1.5 at 350 s, hybrid", 1, 6, 12, 16, 4, 60, 60, 2000, 1, 1, 350, 1.5f, 0, 700, 1,
+      .unc = 1, .unc_c = 0.1f, .unc_g = 0.2f, .from = 350, .over = 0.14f, .sht = 0.04f, .gap_s = 3 },
+    { "a fixed GPU clock that the chip ignores", 0, 6, 16, 22, 4, 0, 80, 2000, 1, 1, 0, 1, 0, 300, 0, .deaf = 1, .from = 60, .off = 0.8f },
 };
 
 static void machine(int hybrid)
@@ -913,12 +957,16 @@ static int judge(const scen *s, int ok, int mode)
     int f_over = s->over > 0 && over > s->over, f_off = s->off > 0 && rel < s->off, f_sht = s->sht > 0 && sh > s->sht,
         f_gap = s->gap_s && w_gap > s->gap_s * 1000.0, f_seen = s->other_s && !s->no_game && !s->stops && (seen_ms < 0 || seen_ms > 1200),
         f_min = s->fmin > 0 && fc < s->fmin, f_user = s->user_s && max_p > s->user_p, f_tries = s->broken_s && (untold || broken_tries > s->broken_len * 3 / 2);
-    ok &= !f_over && !f_off && !f_sht && !f_gap && !f_seen && !f_min && !(s->pause_s && pause_restored != 1) && !f_user && !f_tries;
+    int f_deaf = s->deaf && gpu_refused != 1, f_unc = cap_unc != UNC_TOP;
+    ok &= !f_deaf && !f_unc && !f_over && !f_off && !f_sht && !f_gap && !f_seen && !f_min && !(s->pause_s && pause_restored != 1) && !f_user && !f_tries;
     if (mode == RUN_SHOW || in_table)
         printf("  %.2f W (off %.2f, best %.2f), %.1f fps (off %.1f), short %.1f%%, %.1f s in one go; %.1f frames counted; CPU %.0f, %.1f cores\n",
                p, off.p_sys, b.c ? b.p : 0.0, f, off.fps, sh * 100, w_gap / 1000, fc, w_cap / n, w_cores / n);
     if ((mode == RUN_SHOW || in_table) && s->other_s && !s->stops)
         printf("  the game was seen %d ms after it came to the front; PresentMon read %d times in %d s\n", seen_ms, simfps_wakes, s->dur_s);
+    if (f_deaf) printf("    FAIL seed %d: a clock that is ignored was given up %d times\n", seed, gpu_refused);
+    if (f_unc) printf("    FAIL seed %d: the uncore stays at %d MHz\n", seed, cap_unc);
+    if (s->unc && (mode == RUN_SHOW || in_table)) printf("  uncore %.0f MHz, best %d\n", w_unc / n, b.unc);
     if (f_over) printf("    FAIL seed %d: power %.1f%% above the best\n", seed, over * 100);
     if (f_off) printf("    FAIL seed %d: %.1f%% of the frame rate without AutoTDP\n", seed, rel * 100);
     if (f_sht) printf("    FAIL seed %d: frames short %.1f%% of the time\n", seed, sh * 100);
@@ -975,6 +1023,13 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
     cap_gpu = gpu_clk.max_mhz;
     game_on = 1;
     no_gpu = s->no_gpu;
+    has_unc = s->unc;
+    cap_unc = UNC_TOP;
+    gpu_refused = gpu_clk.off = 0;
+    gpu_deaf = gpu_clk.fixed = s->deaf;
+    gpu_clk.cur = s->deaf ? gpu_cur : NULL;
+    gpu_clk.util = s->deaf ? gpu_util : NULL;
+    gpu_clk.refused = gpu_gone;
     has_profile = s->profile;
     clk_broken = gpu_broken = broken_tries = 0;
     refuse_end = timer_t = 0;
@@ -987,7 +1042,7 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
     next_load = (double)T + s->load_s * 1000.0 * urand();
     load_end = 0;
     w_on = 0;
-    w_frames = w_p = w_f = w_n = w_short = w_gap = w_run = ch_short = w_cap = w_cores = 0;
+    w_frames = w_p = w_f = w_n = w_short = w_gap = w_run = ch_short = w_cap = w_cores = w_unc = 0;
     seen_ms = -1;
     simfps_init();
 
@@ -1029,7 +1084,7 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
         int bad = 0;
         publish(ph_ms(), 0, (float)fps_avg, -1, -1.0f, 0);
         if (autotdp_live(&ctls[K_CPUMAX], &v) == 0 || (v != cap_cpu && !s->clobber)) bad = 1;
-        if (!no_gpu && (autotdp_live(&ctls[K_GPUMAX], &v) == 0 || v != cap_gpu)) bad = 2;
+        if (!no_gpu && !gpu_clk.off && (autotdp_live(&ctls[K_GPUMAX], &v) == 0 || v != cap_gpu)) bad = 2;
         if (!autotdp_live(&ep, &v) || v != end_epp) bad = 3;
         /* a kind of core it does not manage (at its floor already, as the user set) stays the user's */
         if (s->hybrid && (kn[KN_CORE1].on ? !autotdp_live(&pc, &v) || v != kn[KN_CORE1].cur : autotdp_owns(&pc))) bad = 4;
@@ -1167,7 +1222,7 @@ static int texts_fit(void)
     S = &none;
     machine(1);
     running = 1;
-    for (int trial = TK_NONE; trial <= TK_EPP; trial++)
+    for (int trial = TK_NONE; trial <= TK_UNC; trial++)
         for (int i = 0; i < 8; i++) {
             st = (ph_auto_state){ .fps = 188, .target = 188, .cpu_mhz = 5800, .gpu_mhz = i & 1 ? 2800 : 0,
                                   .bottleneck = i & 2 ? 1 : 2, .power_mw = i & 4 ? 88800 : 188000, .cores = 20, .cores_on = 20,
