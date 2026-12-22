@@ -1,6 +1,6 @@
 # Phawx ON
 
-Phawx ON is a small, open-source performance tuning app for Windows handhelds and laptops. It is a native C tray app of about 460 KB (PawnIO modules included) with no runtime dependencies. It adds a Steam Deck–style quick-access overlay where you set TDP, EPP, CPU and GPU clocks, and hybrid P/E core behaviour. It also has an **AutoTDP** mode that holds a target frame rate with as little power as it can: the lowest CPU and GPU clocks, the fewest unparked cores and the laziest EPP that still reach it, checked against what the machine actually draws.
+Phawx ON is a small, open-source performance tuning app for Windows handhelds and laptops. It is a native C tray app of about 490 KB (PawnIO modules included) with no runtime dependencies. It adds a Steam Deck–style quick-access overlay where you set TDP, EPP, CPU and GPU clocks, and hybrid P/E core behaviour. It also has an **AutoTDP** mode that holds a target frame rate with as little power as it can: the lowest CPU and GPU clocks, the fewest unparked cores and the laziest EPP that still reach it, checked against what the machine actually draws.
 
 It is built to be a good citizen:
 
@@ -27,7 +27,7 @@ See [docs/FEATURES.md](docs/FEATURES.md) in the repository for the full feature 
 - **TDP.**
   - Intel: PL1/PL2 and their time windows, through MSR 0x610 with the real power units.
   - AMD Ryzen APUs (Raven through Strix Halo): sustained, boost, slow and APU slow limits, time constants and temperature limit, through the SMU.
-  - Three presets of your own on the CPU page, picked on the Quick page or with a hotkey.
+  - Three presets of your own on the CPU page, picked on the Quick page or with a hotkey. Picking one sets the TDP once, like moving its slider; the row shows the preset that the TDP matches now, or *Other*.
 - **Undervolting**, where the hardware allows it: Intel chips with an open voltage control, AMD Ryzen APUs with Curve Optimizer, Radeon, NVIDIA and Arc cards. Many newer Intel chips lock it, and Phawx ON then shows no such row.
 - **EPP.** Windows energy performance preference, set separately for P-cores and E-cores on hybrid CPUs. There a P-core or E-core value counts for its cores, whatever the general one says.
 - **Cores.** On the Quick page, how many cores Windows may keep unparked: **P-cores** and **E-cores** on a hybrid CPU, **Cores** on one with a single kind, as a count ("4 of 6"). The CPU page has the minimum unparked, per-class clock caps and the thread scheduling policy (prefer P or E cores).
@@ -51,9 +51,9 @@ See [docs/FEATURES.md](docs/FEATURES.md) in the repository for the full feature 
 - **Test clocks.** Finds the highest clocks that still add speed, and the lowest that still save energy, for the CPU, the GPU and the uncore of your PC, so that AutoTDP stays between them.
 - **Per-game profiles** (off by default). Save the current settings for the game in front, including whether AutoTDP is on. They load automatically whenever that game is in the foreground.
 - **Plugged in and on battery.** A setting can have its own value on battery. The switch at the top of the Quick page picks which set you are editing, and Phawx ON swaps them when you plug in or unplug.
-- **Hotkeys.** Ctrl+Alt+Up/Down step the TDP and Ctrl+Alt+Shift+Up/Down the GPU max clock, with a toast showing the new value. Ten more actions can get keys of your own in Settings.
+- **Hotkeys.** Ctrl+Alt+Up/Down step the TDP and Ctrl+Alt+Shift+Up/Down the GPU max clock, with a toast showing the new value. Every action, these too, can get keys of your own or a gamepad combination in Settings. Two of them start a program or script of yours. See [Hotkeys](#hotkeys).
 - **Session log** for testers (off by default): one CSV line per second while AutoTDP runs a game.
-- **Display.** Refresh rate and resolution, how lower resolutions fill the screen (Radeon and Intel), integer scaling, Virtual Super Resolution, Vari-Bright, and extra refresh rates (Radeon).
+- **Display.** Resolution, how lower resolutions fill the screen (Radeon and Intel), integer scaling, Virtual Super Resolution, Vari-Bright, and extra refresh rates (Radeon). The refresh rate is on the Quick page, and *Screen follows the FPS target* there picks the lowest one that shows every frame equally long.
 - **Sleep.** When a sleeping PC hibernates, whether the network, timers and devices may wake it, and hibernating again after it woke in a bag.
 - **System.** Game Mode, Game Bar capture, GPU hardware scheduling, touch keyboard, Modern Standby override, and GPD Win Mini fan control. Game Mode, Game Bar capture and the touch keyboard go back when Phawx ON exits. GPU hardware scheduling and Disable Modern Standby need a Windows restart, so they stay; Default puts the old value back, also later.
 
@@ -101,7 +101,7 @@ To uninstall:
 | Gamepad | Press **Guide** (Xbox button, or PS on a DualSense or DualShock 4). **Back + Start** works too. On a ROG Ally the Armoury Crate and Command Center keys work too. To use your own combo, go to Settings → *Open menu combo*, then hold the buttons you want. Hold X on that row to go back to the default. |
 | Touch | Swipe left from the top-right edge of the screen. On Windows 11 the same swipe can open the notification centre. On Windows Pro, Group Policy *Allow edge swipe* (Computer Configuration → Administrative Templates → Windows Components → Edge UI) turns that off. |
 | Tray icon | Click to toggle. Right-click for AutoTDP, Start with Windows and Exit. |
-| Keyboard | **Ctrl + Alt + P** (and Ctrl + Alt + arrows to step TDP and GPU clock without opening it). If another program already uses Ctrl+Alt+P, Settings → *Open menu combo* says so. Turn off Settings → *TDP and GPU hotkeys* if you need Ctrl+Alt+Up/Down elsewhere, for example in VS Code. |
+| Keyboard | **Ctrl + Alt + P** (and Ctrl + Alt + arrows to step TDP and GPU clock without opening it). If another program already uses Ctrl+Alt+P, Settings → *Open menu combo* says so; pick other keys at *Open the menu* under Hotkeys. Turn off Settings → *TDP and GPU hotkeys* if you need Ctrl+Alt+Up/Down elsewhere, for example in VS Code. |
 
 The overlay never takes focus from the game. **The game still sees the controller while the overlay is open**, so pause it first. In exclusive full screen the overlay can be open but hidden behind the game (Phawx ON plays a sound): use borderless or windowed full screen.
 
@@ -110,7 +110,7 @@ The overlay never takes focus from the game. **The game still sees the controlle
 | Gamepad | Touch / mouse | Action |
 |---|---|---|
 | D-pad / left stick up/down | Tap, or swipe up and down anywhere to scroll | Select a row |
-| D-pad left/right | Drag the slider sideways, or tap its line | Change the value |
+| D-pad left/right (held: it repeats, on a long slider in bigger and bigger steps) | Drag the slider sideways, or tap its line | Change the value |
 | A | Tap | Toggle or run the selected item |
 | LB / RB | Tap a tab | Switch page |
 | Hold X (the left face button) or R on the keyboard, about half a second | Touch and hold for 2 seconds (mouse: half a second) | Reset the setting to **Default** (Phawx ON stops managing it). A bar under the row shows the progress. On *Open menu combo* it restores the default combo. |
@@ -118,9 +118,9 @@ The overlay never takes focus from the game. **The game still sees the controlle
 | On a fan curve: left/right picks a point, A starts editing it, up/down change it by 5 %, A or B ends | Drag a point up or down; hold the graph to reset it | Edit the fan curve |
 | B | × at the top | Close the menu |
 
-Holding only resets saved settings. On a setting that is already at Default it just says *Already at Default*, and on a row locked by AutoTDP *Managed by AutoTDP*. On actions, links and the plugin switches a long press is an ordinary tap. A touch or click that moves more than about 10 pixels is not a tap or a hold: moving up or down scrolls, also when it starts on a slider or beside a curve's points; moving sideways on a slider's line moves the slider, elsewhere it cancels. Windows' own press-and-hold ring, pen feedback and flicks are turned off in the overlay.
+Holding only resets saved settings. On a setting that is already at Default it just says *Already at Default*, and on a row locked by AutoTDP *Managed by AutoTDP*. On actions, links, the plugin switches and rows that only show what holds now (*TDP preset*, *Start with Windows*) a long press is an ordinary tap. A touch or click that moves more than about 10 pixels is not a tap or a hold: moving up or down scrolls, also when it starts on a slider or beside a curve's points; moving sideways on a slider's line moves the slider, elsewhere it cancels. Windows' own press-and-hold ring, pen feedback and flicks are turned off in the overlay.
 
-Sliders take effect about half a second after you stop, switches and lists at once. A new resolution or refresh rate asks *Keep this mode?* and goes back after 15 seconds without an answer. Settings marked in red ask first, and a TDP or temperature limit well above the one your device started with asks once. Advanced options are hidden until you turn on **Settings → Show advanced options**. **Settings → UI scale** makes the overlay smaller or larger (75–200 % of the monitor's own scaling).
+Sliders take effect about half a second after you stop, switches and lists at once. A resolution or refresh rate that this monitor has not shown before asks *Keep this mode?* and goes back after 15 seconds without an answer. Once kept, it is not asked about again. Settings marked in red ask first, and a TDP or temperature limit well above the one your device started with asks once. Advanced options are hidden until you turn on **Settings → Show advanced options**. **Settings → UI scale** makes the overlay smaller or larger (75–200 % of the monitor's own scaling).
 
 The overlay never takes keyboard focus from the game, so while it is open Phawx ON watches the R key without taking it: the game sees R too. AutoTDP is turned on and off with the **AutoTDP** switch at the top of the Quick page, or from the tray icon.
 
@@ -186,6 +186,8 @@ Per-game profiles are off until you turn on **Settings → Per-game profiles**, 
 
 A profile also remembers whether AutoTDP is on, and its target. Settings with an on-battery value keep it per profile too.
 
+**Without the game in front:** Settings → *Profiles of other programs* → *New profile for* lists the last programs that were in front since Phawx ON started, and *Pick a file* takes any other. *Save the settings now as its profile* saves what is in force. *Saved profiles* lists all of them, and *Delete this profile* deletes the one shown.
+
 Phawx ON switches to a profile when its game comes to the front and back to your global settings when another program does, or when the game has closed. A look at the desktop or File Explorer does not switch while the game runs. *Delete current game profile* shows whose it is and asks first. *Revert everything to defaults* keeps saved profiles but turns per-game profiles off. Profiles work without PresentMon. If you saved profiles with Phawx ON 1.0, profiles stay on after the update.
 
 ### Plugins
@@ -212,6 +214,20 @@ The zip also has two device plugins, both off by default and both new and not ye
 - **Legion Go** (`plugins\legiongo\`): the performance mode (Quiet, Balanced, Performance) and fan full speed, through Lenovo's WMI interface.
 
 Each one checks the maker and model and does nothing on any other machine.
+
+### Hotkeys
+
+Settings → **Hotkeys** lists every action: open the menu, TDP and GPU max clock up and down, AutoTDP, next FPS target, TDP presets, refresh rate, power mode, fan mode, per-game profiles, and *Start program 1* and *2*. Select one and press the new keys: Ctrl, Alt or Win with another key, or F13 to F24 alone. Keys that another program or another action already has are refused, with the reason. Hold X on a row to put it back.
+
+- **Gamepad combinations.** Select an action and hold **Back, Start or Guide with one or more other buttons** instead, such as Back + D-pad up. None is set at first. They work with the menu closed, and only when no other button is down (a trigger may be). The game sees the buttons too, so Guide is the safest: games never get it, though Windows' Game Bar and Steam may react to it. When a combination contains the one that opens the menu, the menu opens as you let go instead of as you press.
+- **On battery** a hotkey changes the battery's value, as the menu does. While the menu shows the other set of values, that one is changed.
+- **Your own programs.** Pick a program, script or shortcut at *Program 1* or *2*. It starts with your normal rights, not as administrator, the way a double click in Explorer would start it. Explorer has to be running for that.
+- **Sound for hotkeys** (off by default) plays Windows' own sounds when a hotkey worked or did not: over a game in exclusive full screen no message can be seen.
+- **Refresh rate.** The key switches at once between modes this monitor has shown before. A new one opens the menu and asks.
+
+### Screen follows the FPS target
+
+On the Quick page, off by default. While AutoTDP runs with a custom target, it sets the lowest refresh rate your screen offers that is a whole multiple of the target: 40, 80 or 120 Hz for 40 FPS. Each frame then stays on screen equally long, and a low refresh rate needs less power. Your own refresh rate comes back when AutoTDP stops or when you turn this off. If no rate fits, nothing changes. A rate this monitor has not shown before asks *Keep this mode?* once.
 
 ## Build
 
