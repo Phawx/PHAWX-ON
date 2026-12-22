@@ -80,7 +80,7 @@ sim: $(SIM)
 # and tests/hidpad_test.c (HID gamepad report parsing)
 HOSTCC ?= gcc
 TEST = build/logic_test
-$(TEST): tests/logic_test.c tests/native/windows.h src/config.c src/registry.c src/sessionlog.c $(wildcard src/*.h)
+$(TEST): tests/logic_test.c tests/native/windows.h src/config.c src/registry.c src/sessionlog.c src/cpu/intel.c $(wildcard src/*.h)
 	@mkdir -p build
 	$(HOSTCC) -O1 -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
 		-Itests/native -Isrc -o $@ $<

@@ -14,8 +14,10 @@
 #define GFX_LO 200
 
 static int fam = AF_UNKNOWN;
-static int32_t orig[S_COUNT];
-static uint32_t wrote;
+static int32_t orig[S_COUNT], now[S_COUNT];    /* from before the first write, -1 = cannot be read; last sent, 0 = none */
+static uint32_t wrote;                         /* the chip may not hold the original of these */
+static uint64_t sent_ms;
+static int redo;
 static int32_t pwr_mw = -1, temp_c = -1;
 static int gfx_hi = 1600;
 
@@ -36,11 +38,40 @@ enum {
 };
 static ph_ctl ctls[C_N];
 
+/* what a run that is ended leaves behind, for the next one */
+typedef struct { uint64_t cc6; uint32_t wrote; int32_t cpb, orig[S_COUNT], now[S_COUNT]; } saved;
+
+static void journal(void)
+{
+    saved j = { cc6_wrote ? cc6_orig : ~0ull, wrote, cpb_wrote ? cpb_orig : -1, { 0 }, { 0 } };
+    memcpy(j.orig, orig, sizeof orig);
+    memcpy(j.now, now, sizeof now);
+    jr_put(JR_BOOT, L"Smu", &j, wrote || cpb_wrote || cc6_wrote ? sizeof j : 0);
+}
+
 static int smu_apply(int s, int32_t v)
 {
+    uint32_t w = wrote;
+    int32_t o = now[s];
+    wrote |= 1u << s;
+    /* AutoTDP moves the clocks all the time: that they were written is enough */
+    if (s != S_MAX_GFXCLK && s != S_MIN_GFXCLK) now[s] = v;
+    if (wrote != w || now[s] != o) journal();
     int r = smu_set(s, (uint32_t)v);
-    if (r == 0) wrote |= 1u << s;
+    sent_ms = ph_ms();
+    if (r) {
+        wrote = w;
+        now[s] = o;
+        journal();
+    }
     return r;
+}
+
+static void smu_done(int s)
+{
+    if (!(wrote & (1u << s))) return;
+    wrote &= ~(1u << s);
+    journal();
 }
 
 static int fail(ph_ctl *c, int r)
@@ -57,41 +88,106 @@ static int pm_mw(int field, int32_t *out)
     return 0;
 }
 
-static int get_tdp(ph_ctl *c, int32_t *out)   { return pm_mw(PM_STAPM_LIM, out); }
-static int get_boost(ph_ctl *c, int32_t *out) { return pm_mw(PM_FAST_LIM, out); }
-static int get_slow(ph_ctl *c, int32_t *out)  { return pm_mw(PM_SLOW_LIM, out); }
-static int get_apuslow(ph_ctl *c, int32_t *out) { return pm_mw(PM_APU_SLOW_LIM, out); }
+static const int8_t pm_of[S_COUNT] = {
+    [S_STAPM_LIMIT] = PM_STAPM_LIM, [S_FAST_LIMIT] = PM_FAST_LIM, [S_SLOW_LIMIT] = PM_SLOW_LIM,
+    [S_APU_SLOW_LIMIT] = PM_APU_SLOW_LIM, [S_TCTL_TEMP] = PM_TCTL_LIM
+};
 
-static int get_tctl(ph_ctl *c, int32_t *out)
+static int pm_limit(int s, int32_t *out)
 {
     float f;
+    if (s != S_TCTL_TEMP) return pm_mw(pm_of[s], out);
     if (smu_pm_get(PM_TCTL_LIM, &f) || f < 40.0f || f > 125.0f) return -1;
     *out = (int32_t)(f + 0.5f);
     return 0;
 }
 
-static int set_tdp(ph_ctl *c, int32_t mw)
+/* what was sent last, since the table lags behind it; amd_tick compares the two */
+static int get_limit(ph_ctl *c, int32_t *out)
 {
-    ph_ctl *b = &ctls[C_BOOST], *sl = &ctls[C_SLOW];
-    int32_t fast = -1, cur;
-    if (b->active) fast = b->val > mw ? b->val : mw;
-    /* a fast limit that cannot be read may be below the new one (Van Gogh ships 15/15/15 W) */
-    else if (pm_mw(PM_FAST_LIM, &cur) || cur < mw) fast = mw;
-    if (fast > 0 && smu_has(S_FAST_LIMIT)) smu_apply(S_FAST_LIMIT, fast);
-    if (!sl->active && smu_has(S_SLOW_LIMIT)) smu_apply(S_SLOW_LIMIT, mw);
-    return fail(c, smu_apply(S_STAPM_LIMIT, mw));
+    if (now[c->arg] <= 0) return pm_limit(c->arg, out);
+    *out = now[c->arg];
+    return 0;
 }
 
-static int set_boost(ph_ctl *c, int32_t mw)
+/* A limit as the rows want it: its own row, else what the TDP asks of it, else the original.
+   The slow limit follows the TDP, the fast one is at least that. */
+static int32_t want(int s)
 {
-    ph_ctl *t = &ctls[C_TDP];
-    if (t->active && t->val > mw) mw = t->val;
-    return fail(c, smu_apply(S_FAST_LIMIT, mw));
+    const ph_ctl *t = &ctls[C_TDP], *own = s == S_FAST_LIMIT ? &ctls[C_BOOST] : s == S_SLOW_LIMIT ? &ctls[C_SLOW] : NULL;
+    int32_t tdp = t->active ? t->val : 0, v = own && own->active ? own->val : orig[s];
+    if (s == S_STAPM_LIMIT || (s == S_SLOW_LIMIT && !own->active)) return tdp ? tdp : v;
+    return s == S_FAST_LIMIT && v < tdp ? tdp : v;
+}
+
+static int send(int s, int force)
+{
+    int32_t v = want(s);
+    if (v <= 0) return -1;
+    if (!smu_has(s) || (!force && !(wrote & (1u << s)) && v == orig[s])) return 0;
+    int r = smu_apply(s, v);
+    if (!r && v == orig[s]) smu_done(s);
+    return r;
+}
+
+static int set_limit(ph_ctl *c, int32_t mw)
+{
+    int32_t ov = c->val;
+    uint8_t oa = c->active;
+    redo = 0;
+    c->val = mw;
+    c->active = 1;
+    if (c->arg == S_STAPM_LIMIT) {
+        send(S_FAST_LIMIT, 0);
+        send(S_SLOW_LIMIT, 0);
+    }
+    int r = send(c->arg, 1);
+    if (r) {
+        c->val = ov;
+        c->active = oa;
+    }
+    return fail(c, r);
 }
 
 static int set_smu(ph_ctl *c, int32_t v)
 {
     return fail(c, smu_apply(c->arg, v));
+}
+
+/* c is at Default already: back to the original, or to what the other rows still ask for */
+static void release_smu(ph_ctl *c)
+{
+    static const uint8_t tdp_set[] = { S_FAST_LIMIT, S_SLOW_LIMIT, S_STAPM_LIMIT };
+    int tdp = c->arg == S_STAPM_LIMIT;
+    for (int i = 0; i < (tdp ? 3 : 1); i++) {
+        int s = tdp ? tdp_set[i] : c->arg;
+        if ((wrote & (1u << s)) && send(s, 0)) c->flags |= CF_KEPT;
+    }
+}
+
+static int sub_kept(const ph_ctl *c, wchar_t *b, int n)
+{
+    lstrcpynW(b, L"A change stays until Windows restarts", n);
+    return TONE_DIM;
+}
+
+/* firmware and vendor tools send limits too, often a moment after plugging in */
+static void check_limits(void)
+{
+    int32_t v;
+    int off = 0;
+    if (redo >= 3 || ph_ms() - sent_ms < 3000 || !smu_pm_ok()) return;
+    for (int s = 0; s < S_COUNT; s++) {
+        if (!(wrote & (1u << s)) || orig[s] <= 0 || pm_limit(s, &v)) continue;
+        int32_t d = v - now[s];
+        if (d < 0) d = -d;
+        if (d <= (s == S_TCTL_TEMP ? 1 : 1000)) continue;
+        ph_log("amd: limit %d was changed to %d, setting %d again", s, (int)v, (int)now[s]);
+        smu_apply(s, now[s]);
+        off = 1;
+    }
+    if (!off) redo = 0;
+    else if (++redo == 3) ui_toast(L"TDP does not stay at the set value");
 }
 
 static int gclk_max(ph_clk *d, int mhz)  { return smu_apply(S_MAX_GFXCLK, PH_CLAMP(mhz, GFX_LO, gfx_hi)) ? -1 : 0; }
@@ -110,6 +206,15 @@ static ph_clk gpu_clk = {
 static int set_gmax(ph_ctl *c, int32_t v) { return gclk_max(&gpu_clk, v); }
 static int set_gmin(ph_ctl *c, int32_t v) { return gclk_min(&gpu_clk, v); }
 
+/* the chip does not tell the clocks it had: Default is its full range */
+static void release_gfx(ph_ctl *c)
+{
+    int s = c == &ctls[C_GMAX] ? S_MAX_GFXCLK : S_MIN_GFXCLK;
+    if (!(wrote & (1u << s))) return;
+    if (smu_apply(s, s == S_MAX_GFXCLK ? gfx_hi : GFX_LO)) c->flags |= CF_KEPT;
+    else smu_done(s);
+}
+
 static int get_cpb(ph_ctl *c, int32_t *out)
 {
     uint64_t v;
@@ -120,9 +225,23 @@ static int get_cpb(ph_ctl *c, int32_t *out)
 
 static int set_cpb(ph_ctl *c, int32_t on)
 {
-    if (drv_rmw_all(MSR_HWCR, HWCR_CPBDIS, on ? 0 : HWCR_CPBDIS)) return -1;
+    int was = cpb_wrote;
     cpb_wrote = 1;
-    return 0;
+    if (!was) journal();
+    return drv_rmw_all(MSR_HWCR, HWCR_CPBDIS, on ? 0 : HWCR_CPBDIS) ? -1 : 0;
+}
+
+static void cpb_restore(void)
+{
+    if (!cpb_wrote || drv_rmw_all(MSR_HWCR, HWCR_CPBDIS, cpb_orig ? 0 : HWCR_CPBDIS)) return;
+    cpb_wrote = 0;
+    journal();
+}
+
+static void release_cpb(ph_ctl *c)
+{
+    cpb_restore();
+    if (cpb_wrote) c->flags |= CF_KEPT;
 }
 
 /* core C6 on every core; restored from core 0's original bits */
@@ -136,17 +255,24 @@ static int get_cc6(ph_ctl *c, int32_t *out)
 
 static int set_cc6(ph_ctl *c, int32_t on)
 {
-    if (drv_rmw_all(MSR_CSTATE, CC6_BITS, on ? CC6_BITS : 0)) return -1;
+    int was = cc6_wrote;
     cc6_wrote = 1;
-    return 0;
+    if (!was) journal();
+    return drv_rmw_all(MSR_CSTATE, CC6_BITS, on ? CC6_BITS : 0) ? -1 : 0;
 }
 
 static void cc6_restore(void)
 {
-    if (cc6_wrote && drv_rmw_all(MSR_CSTATE, CC6_BITS, cc6_orig) == 0) cc6_wrote = 0;
+    if (!cc6_wrote || drv_rmw_all(MSR_CSTATE, CC6_BITS, cc6_orig)) return;
+    cc6_wrote = 0;
+    journal();
 }
 
-static void release_cc6(ph_ctl *c) { cc6_restore(); }
+static void release_cc6(ph_ctl *c)
+{
+    cc6_restore();
+    if (cc6_wrote) c->flags |= CF_KEPT;
+}
 
 static int sub_cc6(const ph_ctl *c, wchar_t *b, int n)
 {
@@ -169,6 +295,7 @@ static void smumode_restore(void)
     if (!(wrote & m)) return;
     smu_set(platform_on_ac() ? S_MAX_PERF : S_POWER_SAVING, 0);
     wrote &= ~m;
+    journal();
 }
 
 static void release_smumode(ph_ctl *c) { smumode_restore(); }
@@ -176,10 +303,30 @@ static void release_smumode(ph_ctl *c) { smumode_restore(); }
 static int perf_of(int mhz) { return (mhz * nom_perf + nom_mhz / 2) / nom_mhz; }
 static int mhz_of(int perf) { return perf * nom_mhz / nom_perf; }
 
+static int caps_saved;      /* the original limits are in cores[], and in the journal */
+
+static void caps_save(void)
+{
+    uint8_t (*j)[2] = ph_alloc(2 * (size_t)ncores);
+    for (int i = 0; i < ncores; i++) {
+        cppc_core *k = &cores[i];
+        uint64_t v;
+        if (!k->hi || drv_rdmsr_cpu(MSR_CPPC_REQ, i, &v)) continue;
+        k->omax = (uint8_t)v;
+        k->omin = (uint8_t)(v >> 8);
+        k->saved = 1;
+        if (j) { j[i][0] = k->omax; j[i][1] = k->omin; }
+    }
+    if (j) jr_put(JR_BOOT, L"Cppc", j, 2 * (DWORD)ncores);
+    ph_free(j);
+    caps_saved = 1;
+}
+
 static int cppc_apply(int perf)
 {
-    int ok = 0;
-    EnterCriticalSection(&ccs);
+    int ok = 0, left = 0;
+    ph_lock(&ccs);
+    if (perf >= 0 && !caps_saved) caps_save();
     for (int i = 0; i < ncores; i++) {
         cppc_core *k = &cores[i];
         uint64_t v;
@@ -190,7 +337,7 @@ static int cppc_apply(int perf)
             mx = k->omax;
             mn = k->omin;
         } else {
-            if (!k->saved) { k->omax = (uint8_t)v; k->omin = (uint8_t)(v >> 8); k->saved = 1; }
+            if (!k->saved) continue;
             mx = PH_CLAMP(perf, k->lo, k->hi);
             mn = (int)((v >> 8) & 0xFF);
             if (mn > mx) mn = mx;
@@ -200,6 +347,11 @@ static int cppc_apply(int perf)
             ok++;
             if (perf < 0) k->saved = 0;
         }
+    }
+    for (int i = 0; i < ncores; i++) left += cores[i].saved;
+    if (!left && caps_saved) {
+        caps_saved = 0;
+        jr_put(JR_BOOT, L"Cppc", NULL, 0);
     }
     LeaveCriticalSection(&ccs);
     return ok ? 0 : -1;
@@ -254,6 +406,19 @@ static void cppc_init(void)
     }
     if (!hi || lnl > hi) { ph_free(cores); cores = NULL; ncores = 0; return; }
     if (!ccs_ready) { InitializeCriticalSection(&ccs); ccs_ready = 1; }
+    uint8_t (*j)[2] = ph_alloc(2 * (size_t)ncores);
+    if (j && jr_get(JR_BOOT, L"Cppc", j, 2 * (DWORD)ncores) == 2 * ncores) {
+        for (int i = 0; i < ncores; i++) {
+            if (!j[i][0] || j[i][0] > cores[i].hi || j[i][1] > j[i][0]) continue;
+            cores[i].omax = j[i][0];
+            cores[i].omin = j[i][1];
+            cores[i].saved = 1;
+        }
+        caps_saved = 1;
+        cppc_apply(-1);
+        ph_log("amd: restored the CPU clock limit left by an unclean exit");
+    }
+    ph_free(j);
     cpu_clk.min_mhz = mhz_of(lnl) / 100 * 100;
     cpu_clk.max_mhz = mhz_of(hi);
     if (cpu_clk.max_mhz > 6000) cpu_clk.max_mhz = 6000;
@@ -346,11 +511,11 @@ static int get_temp(ph_ctl *c, int32_t *out)  { *out = temp_c; return temp_c < 0
 
 static ph_ctl ctls[C_N] = {
     [C_TDP] = { .key = "cpu.tdp", .label = L"TDP (sustained)", .type = CT_SLIDER, .page = PG_QUICK,
-      .flags = HWF | CF_PROFILE, .step = 1000, .unit = L"W", .get = get_tdp, .set = set_tdp,
-      .fmt = fmt_watts_mw, .order = 20 },
+      .flags = HWF | CF_PROFILE, .step = 1000, .unit = L"W", .get = get_limit, .set = set_limit,
+      .release = release_smu, .fmt = fmt_watts_mw, .arg = S_STAPM_LIMIT, .order = 20 },
     [C_BOOST] = { .key = "cpu.tdpboost", .label = L"Boost TDP (fast)", .type = CT_SLIDER, .page = PG_QUICK,
-      .flags = HWF | CF_PROFILE, .step = 1000, .unit = L"W", .get = get_boost, .set = set_boost,
-      .fmt = fmt_watts_mw, .order = 21 },
+      .flags = HWF | CF_PROFILE, .step = 1000, .unit = L"W", .get = get_limit, .set = set_limit,
+      .release = release_smu, .fmt = fmt_watts_mw, .arg = S_FAST_LIMIT, .order = 21 },
     [C_HDR] = { .label = L"Power limits", .type = CT_HEADER, .page = PG_CPU, .order = 100 },
     [C_PWR] = { .label = L"APU power", .type = CT_INFO, .page = PG_CPU,
       .get = get_power, .fmt = fmt_power, .order = 101 },
@@ -358,40 +523,60 @@ static ph_ctl ctls[C_N] = {
       .get = get_temp, .fmt = fmt_temp, .order = 102 },
     [C_TCTL] = { .key = "cpu.tctl", .label = L"Temperature limit", .type = CT_SLIDER, .page = PG_CPU,
       .flags = HWF, .min = 60, .max = 105, .step = 1, .def = 95, .unit = L"\x00B0" L"C",
-      .get = get_tctl, .set = set_smu, .fmt = fmt_c, .arg = S_TCTL_TEMP, .order = 103 },
+      .get = get_limit, .set = set_smu, .release = release_smu, .fmt = fmt_c, .arg = S_TCTL_TEMP, .order = 103 },
     [C_SLOW] = { .key = "cpu.slow", .label = L"Slow limit", .type = CT_SLIDER, .page = PG_CPU,
-      .flags = HWF | CF_ADVANCED | CF_PROFILE, .step = 1000, .unit = L"W", .get = get_slow,
-      .set = set_smu, .fmt = fmt_watts_mw, .arg = S_SLOW_LIMIT, .order = 104 },
+      .flags = HWF | CF_ADVANCED | CF_PROFILE, .step = 1000, .unit = L"W", .get = get_limit,
+      .set = set_limit, .release = release_smu, .fmt = fmt_watts_mw, .arg = S_SLOW_LIMIT, .order = 104 },
     [C_APUSLOW] = { .key = "cpu.apuslow", .label = L"APU slow limit", .type = CT_SLIDER, .page = PG_CPU,
-      .flags = HWF | CF_ADVANCED | CF_PROFILE, .step = 1000, .unit = L"W", .get = get_apuslow,
-      .set = set_smu, .fmt = fmt_watts_mw, .arg = S_APU_SLOW_LIMIT, .order = 105 },
+      .flags = HWF | CF_ADVANCED | CF_PROFILE, .step = 1000, .unit = L"W", .get = get_limit,
+      .set = set_smu, .release = release_smu, .fmt = fmt_watts_mw, .arg = S_APU_SLOW_LIMIT, .order = 105 },
     [C_STAPMT] = { .key = "cpu.stapmtime", .label = L"STAPM time", .type = CT_SLIDER, .page = PG_CPU,
       .flags = HWF | CF_ADVANCED, .min = 10, .max = 500, .step = 10, .def = 200, .unit = L"s",
-      .set = set_smu, .fmt = fmt_s, .arg = S_STAPM_TIME, .order = 106 },
+      .set = set_smu, .release = release_smu, .sub = sub_kept, .fmt = fmt_s, .arg = S_STAPM_TIME, .order = 106 },
     [C_SLOWT] = { .key = "cpu.slowtime", .label = L"Slow time", .type = CT_SLIDER, .page = PG_CPU,
       .flags = HWF | CF_ADVANCED, .min = 1, .max = 60, .step = 1, .def = 5, .unit = L"s",
-      .set = set_smu, .fmt = fmt_s, .arg = S_SLOW_TIME, .order = 107 },
+      .set = set_smu, .release = release_smu, .sub = sub_kept, .fmt = fmt_s, .arg = S_SLOW_TIME, .order = 107 },
     [C_SMUMODE] = { .key = "cpu.smumode", .label = L"Firmware power profile", .type = CT_CHOICE, .page = PG_CPU,
       .flags = HWF | CF_ADVANCED, .choices = smumode_ch, .max = 1, .def = 1, .set = set_smumode,
       .release = release_smumode, .order = 108 },
     [C_CLKHDR] = { .label = L"CPU clocks", .type = CT_HEADER, .page = PG_CPU, .order = 110 },
     [C_CPB] = { .key = "cpu.cpb", .label = L"Core Performance Boost", .type = CT_TOGGLE, .page = PG_CPU,
-      .flags = HWF, .def = 1, .get = get_cpb, .set = set_cpb, .fmt = fmt_onoff, .order = 111 },
+      .flags = HWF, .def = 1, .get = get_cpb, .set = set_cpb, .release = release_cpb, .fmt = fmt_onoff, .order = 111 },
     [C_CC6] = { .key = "cpu.cc6", .label = L"Deep core sleep (CC6)", .type = CT_TOGGLE, .page = PG_CPU,
       .flags = HWF | CF_ADVANCED, .max = 1, .def = 1, .get = get_cc6, .set = set_cc6, .fmt = fmt_onoff,
       .sub = sub_cc6, .release = release_cc6, .order = 112 },
     [C_GHDR] = { .label = L"Integrated GPU (SMU)", .type = CT_HEADER, .page = PG_GPU, .order = 300 },
     [C_GMIN] = { .key = "gpu.igpumin", .label = L"iGPU min clock", .type = CT_SLIDER, .page = PG_GPU,
       .flags = HWF | CF_PROFILE, .min = GFX_LO, .step = 50, .def = GFX_LO, .unit = L"MHz",
-      .set = set_gmin, .fmt = fmt_mhz, .order = 301 },
+      .set = set_gmin, .release = release_gfx, .fmt = fmt_mhz, .order = 301 },
     [C_GMAX] = { .key = "gpu.igpumax", .label = L"iGPU max clock", .type = CT_SLIDER, .page = PG_GPU,
       .flags = HWF | CF_PROFILE | CF_AUTOTDP, .min = GFX_LO, .step = 50, .unit = L"MHz",
-      .set = set_gmax, .fmt = fmt_mhz, .order = 302 },
+      .set = set_gmax, .release = release_gfx, .fmt = fmt_mhz, .order = 302 },
 };
 
 static void hide(int i) { ctls[i].flags |= CF_HIDDEN; }
 
-static void limits_init(void)
+/* The limit read at start. After a run that was ended it is that run's: its original goes
+   back in, unless the chip has been given another value since. */
+static int limit_init(int s, const saved *j, int32_t *out)
+{
+    int32_t v, d;
+    int left = (j->wrote >> s) & 1;
+    if (!smu_has(s)) return -1;
+    if (pm_limit(s, &v)) {
+        if (left) { wrote |= 1u << s; now[s] = j->now[s]; }
+        return -1;
+    }
+    d = v - j->now[s];
+    if (left && j->orig[s] > 0 && d >= -1000 && d <= 1000 && !smu_set(s, (uint32_t)j->orig[s])) {
+        now[s] = v = j->orig[s];
+        ph_log("amd: restored limit %d left by an unclean exit", s);
+    }
+    orig[s] = *out = v;
+    return 0;
+}
+
+static void limits_init(const saved *j)
 {
     int32_t lo = 3000, hi = 65000, v;
     uint32_t f = fam >= 0 ? 1u << fam : 0;
@@ -399,25 +584,22 @@ static void limits_init(void)
     else if (fam == AF_STRIXHALO) hi = 140000;
     else if (f & ((1u << AF_DRAGON) | (1u << AF_FIRE))) hi = 180000;
 
-    static const struct { int c, s, pm; int32_t def; } lim[] = {
-        { C_TDP, S_STAPM_LIMIT, PM_STAPM_LIM, 15000 },
-        { C_BOOST, S_FAST_LIMIT, PM_FAST_LIM, 25000 },
-        { C_SLOW, S_SLOW_LIMIT, PM_SLOW_LIM, 20000 },
-        { C_APUSLOW, S_APU_SLOW_LIMIT, PM_APU_SLOW_LIM, 20000 },
+    static const struct { int c, s; int32_t def; } lim[] = {
+        { C_TDP, S_STAPM_LIMIT, 15000 }, { C_BOOST, S_FAST_LIMIT, 25000 },
+        { C_SLOW, S_SLOW_LIMIT, 20000 }, { C_APUSLOW, S_APU_SLOW_LIMIT, 20000 },
     };
     for (int i = 0; i < PH_ARRAY(lim); i++) {
         ph_ctl *c = &ctls[lim[i].c];
         int32_t d = lim[i].def;
-        if (pm_mw(lim[i].pm, &v) == 0) { orig[lim[i].s] = v; d = v; if (v > hi) hi = (v + 999) / 1000 * 1000; }
+        if (limit_init(lim[i].s, j, &v) == 0) { d = v; if (v > hi) hi = (v + 999) / 1000 * 1000; }
+        else c->sub = sub_kept;
         c->min = lo;
         c->max = hi;
         c->def = PH_CLAMP((d + 500) / 1000 * 1000, lo, hi);
         if (!smu_has(lim[i].s)) hide(lim[i].c);
     }
-    if (get_tctl(NULL, &v) == 0) {
-        orig[S_TCTL_TEMP] = v;
-        ctls[C_TCTL].def = PH_CLAMP(v, ctls[C_TCTL].min, ctls[C_TCTL].max);
-    }
+    if (limit_init(S_TCTL_TEMP, j, &v) == 0) ctls[C_TCTL].def = PH_CLAMP(v, ctls[C_TCTL].min, ctls[C_TCTL].max);
+    else ctls[C_TCTL].sub = sub_kept;
     if (!smu_has(S_TCTL_TEMP)) hide(C_TCTL);
     if (!smu_has(S_STAPM_TIME)) hide(C_STAPMT);
     if (!smu_has(S_SLOW_TIME)) hide(C_SLOWT);
@@ -436,43 +618,68 @@ static void limits_init(void)
     if (!smu_has(S_MIN_GFXCLK)) { hide(C_GMIN); gpu_clk.set_min = NULL; }
 }
 
-static void cpb_init(void)
+static void cpb_init(const saved *j)
 {
     uint64_t v;
     if (drv_rdmsr_cpu(MSR_HWCR, 0, &v) || drv_wrmsr_cpu(MSR_HWCR, 0, v)) {
         hide(C_CPB);
         return;
     }
-    cpb_orig = !(v & HWCR_CPBDIS);
+    cpb_orig = j->cpb >= 0 ? j->cpb : !(v & HWCR_CPBDIS);
+    cpb_wrote = j->cpb >= 0;
+    cpb_restore();
     ctls[C_CPB].def = cpb_orig;
 }
 
-static void cc6_init(void)
+static void cc6_init(const saved *j)
 {
     uint64_t v;
     if (drv_rdmsr_cpu(MSR_CSTATE, 0, &v) || drv_wrmsr_cpu(MSR_CSTATE, 0, v)) {
         hide(C_CC6);
         return;
     }
-    cc6_orig = v & CC6_BITS;
+    cc6_wrote = j->cc6 != ~0ull;
+    cc6_orig = (cc6_wrote ? j->cc6 : v) & CC6_BITS;
+    cc6_restore();
     ctls[C_CC6].def = cc6_orig == CC6_BITS;
+}
+
+/* every SMU setting whose original is known; the others stay noted in the journal */
+static void put_back(void)
+{
+    for (int s = 0; s < S_COUNT; s++) {
+        int32_t v = s == S_MAX_GFXCLK ? gfx_hi : s == S_MIN_GFXCLK ? GFX_LO : orig[s];
+        if (!(wrote & (1u << s)) || v <= 0 || smu_set(s, (uint32_t)v)) continue;
+        if (now[s]) now[s] = v;
+        smu_done(s);
+    }
+    smumode_restore();
 }
 
 static int amd_probe(void) { return g_plat.vendor == VENDOR_AMD; }
 
 static int amd_init(void)
 {
-    for (int i = 0; i < S_COUNT; i++) orig[i] = -1;
+    for (int i = 0; i < S_COUNT; i++) { orig[i] = -1; now[i] = 0; }
+    saved j;
+    if (jr_get(JR_BOOT, L"Smu", &j, sizeof j) != sizeof j) j = (saved){ .cc6 = ~0ull, .cpb = -1 };
     wrote = 0;
     cpb_wrote = 0;
     cc6_wrote = 0;
     fam = smu_detect();
     if (!drv_ok()) return 0;
     if (fam != AF_UNKNOWN) smu_init();
-    limits_init();
-    cpb_init();
-    cc6_init();
+    limits_init(&j);
+    cpb_init(&j);
+    cc6_init(&j);
     cppc_init();
+    /* what an ended run wrote that cannot be read */
+    static const uint8_t blind[] = { S_STAPM_TIME, S_SLOW_TIME, S_MAX_GFXCLK, S_MIN_GFXCLK, S_POWER_SAVING, S_MAX_PERF };
+    for (int i = 0; i < PH_ARRAY(blind); i++) wrote |= j.wrote & (1u << blind[i]);
+    put_back();
+    for (int i = 0; i < C_N; i++)
+        if (ctls[i].release == release_smu && (wrote & (1u << ctls[i].arg))) ctls[i].flags |= CF_KEPT;
+    journal();
     if ((ctls[C_CPB].flags & CF_HIDDEN) && (ctls[C_CC6].flags & CF_HIDDEN)) hide(C_CLKHDR);
     sample();
     int t;
@@ -486,29 +693,22 @@ static int amd_init(void)
 
 static void amd_shutdown(void)
 {
-    static const int order[] = { S_FAST_LIMIT, S_SLOW_LIMIT, S_APU_SLOW_LIMIT, S_STAPM_LIMIT, S_TCTL_TEMP };
-    for (int i = 0; i < PH_ARRAY(order); i++) {
-        int s = order[i];
-        if ((wrote & (1u << s)) && orig[s] > 0) smu_set(s, (uint32_t)orig[s]);
-    }
-    if (wrote & (1u << S_MAX_GFXCLK)) smu_set(S_MAX_GFXCLK, (uint32_t)gfx_hi);
-    if (wrote & (1u << S_MIN_GFXCLK)) smu_set(S_MIN_GFXCLK, GFX_LO);
-    smumode_restore();
-    wrote = 0;
+    put_back();
     if (cores) cppc_apply(-1);
-    if (cpb_wrote && cpb_orig >= 0) drv_rmw_all(MSR_HWCR, HWCR_CPBDIS, cpb_orig ? 0 : HWCR_CPBDIS);
-    cpb_wrote = 0;
+    cpb_restore();
     cc6_restore();
 }
 
 static void amd_resume(void)
 {
     pwr_mw = temp_c = -1;
+    redo = 0;
 }
 
 static void amd_tick(void)
 {
     sample();
+    check_limits();
 }
 
 ph_backend bk_amd = {

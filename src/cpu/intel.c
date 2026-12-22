@@ -17,8 +17,8 @@
 #define PL2_SHIFT         32
 
 static int pwr_unit, energy_unit, time_unit;
-static uint64_t orig_limit;
-static int wrote;
+static struct { uint64_t orig, now, prev; } pl;    /* before the first write; ours; what a write that broke off left */
+static int wrote, redo;
 static int tjmax = 100;
 static int pkg_mw = -1, pkg_temp = -1;
 static uint32_t last_energy;
@@ -82,35 +82,12 @@ static int read_limit(uint64_t *v)
     return (*v & PL_LOCK) ? -1 : 0;
 }
 
-static int write_limit(uint64_t v)
-{
-    v &= ~PL_LOCK;
-    if (drv_wrmsr(MSR_PKG_LIMIT, v)) return -1;
-    wrote = 1;
-    return 0;
-}
-
 static int get_pl(ph_ctl *c, int32_t *out)
 {
     uint64_t v;
     if (drv_rdmsr(MSR_PKG_LIMIT, &v)) return -1;
     *out = raw_to_mw(v >> (c->arg ? PL2_SHIFT : 0));
     return 0;
-}
-
-static int set_pl(ph_ctl *c, int32_t mw)
-{
-    uint64_t v;
-    if (read_limit(&v)) return -1;
-    int sh = c->arg ? PL2_SHIFT : 0;
-    uint64_t field = PL_PWR_MASK | PL_EN | PL_CLAMP;
-    v = (v & ~(field << sh)) | ((mw_to_raw(mw) | PL_EN | PL_CLAMP) << sh);
-    if (!c->arg) {
-        uint64_t pl2 = (v >> PL2_SHIFT) & PL_PWR_MASK;
-        if (pl2 < mw_to_raw(mw))
-            v = (v & ~(field << PL2_SHIFT)) | ((mw_to_raw(mw) | PL_EN | PL_CLAMP) << PL2_SHIFT);
-    }
-    return write_limit(v);
 }
 
 static int get_tw(ph_ctl *c, int32_t *out)
@@ -122,13 +99,90 @@ static int get_tw(ph_ctl *c, int32_t *out)
     return 0;
 }
 
-static int set_tw(ph_ctl *c, int32_t idx)
+enum { C_PL1, C_PL2, C_HDR, C_PWR, C_TEMP, C_LOCK, C_TW1, C_TW2, C_N };
+static ph_ctl ctls[C_N];
+
+/* the register without what Phawx ON wrote: a field that no longer holds it was changed by
+   firmware (another power source, resume) or another tool, and that value is the original now */
+static uint64_t without(uint64_t v)
+{
+    static const uint64_t field[] = { PL_PWR_MASK | PL_EN | PL_CLAMP, PL_TW_MASK };
+    for (int i = 0; i < 4; i++) {
+        uint64_t m = field[i & 1] << (i > 1 ? PL2_SHIFT : 0);
+        if (!((v ^ pl.now) & m) || !((v ^ pl.prev) & m)) v = (v & ~m) | (pl.orig & m);
+    }
+    return v & ~PL_LOCK;
+}
+
+/* The register as the rows want it: the original, with every field that a row is set to.
+   Built whole each time, so resetting one row leaves the others and nothing of an earlier
+   set of values stays. PL2 comes up with PL1 unless its own row says otherwise. */
+static uint64_t want_limit(void)
+{
+    const uint64_t field = PL_PWR_MASK | PL_EN | PL_CLAMP;
+    uint64_t v = pl.orig;
+    for (int i = 0; i < 2; i++) {
+        const ph_ctl *p = &ctls[C_PL1 + i], *t = &ctls[C_TW1 + i];
+        int sh = i * PL2_SHIFT;
+        uint64_t pl1 = v & PL_PWR_MASK, raw = p->active ? mw_to_raw(p->val) : 0;
+        if (i && !raw && ctls[C_PL1].active && ((v >> sh) & PL_PWR_MASK) < pl1) raw = pl1;
+        if (raw) v = (v & ~(field << sh)) | ((raw | PL_EN | PL_CLAMP) << sh);
+        if (t->active) v = (v & ~(PL_TW_MASK << sh)) | ((uint64_t)tw_encode(tw_ms[t->val]) << (PL_TW_SHIFT + sh));
+    }
+    return v & ~PL_LOCK;
+}
+
+static void journal(void) { jr_put(JR_BOOT, L"Tdp", &pl, wrote ? sizeof pl : 0); }
+
+static int put_limit(void)
+{
+    uint64_t v, w;
+    if (read_limit(&v)) return -1;
+    pl.orig = wrote ? without(v) : v;
+    w = want_limit();
+    if (v != w) {
+        int was = wrote;
+        wrote = 1;
+        pl.prev = v;
+        pl.now = w;
+        journal();
+        if (drv_wrmsr(MSR_PKG_LIMIT, w)) { pl.now = v; wrote = was; journal(); return -1; }
+        /* what the chip made of it */
+        if (!drv_rdmsr(MSR_PKG_LIMIT, &v)) pl.now = v;
+        pl.prev = pl.now;
+        journal();
+    }
+    if (wrote && w == pl.orig) { wrote = 0; journal(); }
+    return 0;
+}
+
+static int set_row(ph_ctl *c, int32_t v)
+{
+    int32_t ov = c->val;
+    uint8_t oa = c->active;
+    redo = 0;
+    c->val = v;
+    c->active = 1;
+    if (!put_limit()) return 0;
+    c->val = ov;
+    c->active = oa;
+    return -1;
+}
+
+static void release_row(ph_ctl *c)
+{
+    if (wrote && put_limit()) c->flags |= CF_KEPT;
+}
+
+/* firmware and vendor tools write this register too, often a moment after plugging in */
+static void check_limit(void)
 {
     uint64_t v;
-    if (idx < 0 || idx >= PH_ARRAY(tw_ms) || read_limit(&v)) return -1;
-    int sh = c->arg ? PL2_SHIFT : 0;
-    v = (v & ~(PL_TW_MASK << sh)) | ((uint64_t)tw_encode(tw_ms[idx]) << (PL_TW_SHIFT + sh));
-    return write_limit(v);
+    if (!wrote || redo >= 3 || read_limit(&v)) return;
+    if (v == pl.now) { redo = 0; return; }
+    ph_log("intel: the power limit was changed to %08x%08x, setting it again", (unsigned)(v >> 32), (unsigned)v);
+    put_limit();
+    if (++redo == 3) ui_toast(L"TDP does not stay at the set value");
 }
 
 static void sample(void)
@@ -219,12 +273,12 @@ static int get_temp(ph_ctl *c, int32_t *out) { *out = pkg_temp; return pkg_temp 
 
 #define HWF (CF_OPTIONAL | CF_REAPPLY)
 
-static ph_ctl ctls[] = {
+static ph_ctl ctls[C_N] = {
     { .key = "cpu.tdp", .label = L"TDP (PL1)", .type = CT_SLIDER, .page = PG_QUICK,
-      .flags = HWF | CF_PROFILE, .step = 1000, .unit = L"W", .get = get_pl, .set = set_pl,
+      .flags = HWF | CF_PROFILE, .step = 1000, .unit = L"W", .get = get_pl, .set = set_row, .release = release_row,
       .fmt = fmt_watts_mw, .arg = 0, .order = 20 },
     { .key = "cpu.tdpboost", .label = L"Boost TDP (PL2)", .type = CT_SLIDER, .page = PG_QUICK,
-      .flags = HWF | CF_PROFILE, .step = 1000, .unit = L"W", .get = get_pl, .set = set_pl,
+      .flags = HWF | CF_PROFILE, .step = 1000, .unit = L"W", .get = get_pl, .set = set_row, .release = release_row,
       .fmt = fmt_watts_mw, .arg = 1, .order = 21 },
     { .key = NULL, .label = L"Power limits", .type = CT_HEADER, .page = PG_CPU, .order = 100 },
     { .key = NULL, .label = L"Package power", .type = CT_INFO, .page = PG_CPU,
@@ -234,14 +288,12 @@ static ph_ctl ctls[] = {
     { .key = NULL, .label = L"Limit status", .type = CT_INFO, .page = PG_CPU,
       .flags = CF_HIDDEN, .fmt = fmt_locked, .order = 103 },
     { .key = "cpu.pl1time", .label = L"PL1 time window", .type = CT_CHOICE, .page = PG_CPU,
-      .flags = HWF | CF_ADVANCED, .choices = tw_names, .get = get_tw, .set = set_tw,
+      .flags = HWF | CF_ADVANCED, .choices = tw_names, .get = get_tw, .set = set_row, .release = release_row,
       .arg = 0, .order = 104 },
     { .key = "cpu.pl2time", .label = L"PL2 time window", .type = CT_CHOICE, .page = PG_CPU,
-      .flags = HWF | CF_ADVANCED, .choices = tw_names, .get = get_tw, .set = set_tw,
+      .flags = HWF | CF_ADVANCED, .choices = tw_names, .get = get_tw, .set = set_row, .release = release_row,
       .arg = 1, .order = 105 },
 };
-
-enum { C_PL1, C_PL2, C_HDR, C_PWR, C_TEMP, C_LOCK, C_TW1, C_TW2 };
 
 static int intel_probe(void) { return g_plat.vendor == VENDOR_INTEL; }
 
@@ -261,8 +313,12 @@ static int intel_init(void)
     pwr_unit = (int)(u & 0xF);
     energy_unit = (int)((u >> 8) & 0x1F);
     time_unit = (int)((u >> 16) & 0xF);
-    orig_limit = lim;
+    /* left by a run that was ended */
+    if (jr_get(JR_BOOT, L"Tdp", &pl, sizeof pl) == sizeof pl && !(lim & PL_LOCK) && raw_to_mw(pl.orig) >= 1000 &&
+        lim != without(lim) && !drv_wrmsr(MSR_PKG_LIMIT, without(lim)) && !drv_rdmsr(MSR_PKG_LIMIT, &lim))
+        ph_log("intel: restored the power limit left by an unclean exit");
     wrote = 0;
+    journal();
     drv_rdmsr(MSR_PKG_INFO, &info);
 
     int32_t pl1 = raw_to_mw(lim), pl2 = raw_to_mw(lim >> PL2_SHIFT);
@@ -305,19 +361,20 @@ static int intel_init(void)
 static void intel_shutdown(void)
 {
     uint64_t v;
-    if (!wrote || drv_rdmsr(MSR_PKG_LIMIT, &v) || (v & PL_LOCK)) return;
-    drv_wrmsr(MSR_PKG_LIMIT, orig_limit & ~PL_LOCK);
+    if (!wrote || read_limit(&v) || drv_wrmsr(MSR_PKG_LIMIT, without(v))) return;
     wrote = 0;
+    journal();
 }
 
 static void intel_resume(void)
 {
-    have_energy = 0;
+    have_energy = redo = 0;
 }
 
 static void intel_tick(void)
 {
     sample();
+    check_limit();
 }
 
 ph_backend bk_intel = {

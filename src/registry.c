@@ -101,6 +101,7 @@ void ph_ctl_reset(ph_ctl *c)
     c->active = 0;
     c->val = c->def;
     c->dirty = 1;
+    c->flags &= (uint16_t)~CF_KEPT;
     if (!(c->flags & CF_OPTIONAL) && c->set) {
         L();
         c->set(c, c->def);

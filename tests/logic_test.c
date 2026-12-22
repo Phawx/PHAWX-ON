@@ -13,6 +13,10 @@
 #include "../src/config.c"
 #include "../src/registry.c"
 #include "../src/sessionlog.c"
+/* the TDP rows are the real ones, on a pretend register */
+#define ctls intel_ctls
+#include "../src/cpu/intel.c"
+#undef ctls
 
 static int fails, checks;
 #define CHECK(c) do { checks++; if (!(c)) { fails++; printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -21,7 +25,7 @@ static int fails, checks;
 
 ph_platform g_plat;
 HWND g_main;
-ph_backend bk_drv, bk_intel, bk_amd, bk_winpower, bk_nvidia, bk_amdgpu, bk_intelgpu, bk_display, bk_tweaks,
+ph_backend bk_drv, bk_amd, bk_winpower, bk_nvidia, bk_amdgpu, bk_intelgpu, bk_display, bk_tweaks,
     bk_devices, bk_hwinfo, bk_plugins;
 static int owned;
 int autotdp_owns(const ph_ctl *c) { (void)c; return owned; }
@@ -217,33 +221,58 @@ static void ini_put(const wchar_t *sec, const wchar_t *key, const wchar_t *v) { 
 
 /* ---------- controls with a fake piece of hardware behind them ---------- */
 
-static int32_t hw_tdp = -1, hw_target = -1, hw_ui = -1;
-static int released;
+static int32_t hw_target = -1, hw_ui = -1;
 
-static int set_tdp(ph_ctl *c, int32_t v) { (void)c; hw_tdp = v; return 0; }
-static void rel_tdp(ph_ctl *c) { (void)c; hw_tdp = -1; released++; }
+/* MSR 0x610 of a machine with 15 W, 25 W in the short run, in 1/8 W */
+#define FACTORY 0x00DD80C800DD8078ull
+#define FACTORY_W 15000
+static uint64_t msr = FACTORY;
+static int msr_writes;
+#define hw_tdp ((int32_t)((msr & 0x7FFF) * 125))
+#define hw_boost ((int32_t)((msr >> 32 & 0x7FFF) * 125))
+
+int drv_ok(void) { return 1; }
+int drv_rdmsr(uint32_t r, uint64_t *v)
+{
+    if (r == 0x610) *v = msr;
+    else if (r == 0x606) *v = 0xA0E03;
+    else if (r == 0x614) *v = 35ull * 8 << 32 | 3 * 8 << 16 | 15 * 8;
+    else return -1;
+    return 0;
+}
+int drv_wrmsr(uint32_t r, uint64_t v) { if (r != 0x610) return -1; msr = v; msr_writes++; return 0; }
+int drv_rdmsr_cpu(uint32_t r, int cpu, uint64_t *v) { return -1; }
+void ph_set_cpu_temp_reader(int (*fn)(int *)) {}
+void ph_set_core_reader(int (*fn)(int *, int *, int)) {}
+void ph_set_power_reader(int k, int (*fn)(int *)) {}
+int ph_core_cpu(int k) { return -1; }
+int ph_core_aperf(int *m, int max) { return -1; }
+double ph_qpc_ms(void) { return 0; }
+void ui_toast(const wchar_t *m) {}
+void fmt_watts_mw(const ph_ctl *c, int32_t v, wchar_t *b, int n) {}
+int jr_get(int boot, const wchar_t *name, void *d, DWORD n) { return 0; }
+void jr_put(int boot, const wchar_t *name, const void *d, DWORD n) {}
 static int set_target(ph_ctl *c, int32_t v) { (void)c; hw_target = v; return 0; }
 static int set_ui(ph_ctl *c, int32_t v) { (void)c; hw_ui = v; return 0; }
 static const wchar_t *const tch[] = { L"Refresh", L"Half", L"Custom", NULL };
 
 static ph_ctl t_ctls[] = {
-    { .key = "cpu.tdp", .label = L"TDP", .type = CT_SLIDER, .page = PG_QUICK, .flags = CF_OPTIONAL | CF_PROFILE,
-      .min = 3000, .max = 30000, .step = 1000, .def = 15000, .set = set_tdp, .release = rel_tdp, .order = 20 },
     { .key = "auto.target", .label = L"Target", .type = CT_CHOICE, .page = PG_QUICK, .flags = CF_PROFILE,
       .choices = tch, .set = set_target, .order = 2 },
     { .key = "app.uiscale", .label = L"UI scale", .type = CT_SLIDER, .page = PG_SETTINGS, .min = 75, .max = 200,
       .step = 5, .def = 100, .set = set_ui, .order = 4 },
 };
-static ph_ctl *tdp = &t_ctls[0], *tgt = &t_ctls[1], *uis = &t_ctls[2];
+static ph_ctl *tdp = &intel_ctls[C_PL1], *boost = &intel_ctls[C_PL2], *tgt = &t_ctls[0], *uis = &t_ctls[1];
 
 static void ctl_fresh(void)
 {
-    for (int i = 0; i < PH_ARRAY(t_ctls); i++) {
-        ph_ctl *c = &t_ctls[i];
+    for (int i = 0; i < nctls; i++) {
+        ph_ctl *c = ph_ctl_at(i);
         c->active = 0; c->val = c->def; c->dc = 0; c->ac_active = 0; c->ac_val = c->dc_val = 0;
     }
-    hw_tdp = hw_target = hw_ui = -1;
-    released = 0;
+    hw_target = hw_ui = -1;
+    bk_intel.shutdown();
+    msr = FACTORY;
     dc_in = 0;
 }
 
@@ -262,6 +291,7 @@ static void test_dc(void)
     printf("on-battery values\n");
     ini_reset();
     ph_register_ctls(t_ctls, PH_ARRAY(t_ctls));
+    bk_intel.init();
     ctl_fresh();
     g_plat.on_ac = 1;
 
@@ -299,7 +329,7 @@ static void test_dc(void)
     CHECK(cfg_dc_edit(tdp, 1, 9000) == 0 && hw_tdp == 9000);
     CHECK(cfg_dc_edit(tdp, 0, 16000) == 0 && hw_tdp == 9000);
     CHECK(cfg_dc_get(tdp, 0, &v) == 1 && v == 16000);
-    CHECK(cfg_dc_edit(tdp, 1, 99999) == 0 && hw_tdp == 30000);   /* clamped like any value */
+    CHECK(cfg_dc_edit(tdp, 1, 99999) == 0 && hw_tdp == tdp->max && tdp->max < 99999);   /* clamped like any value */
     CHECK(cfg_dc_edit(tdp, 1, 9000) == 0);
 
     /* a control that is not saved per game has one value */
@@ -314,19 +344,20 @@ static void test_dc(void)
 
     /* plugged-in Default, a battery value: the hardware goes back to Default on AC */
     cfg_dc_clear(tdp, 0);
-    CHECK(!tdp->active && released == 1);
-    CHECK(cfg_dc_edit(tdp, 1, 7000) == 0 && hw_tdp == -1);
+    CHECK(!tdp->active && msr == FACTORY);
+    CHECK(cfg_dc_edit(tdp, 1, 7000) == 0 && hw_tdp == FACTORY_W);
     power(0);
     CHECK(hw_tdp == 7000);
     power(1);
-    CHECK(hw_tdp == -1 && released == 2 && !tdp->active && tdp->dc);
+    CHECK(msr == FACTORY && !tdp->active && tdp->dc);
     CHECK(cfg_dc_get(tdp, 1, &v) && v == 7000);
 
     /* AutoTDP holding the row: the swap leaves the hardware to it */
     owned = 1;
+    int w = msr_writes;
     power(0);
     power(1);
-    CHECK(released == 2);
+    CHECK(msr_writes == w);
     owned = 0;
 
     /* saved, then read back on battery */
@@ -341,7 +372,7 @@ static void test_dc(void)
     CHECK(cfg_dc_in() && hw_tdp == 7000 && hw_target == 1);
     CHECK(cfg_dc_get(tdp, 0, &v) == 0 && cfg_dc_get(tgt, 0, &v) == 1 && v == 2);
     power(1);
-    CHECK(hw_target == 2 && hw_tdp == -1);
+    CHECK(hw_target == 2 && hw_tdp == FACTORY_W);
 
     /* a hand-edited [dc] line with spaces, a Default, a stray key */
     ini_put(L"dc", L"cpu.tdp ", L" 5000");
@@ -379,6 +410,50 @@ static void test_dc(void)
     cfg_load();
     cfg_save();
     CHECK(!sec_find(L"dc", 0));
+}
+
+/* ---------- the power limits as a set ---------- */
+
+static void test_limits(void)
+{
+    int32_t v;
+    ph_ctl *t1 = &intel_ctls[C_TW1];
+    printf("power limits\n");
+    ctl_fresh();
+    g_plat.on_ac = 1;
+    /* the boost TDP comes up with the TDP, and goes back with it */
+    ph_ctl_apply(tdp, 30000);
+    CHECK(hw_tdp == 30000 && hw_boost == 30000);
+    ph_ctl_apply(tdp, 20000);
+    CHECK(hw_tdp == 20000 && hw_boost == 25000);
+    /* one row reset leaves the others */
+    ph_ctl_apply(boost, 18000);
+    ph_ctl_apply(t1, 0);
+    uint64_t all = msr;
+    ph_ctl_reset(boost);
+    CHECK(hw_tdp == 20000 && hw_boost == 25000 && get_tw(t1, &v) == 0 && v == 0);
+    ph_ctl_apply(boost, 18000);
+    CHECK(msr == all);
+    ph_ctl_reset(tdp);
+    CHECK(hw_tdp == FACTORY_W && hw_boost == 18000);
+    ph_ctl_reset(t1);
+    ph_ctl_reset(boost);
+    CHECK(msr == FACTORY);
+    int w = msr_writes;
+    bk_intel.shutdown();
+    CHECK(msr_writes == w);                 /* nothing left to put back */
+    /* firmware brings its own limits with another power source: ours go back in, its are the originals */
+    ph_ctl_apply(tdp, 9000);
+    msr = 0x00DD80A000DD8050ull;            /* 10 W, 20 W */
+    bk_intel.tick();
+    CHECK(hw_tdp == 9000 && hw_boost == 20000);
+    ph_ctl_reset(tdp);
+    CHECK(msr == 0x00DD80A000DD8050ull);
+    /* something that never gives in is not fought for ever */
+    ph_ctl_apply(tdp, 9000);
+    for (int i = 0; i < 10; i++) { msr = 0x00DD80A000DD8050ull; bk_intel.tick(); }
+    CHECK(hw_tdp == 10000);
+    ctl_fresh();
 }
 
 /* ---------- hotkey steps ---------- */
@@ -459,7 +534,9 @@ static void test_slog(void)
 
 int main(void)
 {
+    g_plat.vendor = VENDOR_INTEL;
     test_dc();
+    test_limits();
     test_step();
     test_slog();
     printf("%d checks, %d failed\n", checks, fails);
