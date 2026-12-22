@@ -2,12 +2,15 @@
 
 `make exetest` runs the exe from `dist/PhawxON` under Wine, unchanged, with fake drivers from this folder:
 
-- `pawnio.c`: `PawnIOLib.dll` with Intel power limits (15 / 25 W at start), temperatures and an ACPI EC with a fan
-- `powrprof.c`: `powrprof.dll` with two power plans, the power mode, battery or charger, and a list of screen modes
+- `pawnio.c`: `PawnIOLib.dll` with Intel power limits (15 / 25 W at start), temperatures and an ACPI EC with a fan; with `tune 1` turbo
+  ratios, uncore limits and the voltage mailbox too (`uv_lock 1`: it keeps its offsets)
+- `powrprof.c`: `powrprof.dll` with two power plans, the power mode, battery or charger, and a list of screen modes; also the lid, the
+  devices that may wake the PC, and the sleep settings
 - `presentmon.c`: `PresentMonAPI2.dll` with frames for whatever window is in front
 - `taskschd.c`: a Task Scheduler that keeps the task's XML as it came, in `C:\hw\task.xml` (Wine's own drops half of it)
 - `plug.c`: a plugin that hangs or crashes the way its file name says (copied from `C:\fakes` by the cases that want it)
 - `nvml.c`: an NVIDIA card (copied into `system32` only by the cases that want one)
+- `inpoutx64.c`, `winring0x64.c`: the two drivers of the Intel extras plugin (copied into its folder by its case)
 - `atiadlxx.c`: a Radeon card that the user has tuned in Adrenalin (likewise)
 
 The "hardware" is `C:\hw\state.txt` (`key value`, hex). Every write to it is logged in `C:\hw\log.txt`.

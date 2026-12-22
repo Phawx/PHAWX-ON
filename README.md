@@ -1,15 +1,15 @@
 # Phawx ON
 
-Phawx ON is a small, open-source performance tuning app for Windows handhelds and laptops. It is a native C tray app of about 400 KB (PawnIO modules included) with no runtime dependencies. It adds a Steam Deck–style quick-access overlay where you set TDP, EPP, CPU and GPU clocks, and hybrid P/E core behaviour. It also has an **AutoTDP** mode that holds a target frame rate with as little power as it can: the lowest CPU and GPU clocks, the fewest unparked cores and the laziest EPP that still reach it, checked against what the machine actually draws.
+Phawx ON is a small, open-source performance tuning app for Windows handhelds and laptops. It is a native C tray app of about 460 KB (PawnIO modules included) with no runtime dependencies. It adds a Steam Deck–style quick-access overlay where you set TDP, EPP, CPU and GPU clocks, and hybrid P/E core behaviour. It also has an **AutoTDP** mode that holds a target frame rate with as little power as it can: the lowest CPU and GPU clocks, the fewest unparked cores and the laziest EPP that still reach it, checked against what the machine actually draws.
 
 It is built to be a good citizen:
 
-- Hardware access goes only through the **signed PawnIO driver and its signed modules**, the graphics drivers' own interfaces and, for the ROG Ally and Legion Go plugins, the maker's own driver or Windows interface. The one exception is the optional RyzenAdj plugin, which is off unless you turn it on (see [Plugins](#plugins)).
+- Hardware access goes only through the **signed PawnIO driver and its signed modules**, the graphics drivers' own interfaces and, for the ROG Ally and Legion Go plugins, the maker's own driver or Windows interface. The exceptions are the optional RyzenAdj and Intel extras plugins, which are off unless you turn them on (see [Plugins](#plugins)).
 - Frame data comes only from **Intel PresentMon**. It does not inject into or hook games.
 - The overlay appears only when you ask for it.
 - It never turns off security features: no HVCI, driver blocklist, VBS or Defender changes.
-- No undervolting.
-- Changes are put back when the app exits or crashes, and reapplied after sleep. If it is ended in Task Manager, the next start puts them back, the screen mode too. Exceptions: what a plugin changed stays after that, GPU hardware scheduling and Disable Modern Standby stay, and on some AMD chips the power limits stay until Windows restarts.
+- Undervolting is off until you set it. If Windows goes down while one is in use, none is applied again until you say so.
+- Changes are put back when the app exits or crashes, and reapplied after sleep. If it is ended in Task Manager, the next start puts them back, the screen mode too. Exceptions: what a plugin changed stays after that, GPU hardware scheduling, Disable Modern Standby and One thread per core stay, refresh rates you added stay, and on some AMD chips the power limits and a fixed iGPU clock stay until Windows restarts.
 
 See [docs/FEATURES.md](docs/FEATURES.md) in the repository for the full feature matrix, including what is not supported and why.
 
@@ -23,46 +23,52 @@ See [docs/FEATURES.md](docs/FEATURES.md) in the repository for the full feature 
 - **Fan control.** Auto, Manual, Full speed or **Curve** for the built-in GPD Win Mini fan and for plugin fans. In Curve mode you draw the fan speed against the CPU temperature on a graph. The GPD Win Mini fan shows only with *Show advanced options* on. Its first use runs the fan up for a few seconds to check that it follows.
 - **Lighting.** RGB lights from plugins: off, solid colour or the plugin's effects, colour and brightness.
 - **Hardware info.** A table of everything Phawx ON can read: system, BIOS and Windows version, CPU, load, power and temperature, memory, GPU clocks, load, power and temperature, display mode, fan speeds, battery and its discharge rate, and the state of PawnIO and PresentMon.
-- **Plugins.** DLLs in a `plugins` folder add controls, clock domains, fans and RGB lights. The Plugins page also shows whether PawnIO and PresentMon are installed and running. A RyzenAdj plugin is included. The plugin guide is [docs/PLUGINS.md](docs/PLUGINS.md) in the repository and `sdk\PLUGINS.md` in the release zip.
+- **Plugins.** DLLs in a `plugins` folder add controls, clock domains, fans and RGB lights. The Plugins page also shows whether PawnIO and PresentMon are installed and running. RyzenAdj, Intel extras and device plugins are included, all off. The plugin guide is [docs/PLUGINS.md](docs/PLUGINS.md) in the repository and `sdk\PLUGINS.md` in the release zip.
 - **TDP.**
   - Intel: PL1/PL2 and their time windows, through MSR 0x610 with the real power units.
   - AMD Ryzen APUs (Raven through Strix Halo): sustained, boost, slow and APU slow limits, time constants and temperature limit, through the SMU.
+  - Three presets of your own on the CPU page, picked on the Quick page or with a hotkey.
+- **Undervolting**, where the hardware allows it: Intel chips with an open voltage control, AMD Ryzen APUs with Curve Optimizer, Radeon, NVIDIA and Arc cards. Many newer Intel chips lock it, and Phawx ON then shows no such row.
 - **EPP.** Windows energy performance preference, set separately for P-cores and E-cores on hybrid CPUs. There a P-core or E-core value counts for its cores, whatever the general one says.
 - **Cores.** On the Quick page, how many cores Windows may keep unparked: **P-cores** and **E-cores** on a hybrid CPU, **Cores** on one with a single kind, as a count ("4 of 6"). The CPU page has the minimum unparked, per-class clock caps and the thread scheduling policy (prefer P or E cores).
 - **CPU clocks.**
   - AMD: per-core CPPC max clock and the Core Performance Boost toggle.
+  - Intel: turbo limits, and the uncore clock (ring and memory controller).
   - Both vendors: the Windows maximum-frequency cap.
 - **GPU clocks.**
   - AMD dGPU: ADLX / ADL.
-  - AMD iGPU: SMU gfxclk, only on Raven, Picasso, Dali and Lucienne (Ryzen 2000 to 5000U). Newer AMD handheld chips (Van Gogh, Rembrandt, Phoenix, Hawk Point, Strix, Krackan) take no GPU clock command.
+  - AMD iGPU: a maximum clock on Raven, Picasso, Dali and Lucienne (Ryzen 2000 to 5000U). Newer chips, the ones in handhelds among them, take only one fixed clock: turn on *iGPU clock control*, or let *Test clocks* check whether yours follows it. That clock lasts until the PC sleeps or restarts.
   - NVIDIA: NVML locked clocks and power limit.
   - Intel iGPU / Arc: IGCL frequency and power limits.
-  - Radeon Chill, frame rate target, Anti-Lag, Boost, RSR and sharpening.
+  - Radeon Chill, frame rate target, Anti-Lag, Boost, RSR and sharpening, and (advanced) V-Sync, tessellation and texture filtering.
 - **AutoTDP.**
   - Watches the foreground game's FPS through PresentMon, and detects whether the CPU or the GPU is the bottleneck.
   - Raises CPU or GPU clocks quickly when FPS drops, and lowers them slowly once FPS is stable.
   - Looks for the fewest cores Windows needs to keep unparked (per core type on hybrid CPUs), and for the highest EPP that still holds the frame rate.
   - Measures the power draw: the battery's discharge rate (the whole machine) on battery without a charger, the CPU package and a discrete GPU otherwise. Fewer cores or a higher EPP is kept only when the machine then draws less.
   - Target can be the refresh rate, half the refresh rate, or a custom value.
+  - Holds the target with the clocks themselves. It uses no frame limiter.
+- **Test clocks.** Finds the highest clocks that still add speed, and the lowest that still save energy, for the CPU, the GPU and the uncore of your PC, so that AutoTDP stays between them.
 - **Per-game profiles** (off by default). Save the current settings for the game in front, including whether AutoTDP is on. They load automatically whenever that game is in the foreground.
 - **Plugged in and on battery.** A setting can have its own value on battery. The switch at the top of the Quick page picks which set you are editing, and Phawx ON swaps them when you plug in or unplug.
-- **Hotkeys.** Ctrl+Alt+Up/Down step the TDP and Ctrl+Alt+Shift+Up/Down the GPU max clock, with a toast showing the new value.
+- **Hotkeys.** Ctrl+Alt+Up/Down step the TDP and Ctrl+Alt+Shift+Up/Down the GPU max clock, with a toast showing the new value. Ten more actions can get keys of your own in Settings.
 - **Session log** for testers (off by default): one CSV line per second while AutoTDP runs a game.
-- **Display.** Refresh rate and resolution.
+- **Display.** Refresh rate and resolution, how lower resolutions fill the screen (Radeon and Intel), integer scaling, Virtual Super Resolution, Vari-Bright, and extra refresh rates (Radeon).
+- **Sleep.** When a sleeping PC hibernates, whether the network, timers and devices may wake it, and hibernating again after it woke in a bag.
 - **System.** Game Mode, Game Bar capture, GPU hardware scheduling, touch keyboard, Modern Standby override, and GPD Win Mini fan control. Game Mode, Game Bar capture and the touch keyboard go back when Phawx ON exits. GPU hardware scheduling and Disable Modern Standby need a Windows restart, so they stay; Default puts the old value back, also later.
 
 ## Requirements
 
 - Windows 10 21H2 or later, or Windows 11, x64. The app asks for administrator rights when it starts.
 - **PawnIO**, needed for TDP, CPU clock, AMD iGPU clock and fan control:
-  Install it from <https://pawnio.eu>. That installs the driver and `PawnIOLib.dll`, and nothing else is needed. PawnIO's installer ships no modules, so Phawx ON brings the signed ones it uses, from [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules) 0.2.11 (LGPL-2.1), in `plugins\PawnIO\modules\` next to `PhawxON.exe`:
+  Install it from <https://pawnio.eu>. That installs the driver and `PawnIOLib.dll`, and nothing else is needed. PawnIO's installer ships no modules, so Phawx ON brings the signed ones it uses, from [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules) 0.2.12 (LGPL-2.1), in `plugins\PawnIO\modules\` next to `PhawxON.exe`:
   - Intel: `IntelMSR.bin`, `IntelMCHBAR.bin`
   - AMD: `AMDFamily17.bin`, `RyzenSMU.bin`
   - Fan: `LpcACPIEC.bin`
 
   To update them, copy newer files from the [PawnIO.Modules releases](https://github.com/namazso/PawnIO.Modules/releases) into that folder; the `README.md` there explains how. Phawx ON loads each module from that folder first. If one is missing there, it uses the copy built into `PhawxON.exe`, and after that PawnIO's own folder (`C:\Program Files\PawnIO\` or its `modules\`).
 
-  The driver only runs code signed by the PawnIO project. Phawx ON can therefore only do what those modules allow. On Intel this means the power limit (0x610) is available, but turbo ratios and HWP MSRs are not. Without PawnIO, the Windows power, GPU vendor API and display controls still work. The **Plugins** page shows whether PawnIO is running, with its version, and links to the download.
+  The driver only runs code signed by the PawnIO project. Phawx ON can therefore only do what those modules allow. On Intel this means the power limit (0x610) and turbo limits are available, but HWP MSRs are not. Without PawnIO, the Windows power, GPU vendor API and display controls still work. The **Plugins** page shows whether PawnIO is running, with its version, and links to the download.
 - **Intel PresentMon** (only needed for AutoTDP and the FPS readout): install PresentMon 2.x from <https://game.intel.com/story/intel-presentmon/> or [GitHub](https://github.com/GameTechDev/PresentMon/releases). Phawx ON uses the PresentMon service and its `PresentMonAPI2.dll`. It only loads that DLL from under Program Files, and starts the service if it is stopped.
 - GPU clock control uses each vendor's own driver component: `amdadlx64.dll` / `atiadlxx.dll` (AMD Adrenalin), `nvml.dll` (NVIDIA driver) or `ControlLib.dll` (Intel graphics driver). Controls for a GPU without its driver component are hidden.
 
@@ -84,7 +90,7 @@ To uninstall:
 1. On Windows 10, if you used *Power mode* both plugged in and on battery: exit Phawx ON once on each first. Windows 10 lets a program set only the mode of the source in use.
 2. Press Win+R and run `"C:\Program Files\PhawxON\PhawxON.exe" /uninstall`. It closes Phawx ON, puts back what it had changed (GPU hardware scheduling and Modern Standby too), and removes the startup task and its registry keys. AMD limits that cannot be read (see FEATURES) last until Windows restarts. If you had changed GPU hardware scheduling or Modern Standby, restart Windows afterwards.
 3. Delete the folder. If `%APPDATA%\PhawxON` or `%LOCALAPPDATA%\PhawxON` exists, delete it too.
-4. Only if you turned on the RyzenAdj plugin's *Read power table*: remove the InpOut driver it installed (`sc delete inpoutx64` as administrator, restart, then delete `C:\Windows\System32\drivers\inpoutx64.sys`).
+4. Only if you turned on the RyzenAdj plugin's *Read power table*, or put `inpoutx64.dll` into the Intel extras plugin's folder: remove the InpOut driver it installed (`sc delete inpoutx64` as administrator, restart, then delete `C:\Windows\System32\drivers\inpoutx64.sys`).
 
 ## Using it
 
@@ -144,7 +150,9 @@ The status line shows current and target FPS and the CPU and GPU clock limits Au
 
 **What counts as a game.** A program that covers the whole screen (black bars on two sides are fine if its window has no frame), or one with a saved profile. For a game in a window, save a profile for it once.
 
-**No GPU clock control.** On newer AMD handhelds (ROG Ally, Legion Go and similar) AutoTDP can slow only the CPU, and the Quick page says so. Set a frame limit in the game, or *Frame rate target* on the GPU page, to save GPU power.
+**Newer AMD handhelds** (ROG Ally, Legion Go and similar). Their GPU takes only a fixed clock. Until you allow it (GPU page, *iGPU clock control*, or run *Test clocks*), AutoTDP can slow only the CPU, and the Quick page says so.
+
+**Test clocks** (CPU page). AutoTDP does not know where the clocks of your PC stop doing anything. This measures it once, in about two minutes: it takes direct control of the clocks, loads one part after the other and shows a full-screen window meanwhile. Save your work, close games, plug in the charger and leave the PC alone until it is done; *Stop* ends it at any time and changes nothing. The results become AutoTDP's floors and ceilings, and holding X on one puts it back to Default. Run it again after a BIOS update or on a much hotter day. Memory speed is only shown: no driver offers a limit for it.
 
 How it works:
 
@@ -159,6 +167,7 @@ How it works:
 
 Under **CPU → AutoTDP tuning** (advanced):
 
+- **Find the lowest uncore clock** (Intel): On by default. Tried like cores and EPP, and kept only where it saves power.
 - **Find the fewest cores**: On by default (CPUs with three cores or more).
 - **EPP while active**: *Tune for power* (the default) starts at 0 and looks for a higher EPP. *0 (fastest)* keeps EPP at 0 while AutoTDP runs, as 1.2 did. *Windows* leaves EPP alone.
 - Floors, ceilings, aggressiveness and settle time are there too.
@@ -195,6 +204,8 @@ The zip includes the **RyzenAdj** plugin (`plugins\ryzenadj\`), off by default. 
 - Without *Read power table* (or on CPUs whose table cannot be read), the limits it sets are not read back or restored when Phawx ON exits.
 
 See the RyzenAdj section of the plugin guide for setup, the risks and how to remove InpOut.
+
+The **Intel extras** plugin (`plugins\intelextra\`), off by default, adds what PawnIO's signed modules do not allow on Intel: raising the second power limit that some firmware holds below the TDP, whether the CPU or the GPU gets the power first, race to halt and the energy efficient turbo. It needs `inpoutx64.dll` or `WinRing0x64.dll` with its `.sys` copied next to it, and brings the same risks as above.
 
 The zip also has two device plugins, both off by default and both new and not yet tried on the devices themselves:
 - **ROG Ally** (`plugins\rogally\`): the operating mode (Silent, Performance, Turbo) and the fan speeds, through ASUS's own driver that Armoury Crate installs.

@@ -11,7 +11,7 @@ echo "the arrow at the end of a list"; ctl mouse 374 704; sleep 2.5; is "Boost m
 echo "a fan curve"      # Z: where its 0 % line is; 60 degrees is at x 217
 D=12; Z=1024
 ctl nav 7; ctl nav 7; ctl nav 7; for i in $(seq $D); do ctl nav 1; done; sleep 0.5; shot curve
-ctl mouse 240 $((Z-14)) 240 $((Z+20)); sleep 0.5; is "a swipe beside the points" "$(curve)" $C
+ctl mouse 240 $((Z-14)) 240 $((Z+20)); sleep 0.5; is "a swipe beside the points" "$(curve)" $C; ctl nav 0; ctl nav 1; sleep 0.3      # it scrolls
 ctl mouse 240 $((Z-14)); sleep 0.5; is "a tap beside them" "$(curve)" $C
 ctl mouse 217 $((Z-58)) 217 $((Z-13)); sleep 0.5; is "a point dragged down takes the lower ones along" "$(curve)" 10,10,10,10,65,85,100
 ctl mouse 217 $((Z-13)) 217 $((Z-94)) 30 217 $((Z-13)); sleep 0.5; shot curve2; is "up and back in one drag" "$(curve)" 10,10,10,10,65,85,100

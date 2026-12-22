@@ -580,6 +580,28 @@ On that thread the plugin takes `Global\Access_PCI` around every call, waiting u
 
 At start the log shows the CPU family and model, libryzenadj's own family number, the slider range and whether the power table is readable.
 
+## The Intel extras plugin
+
+`plugins\intelextra\intelextra.dll` ships with Phawx ON and is off by default. It holds the Intel controls that PawnIO's signed modules do not allow. It uses the same two drivers as RyzenAdj, so read [Driver risk](#driver-risk) first: any program on the PC can use them to take full control of it. Phawx ON never turns off a Windows protection to make them work. If Windows refuses a driver, that part of the plugin stays off.
+
+### Setup
+
+Copy what you want into `plugins\intelextra\`, for example from RyzenAdj's Windows release, then turn the plugin on and restart Phawx ON.
+
+| File | Row (CPU page, *Intel extras*) | What it does |
+|---|---|---|
+| `inpoutx64.dll` | **Lift the second power limit** | Intel chips keep the power limits in two places, MSR 610h and the memory controller's registers (MCHBAR + 59A0h), and the lower one wins. While this is on and a TDP is set, the plugin raises the second one as far as the TDP needs, never lowers it, and looks twice a second whether the firmware has written it again. |
+| `WinRing0x64.dll`, `WinRing0x64.sys` | **CPU power priority**, **GPU power priority** | 0 to 31 (MSR 63Ah, 642h). When there is not enough power for both, the higher one gets it first. |
+| the same | **Race to halt**, **Energy efficient turbo** | MSR 1FCh bits 19 and 20, on every core. |
+
+The second power limit also needs PawnIO, to read the TDP. Before it writes anything there, the plugin checks that the registers show the same units as the MSR and that the firmware has not locked the limit.
+
+InpOut installs itself as a Windows service that stays after Phawx ON exits. To remove it, see [Read power table](#read-power-table), steps 2 to 4.
+
+### What is restored
+
+Everything, at exit and when the plugin's row goes back to its first value. What a run changed is noted in `[plugin:intelextra]`, so after Phawx ON was ended in Task Manager the next start puts it back. A Windows restart puts it back in any case.
+
 ## The device plugins
 
 `plugins\rogally\rogally.dll` and `plugins\legiongo\legiongo.dll` ship with Phawx ON and are off by default. Each checks the SMBIOS maker and model at start and does nothing on any other machine ("only for ..." on the Plugins page). They bring no driver: they use the vendor's own firmware interface, which the vendor's app installs or the firmware provides. Every row starts at Default, a row is offered only when its value can be read back, and the value found at start is written back when the row goes to Default (at the next tick, while the overlay is open) and at exit. The source of each lists its exact calls.
