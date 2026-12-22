@@ -360,12 +360,13 @@ enum { C_HDR, C_NAME, C_MHZ, C_LOAD, C_PWR, C_TEMP, C_MAX, C_MIN, C_PLIM,
 static ph_ctl ctls[C_N];
 
 /* The driver may keep tuning across restarts, so this counts in any later run. */
-typedef struct { int clk, mn, mx, plim_set, plim, plim_now; } saved;
+typedef struct { int clk, mn, mx, plim_set, plim, plim_now, mx_now; } saved;
 static saved left;                  /* what an ended run left, read once at start */
+static int mx_now;                  /* the maximum a row set, 0 = AutoTDP moves it */
 
 static void journal(void)
 {
-    saved j = { applied, orig_min, orig_max, plim_written, plim_orig, plim_now };
+    saved j = { applied, orig_min, orig_max, plim_written, plim_orig, plim_now, mx_now };
     jr_put(JR_ANY, L"RadeonTuning", &j, applied || plim_written ? sizeof j : 0);
 }
 
@@ -402,10 +403,17 @@ static void set_name(const char *s)
         lstrcpynW(dev_name, L"AMD Radeon GPU", PH_ARRAY(dev_name));
 }
 
+/* The user has tuned the card since: it does not hold what a row set, or is above the original,
+   where a cap of ours never is. A driver may round what it is given. */
+static void clk_left(int mx)
+{
+    int d = mx - left.mx_now;
+    if (mx > left.mx || (left.mx_now && (d > 30 || d < -30))) left.clk = 0;
+}
+
 /* the first open, before anything was written */
 static void clk_orig(int mn, int mx)
 {
-    if (mx > left.mx) left.clk = 0;                 /* a cap of ours is never above it: retuned since */
     if (!have_orig) {
         orig_min = left.clk ? left.mn : mn;
         orig_max = left.clk ? left.mx : mx;
@@ -476,6 +484,7 @@ static int adlx_open(void)
                 min_lo = rmin.minValue; min_hi = rmin.maxValue;
                 if (def_max <= 0 || def_max > max_hi) def_max = max_hi;
                 if (def_min < min_lo || def_min > min_hi) def_min = min_lo;
+                clk_left(cmax);
                 clk_orig(cmin, cmax);
                 have_clk = 1;
             } else {
@@ -566,7 +575,7 @@ static int adl_open(void)
         if (a.cur(a.ctx, a.idx, &cur) != ADL_OK) { adl_close(); return -1; }
         memcpy(od8_orig, cur.Od8SettingTable, sizeof od8_orig);
         have_od8 = 1;
-        if (od8_orig[OD8_GFXCLK_FMAX] > left.mx) left.clk = 0;
+        clk_left(od8_orig[OD8_GFXCLK_FMAX]);
         /* some of it may be ours already: of an ended run, or written through ADLX */
         if (left.clk || have_orig) {
             od8_orig[OD8_GFXCLK_FMIN] = od8_orig[OD8_GFXCLK_FREQ1] = have_orig ? orig_min : left.mn;
@@ -731,13 +740,15 @@ static int apply_clk(void)
     mn = PH_CLAMP(mn, min_lo, min_hi);
     if (mn > mx) mn = min_lo;
     if (applied && mn == app_min && mx == app_max) return 0;
-    int was = applied;
+    int was = applied, now = clk_max > 0 || clk_min > 0 ? 0 : mx, old = mx_now;
     applied = 1;
-    if (!was) journal();
+    mx_now = now;
+    if (!was || now != old) journal();
     if (hw_clocks(mn, mx, 0)) {
         app_min = app_max = -1;
         applied = was;
-        if (!was) journal();
+        mx_now = old;
+        if (!was || now != old) journal();
         return -1;
     }
     app_min = mn;
@@ -771,8 +782,8 @@ static void sample(int max_age)
             double d = 0;
             if (m->pVtbl->GPUClockSpeed(m, &mhz) == ADLX_OK) s_mhz = mhz;
             if (m->pVtbl->GPUUsage(m, &d) == ADLX_OK) s_load = PH_CLAMP((int)(d + 0.5), 0, 100);
-            if (m->pVtbl->GPUTotalBoardPower(m, &d) == ADLX_OK && d > 0) s_mw = (int)(d * 1000.0);
-            else if (m->pVtbl->GPUPower(m, &d) == ADLX_OK && d > 0) s_mw = (int)(d * 1000.0);
+            if (m->pVtbl->GPUTotalBoardPower(m, &d) == ADLX_OK && d >= 0) s_mw = (int)(d * 1000.0);
+            if (s_mw <= 0 && m->pVtbl->GPUPower(m, &d) == ADLX_OK && d >= 0) s_mw = (int)(d * 1000.0);
             if (m->pVtbl->GPUTemperature(m, &d) == ADLX_OK && d > 0) s_temp = (int)(d + 0.5);
             REL(m);
         }
@@ -783,13 +794,15 @@ static void sample(int max_age)
                 ADLSingleSensorData *s = o->sensors;
                 if (s[ADL_PMLOG_CLK_GFXCLK].supported) s_mhz = s[ADL_PMLOG_CLK_GFXCLK].value;
                 if (s[ADL_PMLOG_INFO_ACTIVITY_GFX].supported) s_load = PH_CLAMP(s[ADL_PMLOG_INFO_ACTIVITY_GFX].value, 0, 100);
-                if (s[ADL_PMLOG_BOARD_POWER].supported && s[ADL_PMLOG_BOARD_POWER].value > 0) s_mw = s[ADL_PMLOG_BOARD_POWER].value * 1000;
-                else if (s[ADL_PMLOG_ASIC_POWER].supported) s_mw = s[ADL_PMLOG_ASIC_POWER].value * 1000;
+                if (s[ADL_PMLOG_BOARD_POWER].supported) s_mw = s[ADL_PMLOG_BOARD_POWER].value * 1000;
+                if (s_mw <= 0 && s[ADL_PMLOG_ASIC_POWER].supported) s_mw = s[ADL_PMLOG_ASIC_POWER].value * 1000;
                 if (s[ADL_PMLOG_TEMPERATURE_EDGE].supported) s_temp = s[ADL_PMLOG_TEMPERATURE_EDGE].value;
             }
             ph_free(o);
         }
     }
+    /* a card asleep draws 0 W; one at work that says so does not know */
+    if (!s_mw && s_load > 5) s_mw = -1;
 }
 
 static int get_s(int *v, int32_t *o) { lk(); sample(500); *o = *v; ulk(); return *o < 0 ? -1 : 0; }
