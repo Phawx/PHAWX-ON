@@ -1,14 +1,14 @@
 #!/bin/bash
 # tests/exe/run.sh [folder with PhawxON.exe and plugins\] [case ...]
 # Runs the built exe under Wine on made-up hardware. Each case has its own prefix and screen.
-# Needs wine, Xvfb and the MinGW compiler. JOBS=n cases at a time (3).
+# Needs wine, Xvfb, openbox and the MinGW compiler. JOBS=n cases at a time (3).
 HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$HERE/../.." && pwd)
 if [ "$1" = --one ]; then
     CASE=$2; DIR=$3; N=$4; W=$5
     export WINEPREFIX=$W/$CASE DISPLAY=:$N WINEDEBUG=-all PHAWX_LOG=1 WINEDLLOVERRIDES='mscoree,mshtml=;powrprof,nvml,taskschd=n'
     cp -a "$W/template" "$WINEPREFIX"
     Xvfb :$N -screen 0 ${SCREEN:-1920x1080}x24 >/dev/null 2>&1 & X=$!
-    command -v openbox >/dev/null && { sleep 0.5; openbox --sm-disable >/dev/null 2>&1 & O=$!; }
+    sleep 0.5; openbox --sm-disable >/dev/null 2>&1 & O=$!
     . "$HERE/lib.sh"; mkdir -p "$APP"; cp -r "$DIR/." "$APP/"
     { . "$HERE/case_$CASE.sh"; } >"$W/$CASE.out" 2>&1
     kill_app; wineserver -k; kill $X $O 2>/dev/null
@@ -16,6 +16,7 @@ if [ "$1" = --one ]; then
     exit 0
 fi
 DIR=$(cd "${1:-$ROOT/dist/PhawxON}" && pwd) || exit 2; shift
+for t in wine Xvfb openbox; do command -v $t >/dev/null || { echo "tests/exe needs $t"; exit 2; }; done
 CASES=("$@"); [ $# = 0 ] && CASES=($(cd "$HERE" && ls case_*.sh | sed 's/^case_//; s/\.sh$//'))
 [ -d "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" ] || { export XDG_RUNTIME_DIR=$(mktemp -d); chmod 700 "$XDG_RUNTIME_DIR"; }
 [ "$(id -u)" = 0 ] && mkdir -p -m700 /run/user/0

@@ -122,7 +122,8 @@ static void autostart_check(void)
         autostart_state = TASK_ON;
         ph_log("autostart: task repaired");
     }
-    cfg_set_int("global", "app.task", seen);
+    /* a task of another copy: asked again, that copy may be deleted one day */
+    if (st != TASK_OTHER) cfg_set_int("global", "app.task", seen);
 }
 
 static void app_save(void) { cfg_save_all(cur_profile); }
@@ -482,7 +483,8 @@ static ph_ctl need_driver = { .label = L"TDP needs PawnIO", .type = CT_ACTION, .
 
 static ph_ctl secure_row = {
     .key = "app.secure", .label = L"Make this folder safe", .type = CT_ACTION, .page = PG_SETTINGS, .order = 2, .set = act_secure,
-    .desc = L"Only administrators can change it from then on, and Phawx ON restarts. Do this only if the files are the ones you downloaded.",
+    .desc = L"Only administrators can change the folder of Phawx ON and everything in it from then on. Phawx ON restarts. "
+             L"Do this only if the files are the ones you downloaded.",
     .flags = CF_NOSAVE | CF_NOPIN | CF_CONFIRM };
 
 static ph_ctl app_ctls[] = {
@@ -872,13 +874,13 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     fg_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, NULL, fg_proc, 0, 0,
                               WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     SetTimer(g_main, TM_PROFILE, 1500, NULL);       /* a game may be in front already */
+    if (!ph_exe_safe()) ui_toast(ph_exe_fixable() ? L"Unsafe folder: see Settings" : L"Extract the zip into Program Files");
     report_failed();
 
     if (auto_on) { aon->active = 1; aon->failed = autotdp_start() != 0; }
     if (restart) ui_show_page(PG_PLUGINS);
     else if (cmd && !wcsstr(cmd, L"/tray") && !cfg_get_int("global", "app.silent", 0)) ui_show(1);
     app_tray_update();
-    if (!ph_exe_safe()) ui_toast(ph_exe_fixable() ? L"Unsafe folder: see Settings" : L"Extract the zip into Program Files");
     autostart_check();
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 

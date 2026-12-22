@@ -25,5 +25,8 @@ factory; old_task 'C:\games\game1.exe'; start; is "left alone" "$(val Command | 
 ctl toggle; sleep 0.7; press 6 1; shot other; press 4; conditions "turned on"
 press 4; ok "turned off: the task is gone" [ ! -e "$TASK" ]
 press 4; press 4; ok "on and off again" [ ! -e "$TASK" ]; quit
+echo "that other copy is deleted later"
+factory; cp "$WINEPREFIX/drive_c/games/game1.exe" "$WINEPREFIX/drive_c/games/oldcopy.exe"; old_task 'C:\games\oldcopy.exe'; start; quit
+rm "$WINEPREFIX/drive_c/games/oldcopy.exe"; start; is "the task follows" "$(val Command | tr -d '"')" "$EXE"; quit
 echo "one that was disabled in the Task Scheduler stays as it is"
 factory; old_task "$EXE"; set_hw task_off 1; start; is "still the old one" "$(val DisallowStartIfOnBatteries)" true; quit

@@ -32,7 +32,7 @@ names the file each module was loaded from, or why it was refused.
 
 Only take modules from the official PawnIO.Modules releases: they run inside the
 PawnIO driver, and the driver accepts only modules signed by the PawnIO project.
-When Phawx ON is installed under `C:\Program Files\`, only administrators can
+When Phawx ON was extracted under `C:\Program Files\`, only administrators can
 change this folder.
 
 ## Version and license

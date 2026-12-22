@@ -482,7 +482,7 @@ int   gpu_class_keys(const wchar_t *ven, wchar_t keys[][128], int max);  /* disp
 int   ph_exe_dir(wchar_t *out, int n);                  /* folder of PhawxON.exe, no trailing slash */
 int   ph_path_protected(const wchar_t *path);           /* inside Program Files, by its name alone */
 int   ph_path_safe(const wchar_t *path);                /* ... and only administrators can change it */
-int   ph_exe_safe(void);                                /* ph_path_safe of PhawxON.exe, asked once */
+int   ph_exe_safe(void);                                /* ph_path_safe of PhawxON.exe and its plugins folder, asked once */
 int   ph_exe_fixable(void);                             /* it is in a folder below Program Files */
 int   ph_exe_secure(void);                              /* gives that folder to Administrators; 0 = safe from the next start on */
 int   ph_file_version(const wchar_t *path, int ver[3], wchar_t *desc, int ndesc); /* product version + FileDescription */

@@ -1250,9 +1250,7 @@ static int pl_init(void)
     if (tls == TLS_OUT_OF_INDEXES) tls = TlsAlloc();
     if (ph_exe_dir(exe, MAX_PATH) == 0) {
         ph_swprintf(plug_dir, MAX_PATH, L"%s\\plugins", exe);
-        /* a missing plugins folder is as good as its parent */
-        protected_dir = ph_exe_safe() &&
-                        (GetFileAttributesW(plug_dir) == INVALID_FILE_ATTRIBUTES || ph_path_safe(plug_dir));
+        protected_dir = ph_exe_safe();
     }
     if (!cfg_get_str("plugins", "~loading", crashed_ids, sizeof crashed_ids)) crashed_ids[0] = 0;
     if (crashed_ids[0]) {

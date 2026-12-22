@@ -312,14 +312,20 @@ int ph_path_safe(const wchar_t *path)
     }
 }
 
+/* the exe, and the plugins folder beside it if there is one */
+static int install_safe(void)
+{
+    wchar_t p[MAX_PATH + 8];
+    DWORD n = GetModuleFileNameW(NULL, p, MAX_PATH);
+    if (!n || n >= MAX_PATH || !ph_path_safe(p)) return 0;
+    lstrcpyW(wcsrchr(p, L'\\') + 1, L"plugins");
+    return GetFileAttributesW(p) == INVALID_FILE_ATTRIBUTES || ph_path_safe(p);
+}
+
 int ph_exe_safe(void)
 {
     static int safe = -1;
-    wchar_t p[MAX_PATH];
-    if (safe < 0) {
-        DWORD n = GetModuleFileNameW(NULL, p, MAX_PATH);
-        safe = n && n < MAX_PATH && ph_path_safe(p);
-    }
+    if (safe < 0) safe = install_safe();
     return safe;
 }
 
@@ -370,8 +376,7 @@ int ph_exe_secure(void)
     if (!AllocateAndInitializeSid(&nt, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &adm)) return -1;
     if (secure_tree(p, adm)) ph_log("secure folder: not everything could be changed");
     FreeSid(adm);
-    DWORD n = GetModuleFileNameW(NULL, p, MAX_PATH);
-    return n && n < MAX_PATH && ph_path_safe(p) ? 0 : -1;
+    return install_safe() ? 0 : -1;
 }
 
 int ph_path_protected(const wchar_t *path) { return in_program_files(path) != 0; }

@@ -16,6 +16,9 @@ start; ctl toggle; sleep 0.7; ctl nav 6; sleep 0.2; ctl nav 1; ctl nav 1; sleep 
 is "nothing before the answer" "$(logged SECURE)" 0; ctl nav 3; ctl nav 4; sleep 5
 is "the folder and what is in it" "$(logged 'SECURE .*\\\(PhawxON\|PhawxON.exe\|plugins\|good\|good.dll\) si=20000005 aces=0')" 5
 is "nothing through a link" "$(logged 'SECURE .*\(link\|outside\)')" 0; is "plugin started" "$(inits)" 1; shot done; quit; rm "$APP/link"
+echo "only the plugins folder was moved in"
+factory; ini $settings; echo "plugins $USER_OWNS" >"$SD"; start; is "plugin started" "$(inits)" 0
+ctl toggle; sleep 0.7; ctl nav 6; sleep 0.2; ctl nav 1; ctl nav 1; sleep 0.3; ctl nav 4; sleep 0.5; ctl nav 3; ctl nav 4; sleep 5; is "after Make this folder safe" "$(inits)" 1; quit
 echo "only a DLL beside the plugin's was moved in"
 factory; ini $settings; cp "$PLUG" "$APP/plugins/good/helper.dll"; echo "helper.dll $USER_OWNS" >"$SD"
 start; is "plugin started" "$(inits)" 0; ctl toggle; sleep 0.7; ctl nav 6; ctl nav 6; sleep 0.5; shot helper; quit

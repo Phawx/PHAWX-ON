@@ -100,7 +100,7 @@ The row and the toast only appear for changes that actually wait for a restart: 
 
 Plugins only run when `PhawxON.exe` is under `C:\Program Files` or `C:\Program Files (x86)` (the real Program Files folders, not `%ProgramFiles%`), and only when nobody but administrators can change the Phawx ON folder and the plugin's files. Phawx ON runs as administrator, so from any other folder a normal program could drop a DLL into `plugins\` and have it run with those rights.
 
-Outside Program Files, plugins are still listed, but every one of them, on or off, shows **Not running · extract the zip into Program Files** (or **unsafe folder, see Settings** when the folder still belongs to your user account), and switching one on shows no restart prompt. *Start with Windows* has the same rule.
+Outside Program Files, plugins are still listed, but every one of them, on or off, shows **Not running · extract the zip into Program Files**, and switching one on shows no restart prompt. In Program Files, in a folder that still belongs to your user account, they show **Not running · unsafe folder, see Settings**. *Start with Windows* has the same rule.
 
 ### Loading, step by step
 
@@ -134,6 +134,7 @@ When an unhandled exception happens, Phawx ON blames a plugin if:
 - the fault is in any DLL loaded from the plugin's own folder `plugins\<name>\`, such as a library it ships with (this does not apply to plugins directly in `plugins\`);
 - the faulting thread was inside a call from Phawx ON into that plugin, wherever the fault is: in the C runtime, in Windows, or a C++ exception;
 - the fault is on a thread the plugin started, even at an address with no code;
+- the fault is at an address with no code while a plugin is starting;
 - the plugin's code (or a DLL from its folder) is found further up the faulting thread's stack, as on the plugin's own worker threads when they fault inside the C runtime.
 
 After a stack overflow only the first and third rules are checked.

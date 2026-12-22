@@ -9,7 +9,7 @@ It is built to be a good citizen:
 - The overlay appears only when you ask for it.
 - It never turns off security features: no HVCI, driver blocklist, VBS or Defender changes.
 - No undervolting.
-- Changes are put back when the app exits or crashes, and reapplied after sleep. If it is ended in Task Manager, the next start puts them back. Exceptions: GPU hardware scheduling and Disable Modern Standby stay, and on some AMD chips the power limits stay until Windows restarts.
+- Changes are put back when the app exits or crashes, and reapplied after sleep. If it is ended in Task Manager, the next start puts them back, the screen mode too. Exceptions: what a plugin changed stays after that, GPU hardware scheduling and Disable Modern Standby stay, and on some AMD chips the power limits stay until Windows restarts.
 
 See [docs/FEATURES.md](docs/FEATURES.md) in the repository for the full feature matrix, including what is not supported and why.
 
@@ -17,7 +17,7 @@ See [docs/FEATURES.md](docs/FEATURES.md) in the repository for the full feature 
 
 ## Features
 
-- **Overlay.** Slides in from the right edge, and gamepad, touch and mouse all work in it. The header reads **Phawx ON** (green) while AutoTDP runs and **Phawx OFF** otherwise; the words beside it say whether AutoTDP is on. Below it: whose settings you are changing (all games or one, plugged in or battery), and live FPS and clocks. Pages: Quick, CPU, GPU, Display, System, Plugins, Settings. System has the sections Power, Fan control, Lighting, Windows and Hardware info.
+- **Overlay.** Slides in from the right edge, and gamepad, touch and mouse all work in it. The header reads **Phawx ON** (green) while AutoTDP runs and **Phawx OFF** otherwise; the words beside it say whether AutoTDP is on. Below it: whose settings you are changing (all games or one, plugged in or battery), and live FPS and clocks; while AutoTDP runs: FPS / target, power and its clock limits. Pages: Quick, CPU, GPU, Display, System, Plugins, Settings. System has the sections Power, Fan control, Lighting, Windows and Hardware info.
 - **Pins.** Every setting and action has a pin, except those on the Quick page itself and the Plugins page's own switches and links. Pinned ones appear on the Quick page, below its own rows.
 - **Hold to reset.** Hold X or R on a setting for half a second (or touch and hold it for 2 seconds) to put it back to Default.
 - **Fan control.** Auto, Manual, Full speed or **Curve** for the built-in GPD Win Mini fan and for plugin fans. In Curve mode you draw the fan speed against the CPU temperature on a graph. The GPD Win Mini fan shows only with *Show advanced options* on. Its first use runs the fan up for a few seconds to check that it follows.
@@ -27,7 +27,7 @@ See [docs/FEATURES.md](docs/FEATURES.md) in the repository for the full feature 
 - **TDP.**
   - Intel: PL1/PL2 and their time windows, through MSR 0x610 with the real power units.
   - AMD Ryzen APUs (Raven through Strix Halo): sustained, boost, slow and APU slow limits, time constants and temperature limit, through the SMU.
-- **EPP.** Windows energy performance preference, set separately for P-cores and E-cores on hybrid CPUs.
+- **EPP.** Windows energy performance preference, set separately for P-cores and E-cores on hybrid CPUs. There a P-core or E-core value counts for its cores, whatever the general one says.
 - **Cores.** On the Quick page, how many cores Windows may keep unparked: **P-cores** and **E-cores** on a hybrid CPU, **Cores** on one with a single kind, as a count ("4 of 6"). The CPU page has the minimum unparked, per-class clock caps and the thread scheduling policy (prefer P or E cores).
 - **CPU clocks.**
   - AMD: per-core CPPC max clock and the Core Performance Boost toggle.
@@ -81,9 +81,9 @@ If you install PawnIO while Phawx ON runs, open the Plugins page: it notices and
 Settings are stored in `phawx.ini` next to the exe, or in `%APPDATA%\PhawxON\` if that folder cannot be written. Resolution and refresh rate are saved per monitor. To get a debug log (`phawx.log` in the same folder), set the environment variable `PHAWX_LOG=1`.
 
 To uninstall:
-1. Press Win+R and run `"C:\Program Files\PhawxON\PhawxON.exe" /uninstall`. It closes Phawx ON, puts back what it had changed (GPU hardware scheduling and Modern Standby too), and removes the startup task and its registry keys. AMD limits that cannot be read (see FEATURES) last until Windows restarts.
-2. Delete the folder. If `%APPDATA%\PhawxON` or `%LOCALAPPDATA%\PhawxON` exists, delete it too.
-3. On Windows 10, if you used *Power mode* both plugged in and on battery: exit Phawx ON once on each before you uninstall. Windows 10 lets a program set only the mode of the source in use.
+1. On Windows 10, if you used *Power mode* both plugged in and on battery: exit Phawx ON once on each first. Windows 10 lets a program set only the mode of the source in use.
+2. Press Win+R and run `"C:\Program Files\PhawxON\PhawxON.exe" /uninstall`. It closes Phawx ON, puts back what it had changed (GPU hardware scheduling and Modern Standby too), and removes the startup task and its registry keys. AMD limits that cannot be read (see FEATURES) last until Windows restarts. If you had changed GPU hardware scheduling or Modern Standby, restart Windows afterwards.
+3. Delete the folder. If `%APPDATA%\PhawxON` or `%LOCALAPPDATA%\PhawxON` exists, delete it too.
 4. Only if you turned on the RyzenAdj plugin's *Read power table*: remove the InpOut driver it installed (`sc delete inpoutx64` as administrator, restart, then delete `C:\Windows\System32\drivers\inpoutx64.sys`).
 
 ## Using it
@@ -93,7 +93,7 @@ To uninstall:
 | Input | Action |
 |---|---|
 | Gamepad | Press **Guide** (Xbox button, or PS on a DualSense or DualShock 4). **Back + Start** works too. On a ROG Ally the Armoury Crate and Command Center keys work too. To use your own combo, go to Settings → *Open menu combo*, then hold the buttons you want. Hold X on that row to go back to the default. |
-| Touch | Swipe left from the top-right edge of the screen. On Windows 11 the same swipe can open the notification centre. Group Policy *Allow edge swipe* (Computer Configuration → Administrative Templates → Windows Components → Edge UI) turns that off. |
+| Touch | Swipe left from the top-right edge of the screen. On Windows 11 the same swipe can open the notification centre. On Windows Pro, Group Policy *Allow edge swipe* (Computer Configuration → Administrative Templates → Windows Components → Edge UI) turns that off. |
 | Tray icon | Click to toggle. Right-click for AutoTDP, Start with Windows and Exit. |
 | Keyboard | **Ctrl + Alt + P** (and Ctrl + Alt + arrows to step TDP and GPU clock without opening it). If another program already uses Ctrl+Alt+P, Settings → *Open menu combo* says so. Turn off Settings → *TDP and GPU hotkeys* if you need Ctrl+Alt+Up/Down elsewhere, for example in VS Code. |
 
@@ -140,9 +140,9 @@ Pinned settings are listed on the Quick page under **Pinned**, in the order you 
 2. Choose a target: refresh rate, half refresh, or custom FPS.
 3. Start a game.
 
-The status line shows current and target FPS and the CPU and GPU clock limits AutoTDP has set, not the clocks they run at. **Power use** below it shows what the machine draws (*system* on battery, *CPU+GPU* otherwise), how many cores are unparked, the EPP, and what AutoTDP is trying at the moment, or else whether the CPU or the GPU is the limit. While AutoTDP runs, the clock, EPP and core controls it manages are locked, and their sliders follow it live: they show the value AutoTDP has set right now ("AutoTDP · 2400 MHz", "AutoTDP · 4 of 6") and the knob glides as it changes. The one it is trying at the moment turns amber and reads "Trying …". Controls AutoTDP is not managing stay yours: the cores when **Find the fewest cores** is off, EPP when it is left to Windows.
+The status line shows current and target FPS and the CPU and GPU clock limits AutoTDP has set, not the clocks they run at. **Power use** below it shows what is drawn (by the whole machine on battery, by the CPU and GPU otherwise), how many cores are unparked, the EPP, and what AutoTDP is trying at the moment, or else whether the CPU or the GPU is the limit. While AutoTDP runs, the clock, EPP and core controls it manages are locked, and their sliders follow it live: they show the value AutoTDP has set right now ("AutoTDP · 2400 MHz", "AutoTDP · 4 of 6") and the knob glides as it changes. The one it is trying at the moment turns amber and reads "Trying …". Controls AutoTDP is not managing stay yours: the cores when **Find the fewest cores** is off, EPP when it is left to Windows.
 
-**What counts as a game.** A program that covers the whole screen, or one with a saved profile. For a game in a window, save a profile for it once.
+**What counts as a game.** A program that covers the whole screen (black bars on two sides are fine if its window has no frame), or one with a saved profile. For a game in a window, save a profile for it once.
 
 **No GPU clock control.** On newer AMD handhelds (ROG Ally, Legion Go and similar) AutoTDP can slow only the CPU, and the Quick page says so. Set a frame limit in the game, or *Frame rate target* on the GPU page, to save GPU power.
 
@@ -151,10 +151,10 @@ How it works:
 - **Clocks first.** When FPS falls short it raises the CPU or GPU clock cap at once (both when it is far off). While FPS holds it lowers them a step at a time. Far from the limit these are quick steps watched for dropped frames. Near it, each step is kept unless the power reading goes up, which happens below the voltage floor, where a lower clock only makes the chip busy for longer.
 - **Then cores and EPP**, one trial at a time, while the frame rate is steady. A trial parks one or more cores (**CPMAXCORES**, per core type on hybrid CPUs) or raises EPP by 20 (up to 60). The clocks may rise a little to make up for it. After it settles, AutoTDP compares the power with what it drew before. It keeps the change only if the machine now draws clearly less at the same frame rate and the 1% lows held, and otherwise puts back the setting and the clocks. A trial that saved nothing is tried again later with a bigger step, after 30 s, 1, 2 and then 4 minutes. A value that cost frames is left alone for 20 s, longer if it keeps failing.
 - **When frames fall short** with cores parked or EPP raised (and the GPU is not the limit), it goes back toward all cores and EPP 0 at once, all the way if it is far off.
-- **Stutters.** One slow frame changes nothing. After a longer stutter or a loading screen the clocks go up at once and straight back to where they were when the frames are back.
+- **Stutters.** One slow frame changes nothing. After a longer stutter or a loading screen (up to about 30 s) the clocks go up at once and straight back to where they were when the frames are back.
 - **Floors.** At least two cores stay unparked, and on a hybrid CPU at least two P-cores and one E-core. It never allows more cores than your own **P-cores** / **E-cores** / **Cores** settings (or the power plan) already do, also when a profile changes them while AutoTDP runs. Phawx ON reads which cores Windows has really parked, so it skips limits that change nothing and adjusts to how Windows rounds the percentage.
 - **Timing.** A package reading settles in a second. A battery that only updates every few seconds makes each trial wait for a few updates. Without any power reading AutoTDP only parks cores where the GPU is clearly the limit and the CPU mostly idles, and leaves EPP at 0.
-- **Out of reach.** If the target cannot be reached, AutoTDP holds what the machine does reach. The part that limits it stays at full speed and only the other one is slowed, which under a TDP limit can even raise the frame rate. Every few minutes it checks for 3 seconds whether full speed gives more. A game that limits itself (30 fps, a frame limiter) is held there without such checks.
+- **Out of reach.** If the target cannot be reached, AutoTDP holds what the machine does reach. The part that limits it stays at full speed and only the other one is slowed, which under a TDP limit can even raise the frame rate. After about a minute, then less and less often (at most every 5 minutes), it checks for 3 seconds whether full speed gives more. A game that limits itself (30 fps, a frame limiter) is held there without such checks.
 - **No game.** The clock caps come off, and core parking and a tuned EPP go back to your or Windows' settings. If the game is back within a minute (a pause, alt-tab), clocks, cores and EPP go straight back to where the search was. Everything is restored when AutoTDP stops, when Phawx ON exits, and after a crash.
 
 Under **CPU → AutoTDP tuning** (advanced):
@@ -165,7 +165,7 @@ Under **CPU → AutoTDP tuning** (advanced):
 
 AutoTDP works on clocks, not power limits. Set a TDP ceiling on the Quick page if you also want a hard power cap.
 
-`make sim` runs AutoTDP and the frame rate code against a simulated handheld (`tests/autotdp_sim.c`, under wine off Windows), frame by frame: GPU-bound and CPU-bound games, stutters, loading, a power limit, no GPU clock, other programs in front, frame limiters and more. It does not show how a real chip shares its power limit, heat, or generated frames. It checks that the frame rate holds, that the power ends close to the best any setting could reach, and that every setting is restored.
+`make sim` runs AutoTDP and the frame rate code against a simulated handheld (`tests/autotdp_sim.c`, under wine off Windows), frame by frame: GPU-bound and CPU-bound games, stutters, loading, a power limit, no GPU clock, other programs in front, frame limiters and more. It does not show how a real chip shares its power limit, heat, or how generated frames are really timed. It checks that the frame rate holds, that the power ends close to the best any setting could reach, and that every setting is restored.
 
 ### Per-game profiles
 
@@ -173,7 +173,7 @@ Per-game profiles are off until you turn on **Settings → Per-game profiles**, 
 
 1. With the game in front, open the overlay.
 2. Set it up as you like.
-3. Go to **Settings → Save profile for current game**. This also turns per-game profiles on. What you set up with the game in front then belongs to its profile; your global settings go back to what they were before.
+3. Go to **Settings → Save profile for current game**. This also turns per-game profiles on. What you set up with the game in front then belongs to its profile, also when you looked at another program or restarted the game in between. What you change on the desktop or in other programs stays global. This is remembered until Phawx ON closes, so save the profile in the same session.
 
 A profile also remembers whether AutoTDP is on, and its target. Settings with an on-battery value keep it per profile too.
 
@@ -212,7 +212,7 @@ make dist       # dist/PhawxON-<version>.zip: PhawxON\ with plugins\ryzenadj and
 make clean
 ```
 
-`make test` checks the logic, `make sim` AutoTDP and `make exetest` the finished exe on made-up hardware ([tests/exe](tests/exe/README.md)); off Windows they need wine.
+`make test` checks the logic and `make sim` AutoTDP; off Windows they need wine. `make exetest` runs the finished exe on made-up hardware ([tests/exe](tests/exe/README.md)), on Linux only, with wine, Xvfb and openbox.
 
 The build uses `-Wall -Wextra` and should produce no warnings. The version is set in `src/version.h`; `res/phawx.manifest` repeats it, and `make dist` fails if the two differ. `.github/workflows/release.yml` builds the zip and publishes the GitHub release `v<version>`, the zip and its `SHA256SUMS.txt`, with `RELEASE_NOTES.md`, when you run it manually on `main`. It runs the tests first and refuses a version that is already out.
 

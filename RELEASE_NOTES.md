@@ -3,9 +3,9 @@ Phawx ON 1.6
 This version fixes what an independent review of 1.5 found. The fixes were tried on simulated hardware only, not on real devices yet. Each hardware setting still starts at Default, so nothing changes until you set it.
 
 Fixed: settings go back
-- **Default really means Default.** Setting the TDP, boost TDP and other limits back to Default restores the value your device started with, at once. Before, the last value stayed.
+- **Default really means Default.** Setting the TDP, boost TDP and other limits back to Default restores the value from before Phawx ON changed it, at once. Before, the last value stayed. If the firmware has changed it since (plugging in), Default restores that newer value. On some AMD chips the limit stays until Windows restarts, and the row says so.
 - **The CPU clock limit goes away** when AutoTDP stops or no game is in front.
-- **After a crash or a kill.** If Phawx ON is ended in Task Manager, the next start puts everything back. A crash inside a graphics driver no longer keeps the rest from being restored.
+- **After a crash or a kill.** If Phawx ON is ended in Task Manager, the next start puts the hardware, the Windows power settings and the screen mode back. A power mode, power plan value or Radeon tuning you changed yourself in between stays. A crash inside a graphics driver no longer keeps the rest from being restored.
 - Radeon settings, Game Mode, Game Bar capture and the touch keyboard go back on exit. GPU hardware scheduling and Disable Modern Standby need a Windows restart, so they stay until you set them to Default, and the app says so.
 - *Power mode* is put back for plugged in and battery separately.
 - Phawx ON notices when something else changes the TDP and sets it again, and says so if it does not hold.
@@ -13,12 +13,13 @@ Fixed: settings go back
 Fixed: AutoTDP
 - **Stutters and loading screens** no longer throw the clocks to full speed for minutes.
 - **A TDP limit that keeps the target out of reach**: AutoTDP now leaves the part that limits the game at full speed, instead of ending up slower than without it.
-- **Browsers and other windows are no longer tuned as games.** A game is a program that covers the whole screen, or one with a saved profile. For a game in a window, save a profile once.
+- **Browsers and other windows are no longer tuned as games.** A game is a program that covers the whole screen (black bars on two sides are fine if its window has no frame), or one with a saved profile. For a game in a window, save a profile once.
 - On newer AMD handhelds, which take no GPU clock command, the Quick page says that only the CPU is slowed and what to do instead.
 - Radeon and Arc graphics cards count in the power reading. A frame limit in the game, a new power plan and your own core limits are respected while it runs.
+- Changing the target in a game no longer restarts the search. A clock limit that the driver refuses to lift at that moment is lifted later, also after AutoTDP is turned off.
 
 Fixed: profiles and settings
-- Changes you make with a game in front no longer end up in your global settings when you save its profile.
+- Changes you make with a game in front no longer end up in your global settings when you save its profile, also after a look at another program or a restart of the game.
 - The profile stays while you look at the desktop, and goes when the game has closed. Profiles work without PresentMon.
 - *Revert everything to defaults* now does so for every setting, battery values and custom combo included.
 - Resolution and refresh rate are saved by value for each monitor. A new mode asks *Keep this mode?* and goes back after 15 seconds without an answer. If you use an external screen, set them once more.
@@ -33,7 +34,7 @@ Fixed: overlay
 Fixed: starting and installing
 - **Start with Windows** also works on battery, and repairs its task if Phawx ON was moved.
 - **Unsafe folder.** Phawx ON runs as administrator, so plugins and *Start with Windows* need a folder that only administrators can change. A folder that was moved to Program Files instead of extracted there is not; **Settings → Make this folder safe** fixes that.
-- `PhawxON.exe /uninstall` puts everything back and removes the startup task and registry keys.
+- `PhawxON.exe /uninstall` puts back what Phawx ON changed (exceptions: see the README) and removes the startup task and registry keys.
 - The release is the zip only, with a SHA-256 checksum. The files are not code-signed.
 - The GPD Win Mini fan rows need *Show advanced options*. The first use, also of a saved fan mode, runs the fan at full speed for a few seconds to check that it follows, and hides the rows if it does not.
 
