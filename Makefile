@@ -72,8 +72,19 @@ $(SIM): tests/autotdp_sim.c src/autotdp.c src/phawx.h
 	$(CC) -O2 -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type \
 		-DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc -o $@ $< -luser32
 
-sim: $(SIM)
-	$(if $(filter Windows_NT,$(OS)),,WINEDEBUG=-all wine )$(SIM)
+# the overlay's logic and the HID gamepads, with the real code on Windows' own functions
+WINTEST = build/test/ui_test.exe build/test/input_test.exe
+build/test/%_test.exe: tests/%_test.c $(wildcard src/*.c src/*.h)
+	@mkdir -p build/test
+	$(CC) -O1 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type \
+		-Wno-unused-function -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc -o $@ $< \
+		-luser32 -lgdi32 -lshell32 -ladvapi32 -lhid -lsetupapi
+
+RUN = $(if $(filter Windows_NT,$(OS)),,WINEDEBUG=-all wine )
+sim: $(SIM) $(WINTEST)
+	$(RUN)$(SIM)
+	$(RUN)build/test/ui_test.exe
+	$(RUN)build/test/input_test.exe
 
 # logic that does not need Windows, built and run with the host compiler:
 # tests/logic_test.c (config, registry, session log) and tests/settings_test.c (phawx.ini)

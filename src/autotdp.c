@@ -1216,6 +1216,9 @@ static int start_locked(void)
 
 int autotdp_start(void)
 {
+    /* without a frame rate it would only hold the clocks at full and lock their rows; a
+       service that does not answer yet may still come */
+    if (!running && !fps_status()) { ui_toast(L"AutoTDP needs PresentMon: see Plugins"); return -1; }
     InitOnceExecuteOnce(&cs_once, cs_init, NULL, NULL);
     EnterCriticalSection(&op);
     int r = start_locked();
@@ -1509,14 +1512,14 @@ static const wchar_t *gpu_ch[9];
 #define TUNE (CF_ADVANCED | CF_PROFILE)
 
 static ph_ctl ctls[K_COUNT] = {
-    [K_ON] = { .key = "auto.on", .label = L"Phawx ON", .type = CT_TOGGLE, .page = PG_QUICK, .order = 1,
+    [K_ON] = { .key = "auto.on", .label = L"AutoTDP", .type = CT_TOGGLE, .page = PG_QUICK, .order = 1,
                .flags = CF_PROFILE, .set = set_on, .get = get_on, .fmt = fmt_onoff },
     [K_TARGET] = { .key = "auto.target", .label = L"Target", .type = CT_CHOICE, .page = PG_QUICK, .order = 2,
                    .flags = QK, .choices = target_ch, .set = set_target },
     [K_FPS] = { .key = "auto.fps", .label = L"Target FPS", .type = CT_SLIDER, .page = PG_QUICK, .order = 3,
                 .flags = QK | CF_HIDDEN, .min = 20, .max = 240, .step = 5, .def = 60, .unit = L"FPS",
                 .fmt = fmt_fps, .set = set_store },
-    [K_STATUS] = { .key = NULL, .label = L"AutoTDP", .type = CT_INFO, .page = PG_QUICK, .order = 4,
+    [K_STATUS] = { .key = NULL, .label = L"Status", .type = CT_INFO, .page = PG_QUICK, .order = 4,
                    .fmt = fmt_status },
     [K_POWER] = { .key = NULL, .label = L"Power use", .type = CT_INFO, .page = PG_QUICK, .order = 5,
                   .flags = CF_HIDDEN, .fmt = fmt_power },

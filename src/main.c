@@ -1,5 +1,6 @@
 #include "phawx.h"
 #include <shellapi.h>
+#include "cpu/smu.h"
 
 HWND g_main;
 HINSTANCE g_inst;
@@ -39,7 +40,7 @@ static void tray_add(void)
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
     nid.uCallbackMessage = WM_PH_TRAY;
     nid.hIcon = tray_icon;
-    lstrcpynW(nid.szTip, autotdp_running() ? L"Phawx ON - AutoTDP active" : L"Phawx OFF", PH_ARRAY(nid.szTip));
+    lstrcpynW(nid.szTip, autotdp_running() ? L"Phawx ON - AutoTDP on" : L"Phawx ON - AutoTDP off", PH_ARRAY(nid.szTip));
     Shell_NotifyIconW(NIM_DELETE, &nid);
     if (!Shell_NotifyIconW(NIM_ADD, &nid)) {
         SetTimer(g_main, TM_TRAY, 3000, NULL);
@@ -52,7 +53,7 @@ static void tray_add(void)
 void app_tray_update(void)
 {
     if (!g_main) return;
-    lstrcpynW(nid.szTip, autotdp_running() ? L"Phawx ON - AutoTDP active" : L"Phawx OFF", PH_ARRAY(nid.szTip));
+    lstrcpynW(nid.szTip, autotdp_running() ? L"Phawx ON - AutoTDP on" : L"Phawx ON - AutoTDP off", PH_ARRAY(nid.szTip));
     nid.uFlags = NIF_TIP | NIF_SHOWTIP;
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
@@ -61,8 +62,7 @@ static void tray_menu(int x, int y)
 {
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING, ID_OPEN, L"Open menu");
-    AppendMenuW(m, MF_STRING | (autotdp_running() ? MF_CHECKED : 0), ID_AUTO,
-                autotdp_running() ? L"Phawx ON (AutoTDP)" : L"Phawx OFF (AutoTDP)");
+    AppendMenuW(m, MF_STRING | (autotdp_running() ? MF_CHECKED : 0), ID_AUTO, L"AutoTDP");
     AppendMenuW(m, MF_STRING | (app_autostart_get() ? MF_CHECKED : 0), ID_START, L"Start with Windows");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, ID_EXIT, L"Exit");
@@ -308,13 +308,24 @@ static void stepkeys_register(int on)
     }
 }
 
+/* a CPU Phawx ON can set the TDP of, but the driver is not there (it is looked for
+   at start only) */
+static int tdp_needs_driver(void)
+{
+    return !drv_ok() && !ph_tdp_ctl() &&
+           (g_plat.vendor == VENDOR_INTEL || (g_plat.vendor == VENDOR_AMD && smu_detect() != AF_UNKNOWN));
+}
+
+static int act_need_driver(ph_ctl *c, int32_t v) { (void)c; (void)v; ui_show_page(PG_PLUGINS); return 0; }
+
 /* one control step, applied to the value in force, shown in a toast */
 static void step_hotkey(int id)
 {
     int gpu = id >= HK_TDP_UP + 2, dir = (id - HK_TDP_UP) % 2 ? -1 : 1;
     ph_ctl *c = gpu ? ph_ctl_find("auto.gpumax") : ph_tdp_ctl();
     if (!c || (c->flags & CF_HIDDEN) || !c->set) {
-        ui_toast(gpu ? L"No GPU clock control on this device" : L"No TDP control on this device");
+        ui_toast(gpu ? L"No GPU clock control on this device" : tdp_needs_driver() ? L"TDP needs PawnIO: see Plugins" :
+                 L"No TDP control on this device");
         return;
     }
     if (autotdp_owns(c)) {
@@ -359,7 +370,7 @@ static int sub_stepkeys(const ph_ctl *c, wchar_t *b, int n)
         lstrcpynW(b, L"Some of these keys are taken by another app", n);
         return TONE_BAD;
     }
-    lstrcpynW(b, L"Ctrl+Alt+Up/Down for TDP, add Shift for the GPU clock", n);
+    lstrcpynW(b, L"Ctrl+Alt+Up/Down: TDP, with Shift: GPU", n);
     return TONE_DIM;
 }
 
@@ -375,6 +386,13 @@ static int act_logs(ph_ctl *c, int32_t v)
 static int set_autostart(ph_ctl *c, int32_t v) { (void)c; return app_autostart_set(v) == 0 ? 0 : -1; }
 static int get_autostart(ph_ctl *c, int32_t *o) { (void)c; *o = app_autostart_get(); return 0; }
 static int act_combo(ph_ctl *c, int32_t v) { (void)c; (void)v; input_capture_combo(); ui_toast(L"Hold the new button combo..."); return 0; }
+static void rel_combo(ph_ctl *c) { (void)c; input_set_combo(0); }
+static int sub_combo(const ph_ctl *c, wchar_t *b, int n)
+{
+    (void)c;
+    lstrcpynW(b, menu_taken ? L"Ctrl+Alt+P is already taken" : L"On a keyboard: Ctrl+Alt+P", n);
+    return menu_taken ? TONE_BAD : TONE_DIM;
+}
 static int set_adv(ph_ctl *c, int32_t v) { (void)c; advanced = v; ui_refresh(); return 0; }
 static int set_uiscale(ph_ctl *c, int32_t v) { (void)c; ui_set_scale(v); return 0; }
 static int act_quit(ph_ctl *c, int32_t v) { (void)c; (void)v; app_quit(); return 0; }
@@ -417,15 +435,21 @@ static void fmt_cpu(const ph_ctl *c, int32_t v, wchar_t *b, int n)
     lstrcpynW(b, g_plat.cpu_name, n);
 }
 
+static void fmt_plugins(const ph_ctl *c, int32_t v, wchar_t *b, int n) { (void)c; (void)v; lstrcpynW(b, L"Plugins page", n); }
+
 static void fmt_ver(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 {
     (void)c; (void)v;
     lstrcpynW(b, L"Phawx ON " PH_VERSION_W, n);
 }
 
+static ph_ctl need_driver = { .label = L"TDP needs PawnIO", .type = CT_ACTION, .page = PG_QUICK, .order = 20,
+                              .set = act_need_driver, .fmt = fmt_plugins, .flags = CF_NOSAVE | CF_NOPIN };
+
 static ph_ctl app_ctls[] = {
     { .key = NULL, .label = L"Menu", .type = CT_HEADER, .page = PG_SETTINGS, .order = 0 },
-    { .key = "app.combo", .label = L"Open menu combo", .type = CT_ACTION, .page = PG_SETTINGS, .set = act_combo, .fmt = fmt_combo, .flags = CF_NOSAVE, .order = 1 },
+    { .key = "app.combo", .label = L"Open menu combo", .type = CT_ACTION, .page = PG_SETTINGS, .set = act_combo, .fmt = fmt_combo,
+      .sub = sub_combo, .release = rel_combo, .flags = CF_NOSAVE | CF_OPTIONAL, .order = 1 },
     { .key = "app.autostart", .label = L"Start with Windows", .type = CT_TOGGLE, .page = PG_SETTINGS, .set = set_autostart, .get = get_autostart, .flags = CF_NOSAVE, .order = 2 },
     { .key = "app.advanced", .label = L"Show advanced options", .type = CT_TOGGLE, .page = PG_SETTINGS, .set = set_adv, .order = 3 },
     { .key = "app.stepkeys", .label = L"TDP and GPU hotkeys", .type = CT_TOGGLE, .page = PG_SETTINGS, .def = 1,
@@ -554,6 +578,21 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+/* the row can be held back to the default combo only when there is another one */
+static void combo_sync(void)
+{
+    ph_ctl *c = ph_ctl_find("app.combo");
+    if (c) c->active = input_combo() != 0;
+}
+
+/* reading the pad takes nothing away from the game: said once */
+static void pad_hint(void)
+{
+    if (!ui_visible() || cfg_get_int("global", "app.padhint", 0)) return;
+    cfg_set_int("global", "app.padhint", 1);
+    ui_toast(L"The game still sees the controller");
+}
+
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m) {
@@ -564,10 +603,13 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         case WM_CONTEXTMENU: tray_menu((short)LOWORD(w), (short)HIWORD(w)); break;
         }
         return 0;
-    case WM_PH_TOGGLE: ui_toggle(); return 0;
+    case WM_PH_TOGGLE:
+        ui_toggle();
+        if (w == TOGGLE_PAD) pad_hint();
+        return 0;
     case WM_PH_NAV: ui_nav((int)w); return 0;
     case WM_PH_HOLD: ui_hold((int)w, (int)l); return 0;
-    case WM_PH_REFRESH: ui_refresh(); app_tray_update(); return 0;
+    case WM_PH_REFRESH: combo_sync(); ui_refresh(); app_tray_update(); return 0;
     case WM_PH_UPDATE: plugins_update((void *)w, (void *)l); return 0;
     case WM_HOTKEY:
         if (w == HK_MENU) ui_toggle();
@@ -684,6 +726,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     ph_backends_init();
     autotdp_register_ctls();
     ph_register_ctls(app_ctls, PH_ARRAY(app_ctls));
+    if (tdp_needs_driver()) ph_register_ctl(&need_driver);
     cfg_load();
     autotdp_cfg_loaded();
     wp_cfg_loaded();
@@ -715,8 +758,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
 
     ui_init(hi);
     input_init(g_main);
+    combo_sync();
     tray_add();
-    RegisterHotKey(g_main, HK_MENU, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'P');
+    menu_taken = !RegisterHotKey(g_main, HK_MENU, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'P');
+    if (menu_taken) ph_log("hotkey Ctrl+Alt+P is taken (%lu)", GetLastError());
     ph_ctl *sk = ph_ctl_find("app.stepkeys");
     stepkeys_register(sk ? sk->val : 1);
     fg_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, NULL, fg_proc, 0, 0,

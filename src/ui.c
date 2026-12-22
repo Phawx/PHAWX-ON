@@ -1,10 +1,11 @@
 #include "phawx.h"
 #include <windowsx.h>
+#include <shellapi.h>
 #include <tpcshrd.h>
 #include <string.h>
 
 #define UI_W    380
-#define HDR_H   72
+#define HDR_H   86
 #define TAB_H   40
 #define FOOT_H  28
 #define PAD     16
@@ -256,7 +257,7 @@ static int has_default(const ph_ctl *c) { return c->key || c->type == CT_CURVE; 
 
 static int holdable(const ph_ctl *c)
 {
-    return c && has_default(c) && selectable(c) && c->type != CT_ACTION && !locked(c);
+    return c && has_default(c) && selectable(c) && (c->type != CT_ACTION || c->release) && !locked(c);
 }
 
 /* ... and it is away from Default */
@@ -560,7 +561,7 @@ static void reset_sel(void)
 {
     if (sel < 0 || sel >= nrows) return;
     ph_ctl *c = rows[sel];
-    if (!has_default(c) || !selectable(c) || c->type == CT_ACTION || locked(c)) return;
+    if (!holdable(c)) return;
     if (pend == c) { pend = NULL; KillTimer(hw, TM_COMMIT); }
     int bat = bat_view(c);
     if (bat ? !c->dc : !vact(c)) return;
@@ -642,8 +643,7 @@ void ui_hold(int src, int down)
     if (!c) return;
     if (!resettable(c)) {
         if (locked(c)) ui_toast(L"Managed by AutoTDP");
-        else if (bat_view(c) && c->type != CT_ACTION) ui_toast(L"Already the same as plugged in");
-        else if (has_default(c) && c->type != CT_ACTION && !vact(c)) ui_toast(L"Already at Default");
+        else if (holdable(c)) ui_toast(bat_view(c) ? L"Already the same as plugged in" : L"Already at Default");
         return;
     }
     hold_start(src, HOLD_MS);
@@ -666,23 +666,6 @@ static void pin_sel(void)
     sel_hint = sel;
     rebuild();
     if (sel >= 0) ensure_visible(sel);
-    inval();
-}
-
-static void toggle_autotdp(void)
-{
-    ph_ctl *c = ph_ctl_find("auto.on");
-    int want = !autotdp_running();
-    if (c && !(c->flags & CF_HIDDEN) && c->type == CT_TOGGLE) {
-        /* the value in force, whichever set the menu shows */
-        if (ph_ctl_apply(c, want) == 0) cfg_mark_dirty();
-        app_tray_update();
-    } else {
-        if (want) autotdp_start(); else autotdp_stop();
-        app_tray_update();
-    }
-    ui_toast(autotdp_running() ? L"Phawx ON: AutoTDP running" : L"Phawx OFF: AutoTDP stopped");
-    if (vis) rebuild();
     inval();
 }
 
@@ -711,20 +694,6 @@ static void move_sel(int d)
     if (n >= 0) ensure_visible(sel);
 }
 
-static void switch_tab(int d)
-{
-    commit_pending();
-    cedit = NULL;
-    if (ntabs < 1) return;
-    int idx = 0;
-    for (int i = 0; i < ntabs; i++) if (tabs[i] == page) idx = i;
-    idx = (idx + d + ntabs) % ntabs;
-    page = tabs[idx];
-    sel = -1;
-    scroll = 0;
-    rebuild();
-}
-
 static void goto_tab(int idx)
 {
     if (idx < 0 || idx >= ntabs || tabs[idx] == page) return;
@@ -733,7 +702,16 @@ static void goto_tab(int idx)
     page = tabs[idx];
     sel = -1;
     scroll = 0;
+    if (page == PG_PLUGINS) plugins_page_opened();
     rebuild();
+}
+
+static void switch_tab(int d)
+{
+    if (ntabs < 1) return;
+    int idx = 0;
+    for (int i = 0; i < ntabs; i++) if (tabs[i] == page) idx = i;
+    goto_tab((idx + d + ntabs) % ntabs);
 }
 
 static ph_ctl *cur(void) { return (sel >= 0 && sel < nrows) ? rows[sel] : NULL; }
@@ -831,8 +809,6 @@ void ui_nav(int a)
     case IN_BACK: ui_show(0); break;
     case IN_TAB_PREV: switch_tab(-1); break;
     case IN_TAB_NEXT: switch_tab(1); break;
-    case IN_AUX: toggle_autotdp(); break;
-    case IN_RESET: reset_sel(); break;
     case IN_PIN: pin_sel(); break;
     }
     inval();
@@ -890,7 +866,17 @@ static void update_live(void)
         ph_swprintf(t, PH_ARRAY(t), L"%d.%d W", st.power_mw / 1000, st.power_mw % 1000 / 100);
         join(live, PH_ARRAY(live), t);
     }
-    if (!live[0]) lstrcpynW(live, run ? L"AutoTDP waiting for a game" : L"No game detected", PH_ARRAY(live));
+    if (!live[0]) lstrcpynW(live, !fps_status() ? L"No frame rate without PresentMon" : run ? L"AutoTDP waiting for a game" :
+                            L"No game detected", PH_ARRAY(live));
+}
+
+/* whose settings every page shows and changes */
+static void set_line(wchar_t *b, int n)
+{
+    const wchar_t *p = app_profile();
+    int two = for_on && !(for_row.flags & CF_HIDDEN);
+    ph_swprintf(b, n, L"%s for %s", !two ? L"Settings" : eset() ? L"Battery settings" : L"Plugged-in settings",
+                p[0] ? p : L"all games");
 }
 
 /* ---------- drawing ---------- */
@@ -1101,13 +1087,13 @@ static void draw_curve(HDC m, int i, int y, int h, int x0, int x1)
         int gy = curve_y(&g, p);
         fill(m, g.left, gy, g.right + 1, gy + 1, C_TRACK);
         ph_swprintf(t, PH_ARRAY(t), L"%d%%", p);
-        text(m, f_small, C_FAINT, t, x0, gy - S(8), g.left - S(6), gy + S(8), DT_RIGHT);
+        text(m, f_small, C_DIM, t, x0, gy - S(8), g.left - S(6), gy + S(8), DT_RIGHT);
     }
     for (int k = 0; k < FAN_PTS; k++) {
         int gx = curve_x(&g, k);
         fill(m, gx, g.top, gx + 1, g.bottom, C_ROW);
         ph_swprintf(t, PH_ARRAY(t), L"%d\x00B0", fan_point_temp(k));
-        text(m, f_small, on && k == cpt ? C_TEXT : C_FAINT, t, gx - S(20), g.bottom + S(4), gx + S(20), g.bottom + S(22), DT_CENTER);
+        text(m, f_small, on && k == cpt ? C_TEXT : C_DIM, t, gx - S(20), g.bottom + S(4), gx + S(20), g.bottom + S(22), DT_CENTER);
     }
     if (f->temp > 0) {
         int tx = temp_x(&g, f->temp);
@@ -1390,6 +1376,30 @@ static void layout_tabs(HDC m)
     }
 }
 
+/* what the selected row reacts to, and how to close the menu */
+static void foot_hint(wchar_t *b, int n)
+{
+    ph_ctl *c = cur();
+    int pad = input_has_pad(), pin = c && ph_ctl_pinnable(c), pinned = pin && pin_has(c->key), hold = c && resettable(c);
+    const wchar_t *t = L"LB / RB pages  \x00B7  B closes";
+    if (conf) t = pad ? L"A confirms  \x00B7  B cancels" : L"";
+    else if (hold_progress() >= 0) t = L"Keep holding to restore Default";
+    else if (c && locked(c)) t = L"Locked while AutoTDP runs";
+    else if (!pad) {
+        /* the panel never takes the keyboard from the game, so Esc cannot close it */
+        ph_swprintf(b, n, L"%sClose: \x00D7 above%s", hold ? L"Hold a row: Default  \x00B7  " : L"",
+                    app_menu_key() ? L" or Ctrl+Alt+P" : L"");
+        return;
+    }
+    else if (c && c->type == CT_CURVE && cedit == c) t = L"Up / Down: fan speed  \x00B7  A or B: done";
+    else if (c && c->type == CT_CURVE)
+        t = hold ? L"Left / Right: point  \x00B7  A: edit  \x00B7  Hold X: Default" : L"Left / Right: point  \x00B7  A: edit";
+    else if (hold && pin) t = pinned ? L"Hold X or R: Default  \x00B7  Y unpins" : L"Hold X or R: Default  \x00B7  Y pins";
+    else if (hold) t = L"Hold X or R to restore Default";
+    else if (pin) t = pinned ? L"Y removes from Quick  \x00B7  LB / RB pages" : L"Y pins to Quick  \x00B7  LB / RB pages";
+    lstrcpynW(b, t, n);
+}
+
 static void render(HDC m)
 {
     int t = top_y(), vh = view_h();
@@ -1409,9 +1419,17 @@ static void render(HDC m)
     }
 
     fill(m, 0, 0, pw, S(HDR_H), C_HDR);
-    int run = autotdp_running();
-    text(m, f_title, run ? C_ACC : C_TEXT, run ? L"Phawx ON" : L"Phawx OFF", S(PAD), S(8), pw - S(56), S(42), DT_LEFT);
-    text(m, f_small, C_DIM, live, S(PAD), S(42), pw - S(56), S(64), DT_LEFT);
+    /* green only while AutoTDP can do something; the words beside it say what is on or off */
+    int run = autotdp_running(), ps = run ? fps_status() : 0, on = run && ps != 0 && ps != 1;
+    const wchar_t *nm = on ? L"Phawx ON" : L"Phawx OFF";
+    wchar_t sl[128];
+    int tx = S(PAD) + text_w(m, f_title, nm) + S(10);
+    text(m, f_title, on ? C_ACC : C_TEXT, nm, S(PAD), S(6), pw - S(56), S(38), DT_LEFT);
+    text(m, f_small, run && !on ? C_TRY : C_DIM, on ? L"AutoTDP on" : run ? L"AutoTDP has no frame rate" : L"AutoTDP off",
+         tx, S(13), pw - S(56), S(35), DT_LEFT);
+    set_line(sl, PH_ARRAY(sl));
+    text(m, f_small, eset() != cfg_dc_in() ? C_TRY : C_TEXT, sl, S(PAD), S(39), pw - S(56), S(57), DT_LEFT);
+    text(m, f_small, C_DIM, live, S(PAD), S(57), pw - S(56), S(75), DT_LEFT);
     draw_close(m);
 
     fill(m, 0, S(HDR_H), pw, t, C_HDR);
@@ -1419,7 +1437,7 @@ static void render(HDC m)
     layout_tabs(m);
     for (int k = 0; k < ntabs; k++) {
         int l = tab_l[k], r = tab_r[k], cur_t = tabs[k] == page;
-        const wchar_t *nm = tab_names[tabs[k]];
+        nm = tab_names[tabs[k]];
         text(m, f_tab, cur_t ? C_TEXT : C_DIM, nm, l, S(HDR_H), r, t - S(4), DT_CENTER);
         if (cur_t) {
             int half = text_w(m, f_tab, nm) / 2 + S(4), mid = (l + r) / 2;
@@ -1430,19 +1448,8 @@ static void render(HDC m)
 
     int fy = ph_h - S(FOOT_H);
     fill(m, 0, fy, pw, ph_h, C_HDR);
-    const wchar_t *hint = L"LB / RB pages  \x00B7  B closes";
-    ph_ctl *c = cur();
-    int pin = c && ph_ctl_pinnable(c), pinned = pin && pin_has(c->key);
-    if (conf) hint = L"A confirms  \x00B7  B cancels";
-    else if (c && c->type == CT_CURVE && cedit == c) hint = L"Up / Down: fan speed  \x00B7  A or B: done";
-    else if (c && c->type == CT_CURVE && hold_progress() < 0)
-        hint = resettable(c) ? L"Left / Right: point  \x00B7  A: edit  \x00B7  Hold X: Default" : L"Left / Right: point  \x00B7  A: edit";
-    else if (c && locked(c)) hint = L"Locked while AutoTDP runs";
-    else if (hold_progress() >= 0) hint = L"Keep holding to restore Default";
-    else if (resettable(c) && pin) hint = pinned ? L"Hold X or R: Default  \x00B7  Y unpins" : L"Hold X or R: Default  \x00B7  Y pins";
-    else if (resettable(c)) hint = L"Hold X or R to restore Default";
-    else if (pin) hint = pinned ? L"Y removes from Quick  \x00B7  LB / RB pages" : L"Y pins to Quick  \x00B7  LB / RB pages";
-    text(m, f_small, C_FAINT, hint, S(PAD), fy, pw - S(PAD), ph_h, DT_CENTER);
+    foot_hint(sl, PH_ARRAY(sl));
+    text(m, f_small, C_DIM, sl, S(PAD), fy, pw - S(PAD), ph_h, DT_CENTER);
 
     if (conf) draw_confirm(m);
 
@@ -1526,6 +1533,18 @@ static void toast_hide(void)
     if (toast_hw) { KillTimer(toast_hw, TM_TOAST); ShowWindow(toast_hw, SW_HIDE); }
 }
 
+/* Over a game that has the screen to itself the menu can be open without being seen,
+   and takes the buttons all the same: a sound says so, once for each game. */
+static void full_screen_note(void)
+{
+    static HWND told;
+    HWND fg = GetForegroundWindow();
+    QUERY_USER_NOTIFICATION_STATE q;
+    if (fg == told || FAILED(SHQueryUserNotificationState(&q)) || q != QUNS_RUNNING_D3D_FULL_SCREEN) return;
+    told = fg;
+    MessageBeep(MB_ICONASTERISK);
+}
+
 void ui_show(int show)
 {
     if (!hw) return;
@@ -1543,6 +1562,7 @@ void ui_show(int show)
         InterlockedExchange(&vis, 1);
         fps_start();
         input_menu_open(1);
+        full_screen_note();
         update_live();
         last_tick = 0;
         live_ms = autotdp_running() ? 250 : 500;
@@ -1576,16 +1596,10 @@ void ui_show_page(int pg)
 {
     if (!hw || !on_ui() || pg < 0 || pg >= PG_COUNT) return;
     ui_show(1);
-    if (!vis || page == pg) return;
-    for (int i = 0; i < ntabs; i++)
-        if (tabs[i] == pg) {
-            page = pg;
-            sel = -1;
-            scroll = 0;
-            rebuild();
-            if (sel >= 0) ensure_visible(sel);
-            inval();
-        }
+    if (!vis) return;
+    for (int i = 0; i < ntabs; i++) if (tabs[i] == pg) goto_tab(i);
+    if (sel >= 0) ensure_visible(sel);
+    inval();
 }
 
 void ui_toggle(void)
@@ -1662,7 +1676,7 @@ void ui_toast(const wchar_t *msg)
     toast_seq++;
     if (vis) {
         toast_on = 1;
-        SetTimer(hw, TM_TOAST, 2500, NULL);
+        SetTimer(hw, TM_TOAST, 1500 + 40 * (UINT)lstrlenW(toast_msg), NULL);
         inval();
     } else {
         show_toast_window();
@@ -1906,25 +1920,6 @@ static void pt_client(LPARAM l, int *x, int *y)
     *y = p.y;
 }
 
-static void key(WPARAM vk, LPARAM l)
-{
-    int shift = GetKeyState(VK_SHIFT) < 0;
-    switch (vk) {
-    case 'R': if (!(l & (1 << 30))) ui_hold(HOLD_KEY, 1); break;   /* bit 30: autorepeat */
-    case VK_UP: ui_nav(IN_UP); break;
-    case VK_DOWN: ui_nav(IN_DOWN); break;
-    case VK_LEFT: ui_nav(IN_LEFT); break;
-    case VK_RIGHT: ui_nav(IN_RIGHT); break;
-    case VK_RETURN: case VK_SPACE: ui_nav(IN_OK); break;
-    case VK_ESCAPE: ui_nav(IN_BACK); break;
-    case VK_TAB: ui_nav(shift ? IN_TAB_PREV : IN_TAB_NEXT); break;
-    case VK_PRIOR: ui_nav(IN_TAB_PREV); break;
-    case VK_NEXT: ui_nav(IN_TAB_NEXT); break;
-    case VK_DELETE: case VK_BACK: ui_nav(IN_RESET); break;
-    case VK_F2: ui_nav(IN_AUX); break;
-    }
-}
-
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     int x, y;
@@ -1991,13 +1986,6 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
             inval();
         }
         return 0;
-    case WM_KEYDOWN:
-    case WM_SYSKEYDOWN:
-        if (m == WM_KEYDOWN || w == VK_F10) { key(w, l); return 0; }
-        break;
-    case WM_KEYUP:
-        if (w == 'R') ui_hold(HOLD_KEY, 0);
-        break;
     case WM_TIMER:
         switch (w) {
         case TM_ANIM: anim_step(); break;
