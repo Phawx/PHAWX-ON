@@ -7,12 +7,13 @@ HINSTANCE g_inst;
 static NOTIFYICONDATAW nid;
 static UINT wm_taskbar;
 static HWINEVENTHOOK fg_hook;
-static wchar_t cur_profile[64];
+static wchar_t cur_profile[64];            /* the game whose profile is in force, "" = the global settings */
 static int profiles_on;
 static int advanced;
 static int autostart_state = -1;
 static HICON tray_icon;
 static volatile LONG cleaned, hw_restored;
+static int menu_taken;                      /* another app holds Ctrl+Alt+P */
 
 #define ID_OPEN   1
 #define ID_AUTO   2
@@ -105,20 +106,66 @@ int app_autostart_set(int on)
     return r == 0 ? 0 : -1;
 }
 
-/* Settings are saved into the active game profile for CF_PROFILE controls, and into
-   the global section for everything else, so a game profile never leaks into global. */
-static void app_save(void)
+static void app_save(void) { cfg_save_all(cur_profile); }
+
+/* saved values the hardware refused, in one toast: their rows say it too */
+static void report_failed(void)
 {
-    if (!cur_profile[0]) { cfg_save(); return; }
-    cfg_save_profile(cur_profile);
+    const ph_ctl *f = NULL;
+    int k = 0;
     for (int i = 0, n = ph_ctl_count(); i < n; i++) {
-        ph_ctl *c = ph_ctl_at(i);
-        if (!c || !c->key || (c->flags & (CF_NOSAVE | CF_PROFILE))) continue;
-        if (c->type == CT_ACTION || c->type == CT_INFO || c->type == CT_HEADER) continue;
-        if (c->active) cfg_set_int("global", c->key, c->val);
-        else cfg_set_str("global", c->key, "d");
-        c->dirty = 0;
+        const ph_ctl *c = ph_ctl_at(i);
+        if (c->failed && c->active) { f = c; k++; }
     }
+    if (!k) return;
+    wchar_t m[96];
+    if (k > 1) ph_swprintf(m, PH_ARRAY(m), L"%d saved settings could not be applied", k);
+    else ph_swprintf(m, PH_ARRAY(m), L"%s could not be applied", f->label ? f->label : L"A saved setting");
+    ui_toast(m);
+}
+
+static void apply_all(void)
+{
+    ph_apply_all(0);
+    report_failed();
+}
+
+/* ---------- per-game profiles ---------- */
+
+static HANDLE game_proc, game_wait;     /* the game cur_profile belongs to */
+static DWORD game_pid;
+static DWORD front_pid;                 /* a program without a profile, and the global */
+static ph_kept *front_set;              /* settings as they were when it came to the front */
+
+int app_menu_key(void) { return !menu_taken; }
+const wchar_t *app_profile(void) { return cur_profile; }
+
+static void profile_name(const wchar_t *exe)
+{
+    static wchar_t ask[160];
+    lstrcpynW(cur_profile, exe ? exe : L"", PH_ARRAY(cur_profile));
+    front_pid = 0;
+    ph_ctl *d = ph_ctl_find("app.delprof");
+    if (!d) return;
+    ph_swprintf(ask, PH_ARRAY(ask), L"Delete the profile of %s? The global settings take over.", cur_profile);
+    d->desc = ask;
+    d->flags = (uint16_t)(cur_profile[0] ? d->flags | CF_CONFIRM : d->flags & ~CF_CONFIRM);
+}
+
+static void CALLBACK game_ended(PVOID p, BOOLEAN timeout)
+{
+    (void)p; (void)timeout;
+    PostMessageW(g_main, WM_TIMER, TM_PROFILE, 0);
+}
+
+static void game_track(DWORD pid)
+{
+    if (pid == game_pid) return;
+    if (game_wait) UnregisterWaitEx(game_wait, INVALID_HANDLE_VALUE);
+    if (game_proc) CloseHandle(game_proc);
+    game_wait = NULL;
+    game_pid = pid;
+    game_proc = pid ? OpenProcess(SYNCHRONIZE, FALSE, pid) : NULL;
 }
 
 /* Load global then the given profile; controls that were active and are no longer
@@ -127,18 +174,12 @@ static void profile_switch(const wchar_t *exe)
 {
     int n = ph_ctl_count();
     uint8_t *was = (uint8_t *)ph_alloc((size_t)(n > 0 ? n : 1));
-    for (int i = 0; i < n; i++) {
-        ph_ctl *c = ph_ctl_at(i);
-        if (!c || !c->key || !(c->flags & CF_PROFILE) || (c->flags & CF_NOSAVE)) continue;
-        if (c->type == CT_ACTION || c->type == CT_INFO || c->type == CT_HEADER) continue;
-        if (was) was[i] = c->active;
-    }
+    for (int i = 0; was && i < n; i++) was[i] = cfg_dc_able(ph_ctl_at(i)) && ph_ctl_at(i)->active;
     /* clear the plugged-in set; the profile brings its own battery values */
     cfg_dc_use(0);
     for (int i = 0; i < n; i++) {
         ph_ctl *c = ph_ctl_at(i);
-        if (!c || !c->key || !(c->flags & CF_PROFILE) || (c->flags & CF_NOSAVE)) continue;
-        if (c->type == CT_ACTION || c->type == CT_INFO || c->type == CT_HEADER) continue;
+        if (!cfg_dc_able(c)) continue;
         c->active = 0;
         c->val = c->def;
     }
@@ -150,44 +191,36 @@ static void profile_switch(const wchar_t *exe)
         if (was[i] && !c->active && !autotdp_owns(c)) ph_ctl_reset(c);
     }
     ph_free(was);
-    if (exe && exe[0]) lstrcpynW(cur_profile, exe, PH_ARRAY(cur_profile));
-    else cur_profile[0] = 0;
-    ph_apply_all(0);
+    profile_name(exe);
+    apply_all();
     ui_refresh();
 }
 
-static void exe_of_window(HWND w, wchar_t *out, int n)
-{
-    out[0] = 0;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(w, &pid);
-    if (!pid || pid == GetCurrentProcessId()) return;
-    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!h) return;
-    wchar_t p[MAX_PATH];
-    DWORD cch = MAX_PATH;
-    if (QueryFullProcessImageNameW(h, 0, p, &cch)) {
-        wchar_t *s = p + lstrlenW(p);
-        while (s > p && s[-1] != L'\\') s--;
-        lstrcpynW(out, s, n);
-    }
-    CloseHandle(h);
-}
-
+/* What is in front decides: a game with a profile puts it in force, any other program
+   ends it. The desktop, taskbar and File Explorer end it only once the game has gone,
+   so a look at a folder does not switch everything twice. */
 static void profile_check(void)
 {
-    if (!profiles_on) return;
     wchar_t exe[64];
-    exe_of_window(GetForegroundWindow(), exe, 64);
-    if (!exe[0] || !lstrcmpiW(exe, L"explorer.exe")) return;
-    int has = cfg_has_profile(exe);
-    if (has && lstrcmpiW(exe, cur_profile)) {
-        app_save();
-        profile_switch(exe);
-    } else if (!has && cur_profile[0]) {
-        app_save();
-        profile_switch(NULL);
+    DWORD pid;
+    int fg = ph_fg_app(&pid, exe, PH_ARRAY(exe));
+    if (fg == FG_NONE) return;
+    /* the mode on trial belongs to the settings it was chosen in; the answer takes 15 s at most */
+    if (ui_mode_trial()) { SetTimer(g_main, TM_PROFILE, 1500, NULL); return; }
+    if (fg == FG_SHELL) {
+        if (!cur_profile[0]) return;
+        if (game_proc && WaitForSingleObject(game_proc, 0) == WAIT_TIMEOUT) {
+            if (!game_wait) RegisterWaitForSingleObject(&game_wait, game_proc, game_ended, NULL, INFINITE, WT_EXECUTEONLYONCE);
+            return;
+        }
     }
+    int has = fg == FG_APP && profiles_on && cfg_has_profile(exe);
+    if (has ? lstrcmpiW(exe, cur_profile) != 0 : cur_profile[0] != 0) {
+        app_save();
+        profile_switch(has ? exe : NULL);
+    }
+    game_track(has ? pid : 0);
+    if (fg == FG_APP && !has && pid != front_pid && (front_set = cfg_keep(front_set)) != NULL) front_pid = pid;
 }
 
 static void CALLBACK fg_proc(HWINEVENTHOOK h, DWORD ev, HWND w, LONG o, LONG c, DWORD t, DWORD tm)
@@ -200,21 +233,28 @@ static int act_save_profile(ph_ctl *c, int32_t v)
 {
     (void)c; (void)v;
     wchar_t exe[64];
-    ph_fps f;
-    exe[0] = 0;
-    if (fps_sample(&f) && f.exe[0]) lstrcpynW(exe, f.exe, 64);
-    if (!exe[0] && cur_profile[0]) lstrcpynW(exe, cur_profile, 64);
-    if (!exe[0]) { ui_toast(L"No game detected"); return -1; }
-    if (cur_profile[0] && lstrcmpiW(exe, cur_profile)) app_save();
+    DWORD pid;
+    if (ph_fg_app(&pid, exe, PH_ARRAY(exe)) != FG_APP) {
+        if (!cur_profile[0]) { ui_toast(L"No game detected"); return -1; }
+        lstrcpynW(exe, cur_profile, PH_ARRAY(exe));
+        pid = game_pid;
+    }
+    if (cur_profile[0]) app_save();
     cfg_save_profile(exe);
-    lstrcpynW(cur_profile, exe, PH_ARRAY(cur_profile));
+    if (!cur_profile[0]) {
+        /* what was set up with this game in front is the profile's alone */
+        if (front_pid && front_pid == pid) cfg_save_kept(front_set);
+        else app_save();
+    }
+    profile_name(exe);
+    game_track(pid);
     /* saving a profile only makes sense with switching on, so turn it on rather than
        leave the user stuck in a profile that never switches back */
     int turned_on = 0;
     ph_ctl *p = ph_ctl_find("app.profiles");
     if (!profiles_on && p && ph_ctl_apply(p, 1) == 0) { turned_on = 1; cfg_mark_dirty(); }
     wchar_t m[128];
-    ph_swprintf(m, 128, turned_on ? L"Saved profile for %s, per-game profiles on" : L"Saved profile for %s", exe);
+    ph_swprintf(m, 128, turned_on ? L"Profiles are on, saved for %s" : L"Saved profile for %s", exe);
     ui_toast(m);
     return 0;
 }
@@ -226,15 +266,22 @@ static int act_del_profile(ph_ctl *c, int32_t v)
     app_save();
     cfg_del_profile(cur_profile);
     profile_switch(NULL);
+    profile_check();        /* the game may still be in front */
     ui_toast(L"Profile deleted");
     return 0;
+}
+
+static void fmt_profile(const ph_ctl *c, int32_t v, wchar_t *b, int n)
+{
+    (void)c; (void)v;
+    lstrcpynW(b, cur_profile[0] ? cur_profile : L"None in use", n);
 }
 
 static int set_profiles(ph_ctl *c, int32_t v)
 {
     (void)c;
     profiles_on = v;
-    if (!v && cur_profile[0]) { app_save(); profile_switch(NULL); }
+    if (!v && cur_profile[0]) { app_save(); profile_switch(NULL); game_track(0); }
     return 0;
 }
 
@@ -334,15 +381,18 @@ static int act_quit(ph_ctl *c, int32_t v) { (void)c; (void)v; app_quit(); return
 static int act_reset_all(ph_ctl *c, int32_t v)
 {
     (void)c; (void)v;
+    /* out of the game's profile first, which keeps what it has; loading the global
+       values now would only bring them back */
+    if (cur_profile[0]) { app_save(); profile_name(NULL); game_track(0); }
     if (autotdp_running()) autotdp_stop();
     for (int i = 0, n = ph_ctl_count(); i < n; i++) {
         ph_ctl *k = ph_ctl_at(i);
-        if (k->key && k->active && k->type != CT_ACTION) ph_ctl_reset(k);
+        if (k->active && (k->type == CT_ACTION ? k->release != NULL : k->key || k->type == CT_CURVE)) ph_ctl_reset(k);
     }
     /* and no battery values: both sets are at Default now */
     for (int i = 0, n = ph_ctl_count(); i < n; i++) ph_ctl_at(i)->dc = 0;
     wp_commit();
-    app_save();
+    cfg_save_fresh();
     ui_toast(L"All settings reverted to defaults");
     return 0;
 }
@@ -385,8 +435,11 @@ static ph_ctl app_ctls[] = {
     { .key = NULL, .label = L"Profiles", .type = CT_HEADER, .page = PG_SETTINGS, .order = 10 },
     { .key = "app.profiles", .label = L"Per-game profiles", .type = CT_TOGGLE, .page = PG_SETTINGS, .def = 0, .set = set_profiles, .order = 11 },
     { .key = "app.saveprof", .label = L"Save profile for current game", .type = CT_ACTION, .page = PG_SETTINGS, .set = act_save_profile, .flags = CF_NOSAVE, .order = 12 },
-    { .key = "app.delprof", .label = L"Delete current game profile", .type = CT_ACTION, .page = PG_SETTINGS, .set = act_del_profile, .flags = CF_NOSAVE, .order = 13 },
-    { .key = "app.resetall", .label = L"Revert everything to defaults", .type = CT_ACTION, .page = PG_SETTINGS, .set = act_reset_all, .flags = CF_NOSAVE | CF_DANGER, .order = 14 },
+    { .key = "app.delprof", .label = L"Delete current game profile", .type = CT_ACTION, .page = PG_SETTINGS, .set = act_del_profile, .fmt = fmt_profile,
+      .flags = CF_NOSAVE, .order = 13 },
+    { .key = "app.resetall", .label = L"Revert everything to defaults", .type = CT_ACTION, .page = PG_SETTINGS, .set = act_reset_all,
+      .desc = L"Put every setting back to Default, on battery too? Saved game profiles stay, but per-game profiles are turned off.",
+      .flags = CF_NOSAVE | CF_DANGER, .order = 14 },
     { .key = NULL, .label = L"Session log", .type = CT_HEADER, .page = PG_SETTINGS, .order = 15 },
     { .key = "app.sessionlog", .label = L"Save a session log", .type = CT_TOGGLE, .page = PG_SETTINGS, .def = 0,
       .set = set_slog, .order = 16 },
@@ -444,6 +497,7 @@ static void app_cleanup(void)
         for (int i = HK_TDP_UP; i <= HK_GPU_DN; i++) UnregisterHotKey(m, i);
     }
     if (fg_hook) { UnhookWinEvent(fg_hook); fg_hook = NULL; }
+    game_track(0);
     ui_show(0);
     g_main = NULL;
     autotdp_stop();
@@ -542,14 +596,14 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
                 /* plugged in or out while asleep */
                 int ac = platform_on_ac();
                 if (ac != g_plat.on_ac) { g_plat.on_ac = ac; cfg_dc_power(!ac); }
-                ph_apply_all(0);
+                apply_all();
             }
         } else if (w == PBT_APMPOWERSTATUSCHANGE) {
             int ac = platform_on_ac();
             if (ac != g_plat.on_ac) {
                 g_plat.on_ac = ac;
                 cfg_dc_power(!ac);      /* the other set of values, if any differ */
-                ph_apply_all(0);
+                apply_all();
                 ui_refresh();
             }
         }
@@ -667,8 +721,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     stepkeys_register(sk ? sk->val : 1);
     fg_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, NULL, fg_proc, 0, 0,
                               WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    SetTimer(g_main, TM_PROFILE, 1500, NULL);       /* a game may be in front already */
+    report_failed();
 
-    if (auto_on) { aon->active = 1; autotdp_start(); }
+    if (auto_on) { aon->active = 1; aon->failed = autotdp_start() != 0; }
     if (restart) ui_show_page(PG_PLUGINS);
     else if (cmd && !wcsstr(cmd, L"/tray") && !cfg_get_int("global", "app.silent", 0)) ui_show(1);
     app_tray_update();

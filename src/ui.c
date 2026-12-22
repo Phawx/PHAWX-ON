@@ -355,7 +355,7 @@ static void refresh_hw(int info_only)
         ph_ctl *c = rows[i];
         int live = c->type == CT_INFO || c->type == CT_STATUS;
         if (info_only && !live) continue;
-        if (!c->get || c->type == CT_HEADER || (!live && c->active)) {
+        if (!c->get || c->type == CT_HEADER || (!live && c->active && !c->failed)) {
             if (!info_only) hwok[i] = 0;
             continue;
         }
@@ -964,6 +964,13 @@ static COLORREF value_text(int i, wchar_t *b, int n)
         return C_DIM;
     }
     fmt_val(c, base_val(i), b, n);
+    if (c->failed && vact(c) && in_force(c)) {
+        wchar_t w[64], t[64];
+        lstrcpynW(w, b, PH_ARRAY(w));
+        if (hwok[i]) fmt_val(c, hwv[i], t, PH_ARRAY(t));
+        ph_swprintf(b, n, hwok[i] ? L"%s, not applied (%s)" : L"%s, not applied", w, t);
+        return C_DANGER;
+    }
     /* on battery with no value of its own: the plugged-in one */
     return bat_view(c) && !c->dc ? C_DIM : C_ACC;
 }
@@ -1239,10 +1246,11 @@ static void draw_row(HDC m, int i, int y)
         int optdef = (c->flags & CF_OPTIONAL) && !vact(c) && pend != c;
         int on = base_val(i) != 0;
         int lx = sx - S(8);
-        if (optdef || lk) {
-            const wchar_t *d = lk ? L"AutoTDP" : L"Default";
+        int bad = c->failed && vact(c) && in_force(c);
+        if (optdef || lk || bad) {
+            const wchar_t *d = lk ? L"AutoTDP" : bad ? L"Not applied" : L"Default";
             int dw = text_w(m, f_small, d);
-            text(m, f_small, lk ? C_ACC : C_DIM, d, lx - dw, y, lx, y + h, DT_RIGHT);
+            text(m, f_small, lk ? C_ACC : bad ? C_DANGER : C_DIM, d, lx - dw, y, lx, y + h, DT_RIGHT);
             lx -= dw + S(8);
         }
         row_vx[i] = sx;
