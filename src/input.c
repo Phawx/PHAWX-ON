@@ -72,9 +72,15 @@ static uint64_t next_scan;
 static uint32_t prev_all, suppress;
 static uint32_t nav_prev;
 static uint64_t nav_next[IN_NAV_COUNT];
+static int nav_rep[IN_NAV_COUNT];
 static int pad_hold, key_hold, kbd_on;
 
-static int cap_phase;
+/* combinations of the user's own actions. While one of them contains the menu's, the menu waits
+   for the buttons to come up again */
+static uint32_t act_mask[INPUT_ACTS];
+static int act_prev = -1, menu_wait;
+
+static int cap_phase, cap_act = -1;
 static uint32_t cap_peak;
 static uint64_t cap_deadline;
 static uint64_t toggle_quiet;
@@ -189,6 +195,24 @@ static int combo_hit(uint32_t b)
     return (b & BTN_DEFAULT_ALT) == BTN_DEFAULT_ALT;
 }
 
+/* The action whose buttons are down, -1 = none. Any other button beside them belongs to the
+   game, except a trigger, which a finger rests on. */
+static int act_of(uint32_t b)
+{
+    b &= 0xFFFFFFu;
+    for (int i = 0; i < INPUT_ACTS; i++) {
+        uint32_t m = act_mask[i];
+        if (m && (b & m) == m && !(b & ~m & ~(BTN_LT | BTN_RT))) return i;
+    }
+    return -1;
+}
+
+static int menu_waits(void)
+{
+    for (int i = 0; i < INPUT_ACTS; i++) if (act_mask[i] && combo_hit(act_mask[i])) return 1;
+    return 0;
+}
+
 static uint32_t nav_bits(uint32_t b)
 {
     uint32_t n = 0;
@@ -224,10 +248,12 @@ static void do_nav(uint32_t all, uint64_t now)
         if (!(n & m)) continue;
         int dir = k <= IN_RIGHT;
         if (!(nav_prev & m)) {
+            nav_rep[k] = 0;
             PostMessageW(owner, WM_PH_NAV, (WPARAM)k, 0);
             nav_next[k] = now + REPEAT_DELAY;
         } else if (dir && now >= nav_next[k]) {
-            PostMessageW(owner, WM_PH_NAV, (WPARAM)k, 0);
+            if (nav_rep[k] < 255) nav_rep[k]++;
+            PostMessageW(owner, WM_PH_NAV, (WPARAM)(k | nav_rep[k] << 8), 0);
             nav_next[k] = now + REPEAT_RATE;
         }
     }
@@ -239,6 +265,7 @@ static void capture_step(uint32_t all, uint64_t now)
     uint32_t b = all & 0xFFFFFFu;
     if (now > cap_deadline) {
         cap_phase = 0;
+        if (cap_act >= 0) return;
         ui_toast(L"Combo unchanged");
         PostMessageW(owner, WM_PH_REFRESH, 0, 0);
         return;
@@ -252,17 +279,27 @@ static void capture_step(uint32_t all, uint64_t now)
         return;
     }
     if (!cap_peak) return;
-    if (popcount(cap_peak) < 2 && !(cap_peak & BTN_GUIDE)) {
+    if (cap_act < 0 && popcount(cap_peak) < 2 && !(cap_peak & BTN_GUIDE)) {
         ui_toast(L"Use two or more buttons");
         cap_peak = 0;
         cap_deadline = now + CAPTURE_MS;
         return;
     }
+    if (cap_act >= 0) {
+        /* wrong buttons: the reason was said, the keys are still waited for */
+        if (hotkeys_pad_set(cap_act, cap_peak)) { cap_peak = 0; cap_deadline = now + CAPTURE_MS; return; }
+        input_capture_end();
+        return;
+    }
     cap_phase = 0;
-    input_set_combo(cap_peak);
     wchar_t t[96], m[128];
+    const wchar_t *own = hotkeys_pad_of(cap_peak, -1);
     combo_to_text(cap_peak, t, PH_ARRAY(t));
-    ph_swprintf(m, PH_ARRAY(m), L"Menu combo: %s", t);
+    if (own) ph_swprintf(m, PH_ARRAY(m), L"Already used for: %s", own);
+    else {
+        input_set_combo(cap_peak);
+        ph_swprintf(m, PH_ARRAY(m), L"Menu combo: %s", t);
+    }
     ui_toast(m);
     PostMessageW(owner, WM_PH_REFRESH, 0, 0);
 }
@@ -425,7 +462,7 @@ void input_on_timer(void)
     if (scan) next_scan = now + SCAN_MS;
 
     uint32_t all = 0;
-    int fire = 0;
+    int fire = 0, held = 0, act = -1, fresh = 0;
     for (int i = 0; i < XUSER_MAX_COUNT && xget; i++) {
         if (!pad_on[i] && !scan) continue;
         int ok;
@@ -437,10 +474,13 @@ void input_on_timer(void)
         if (!pad_on[i]) {
             pad_on[i] = 1;
             pad_match[i] = (uint8_t)combo_hit(b);
+            fresh = 1;
         }
         pad_btn[i] = b;
         all |= b;
-        int hit = combo_hit(b);
+        int hit = combo_hit(b), a = act_of(b);
+        held |= hit;
+        if (a >= 0) act = a;
         if (hit && !pad_match[i] && !cap_phase) fire = 1;
         pad_match[i] = (uint8_t)hit;
     }
@@ -450,17 +490,34 @@ void input_on_timer(void)
         uint32_t b = hid_read(p, &ok);
         if (!ok) { hid_drop(i); continue; }
         all |= b;
-        int hit = combo_hit(b);
+        int hit = combo_hit(b), a = act_of(b);
+        held |= hit;
+        if (a >= 0) act = a;
+        fresh |= p->fresh;
         if (hit && !p->match && !p->fresh && !cap_phase) fire = 1;
         p->match = (uint8_t)hit;
         p->fresh = 0;
     }
 
     suppress &= all;
+    int go = act >= 0 && act != act_prev && !fresh;
+    act_prev = act;
     if (cap_phase) {
         suppress = all;
+        menu_wait = 0;
         capture_step(all, now);
-    } else if (fire && now >= toggle_quiet) {
+    } else if (go) {
+        menu_wait = 0;
+        suppress = all;         /* the open menu does not take them as well */
+        nav_prev = nav_bits(all);
+        PostMessageW(owner, WM_PH_PAD, (WPARAM)act, 0);
+    } else if (fire && now >= toggle_quiet && menu_waits()) {
+        menu_wait = 1;
+        suppress = all;
+    } else if (menu_wait && held) {
+        suppress = all;
+    } else if (menu_wait || (fire && now >= toggle_quiet)) {
+        menu_wait = 0;
         /* one press seen by two sources (a pad and the virtual Xbox pad Steam makes
            of it) toggles once */
         toggle_quiet = now + 300;
@@ -750,17 +807,39 @@ void input_shutdown(void)
     owner = NULL;
 }
 
-void input_capture_combo(void)
+void input_capture_combo(int act)
 {
-    if (!xget && !hid_n) { ui_toast(L"No controller support"); return; }
+    if (!xget && !hid_n) { if (act < 0) ui_toast(L"No controller support"); return; }
     cap_phase = 1;
+    cap_act = act;
     cap_peak = 0;
     cap_deadline = ph_ms() + CAPTURE_MS;
     next_scan = 0;
     rearm();
 }
 
-int input_capturing(void) { return cap_phase != 0; }
+void input_capture_end(void) { if (cap_act >= 0) cap_phase = 0; }
+
+int input_capturing(void) { return cap_phase && cap_act < 0; }
+
+void input_set_action(int act, uint32_t mask)
+{
+    if (act < 0 || act >= INPUT_ACTS) return;
+    act_mask[act] = mask & 0x3F7FFu;
+    act_prev = act_of(prev_all);        /* held while it was set: does not fire */
+}
+
+/* Back and Start alone open a map or a pause, few games take them with a second button; Guide never reaches one */
+int input_combo_ok(uint32_t mask)
+{
+    return popcount(mask & 0x3F7FFu) >= 2 && (mask & (XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_START | BTN_GUIDE));
+}
+
+int input_combo_has(uint32_t mask)
+{
+    uint32_t m = combo ? combo : BTN_DEFAULT_ALT;
+    return (m & mask) == mask || (!combo && mask == BTN_GUIDE);
+}
 int input_has_pad(void) { return any_pad(); }
 
 uint32_t input_combo(void) { return combo; }

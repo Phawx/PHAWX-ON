@@ -20,7 +20,7 @@ ph_platform g_plat = { .on_ac = 1 };
 HWND g_main;
 ph_backend bk_drv, bk_intel, bk_inteltune, bk_amd, bk_winpower, bk_nvidia, bk_amdgpu, bk_intelgpu, bk_display, bk_tweaks, bk_wake, bk_devices,
     bk_hwinfo, bk_plugins;
-static int own, has_pad, key_ok = 1, refuse, pm = 2, on;
+static int own, has_pad, key_ok = 1, followed, refuse, pm = 2, on;
 static ph_auto_state as;
 static ph_fps fr;
 static const wchar_t *profile = L"";
@@ -36,7 +36,9 @@ int fps_status(void) { return pm; }
 int fps_sample(ph_fps *f) { *f = fr; return fr.fps > 0; }
 void input_menu_open(int o) { (void)o; }
 int input_has_pad(void) { return has_pad; }
-int app_menu_key(void) { return key_ok; }
+const wchar_t *hotkeys_menu(void) { return key_ok ? L"Ctrl+Alt+P" : NULL; }
+void profiles_list(void) {}
+void display_follow_again(void) { followed++; }
 const wchar_t *app_profile(void) { return profile; }
 void app_tray_update(void) {}
 int ph_advanced(void) { return 0; }
@@ -71,6 +73,11 @@ int ph_snprintf(char *b, int n, const char *f, ...)
 static int32_t hw_tdp = 15;
 static int get_tdp(ph_ctl *c, int32_t *o) { (void)c; *o = hw_tdp; return 0; }
 static int set_tdp(ph_ctl *c, int32_t v) { (void)c; if (refuse) return -1; hw_tdp = v; return 0; }
+static int32_t rate, state;
+static int get_rate(ph_ctl *c, int32_t *o) { (void)c; *o = rate; return 0; }
+static int set_rate(ph_ctl *c, int32_t v) { (void)c; rate = v; return 0; }
+static int get_state(ph_ctl *c, int32_t *o) { (void)c; *o = state; return 0; }
+static int set_state(ph_ctl *c, int32_t v) { (void)c; state = v; return 0; }
 static const wchar_t *const fan_ch[] = { L"Auto", L"Manual", L"Full speed", L"Curve", NULL };
 static const wchar_t *const cl_ch[] = { L"1 s", L"2 s", L"3 s", NULL };
 static ph_ctl t[] = {
@@ -79,6 +86,10 @@ static ph_ctl t[] = {
     { .key = "x.fan.mode", .label = L"Fan mode", .type = CT_CHOICE, .order = 2, .choices = fan_ch, .flags = CF_OPTIONAL | CF_PROFILE },
     { .key = "x.fan.speed", .label = L"Manual fan speed", .type = CT_SLIDER, .order = 3, .min = 10, .max = 100, .step = 5, .flags = CF_PROFILE },
     { .key = "t.list", .label = L"List", .type = CT_CHOICE, .order = 4, .choices = cl_ch },
+    { .key = "t.fps", .label = L"Target FPS", .type = CT_SLIDER, .order = 5, .min = 20, .max = 240 },
+    { .key = "t.uv", .label = L"Undervolt", .type = CT_SLIDER, .order = 6, .min = 0, .max = 240, .ask = 10 },
+    { .key = "t.rate", .label = L"Refresh rate", .type = CT_CHOICE, .order = 7, .choices = cl_ch, .flags = CF_OPTIONAL | CF_FLICKER, .get = get_rate, .set = set_rate },
+    { .key = "t.state", .label = L"Preset", .type = CT_CHOICE, .order = 8, .choices = cl_ch, .flags = CF_NOSAVE, .acts = 1, .get = get_state, .set = set_state },
 };
 static int cur_clk(ph_clk *d, int *mhz) { (void)d; *mhz = 3888; return 0; }
 static ph_clk cpu = { .name = L"test", .min_mhz = 400, .max_mhz = 4700, .cur = cur_clk }, gpu = { .name = L"test", .max_mhz = 2800, .cur = cur_clk };
@@ -127,7 +138,7 @@ int main(void)
     ph_register_gpu_clk(&gpu);
     ph_register_ctls(t, PH_ARRAY(t));
     clock_limits();
-    hw = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 1, 1, NULL, NULL, NULL, NULL);
+    hw = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 1, 1, HWND_MESSAGE, NULL, NULL, NULL);     /* works without a screen too */
     vis = 1;
     pw = UI_W;
     ph_h = 1080;
@@ -146,10 +157,10 @@ int main(void)
     value_text(sel, b, 128); TEXT_IS(b, L"No limit");
     int a0, a1; track_x(&a0, &a1);
     CHECK(knob_x(&t[1], 0, a0, a1) == a1 && knob_x(&t[1], 400, a0, a1) == a0 && knob_x(&t[1], 4700, a0, a1) < a1);
-    adjust(1); CHECK(!pend || pend_v == 0);
-    adjust(-1); CHECK(pend == &t[1] && pend_v == 4700); adjust(-1); CHECK(pend_v == 4600);
-    adjust(1); adjust(1); CHECK(pend_v == 0);
-    set_pending(&t[1], 500, 0); adjust(-1); adjust(-1); CHECK(pend_v == 400);
+    adjust(1, 0); CHECK(!pend || pend_v == 0);
+    adjust(-1, 0); CHECK(pend == &t[1] && pend_v == 4700); adjust(-1, 0); CHECK(pend_v == 4600);
+    adjust(1, 0); adjust(1, 0); CHECK(pend_v == 0);
+    set_pending(&t[1], 500, 0); adjust(-1, 0); adjust(-1, 0); CHECK(pend_v == 400);
     slider_to(sel, a1); CHECK(pend_v == 0); slider_to(sel, a0); CHECK(pend_v == 400);
     pend = NULL;
 
@@ -160,7 +171,7 @@ int main(void)
 
     printf("a list stops at its ends\n");
     sel = row(&t[4]); t[4].val = 2; t[4].active = 1;
-    activate(); CHECK(t[4].val == 2); adjust(-1); CHECK(t[4].val == 1);
+    activate(); CHECK(t[4].val == 2); adjust(-1, 0); CHECK(t[4].val == 1);
 
     printf("whose settings they are\n");
     set_line(b, 128); TEXT_IS(b, L"Settings for all games");
@@ -204,6 +215,43 @@ int main(void)
     CHECK(!conf && !pend);
     trial.c = &t[4]; ask(&t[4], 1, CK_MODE); ui_drop(); CHECK(conf);     /* a mode on trial needs its answer */
     trial.c = NULL; conf = NULL;
+    printf("a held direction gets on quickly on a long slider\n");
+    int n = 0;
+    sel = row(&t[5]); t[5].val = 20; t[5].active = 1; rebuild();
+    ui_nav(IN_RIGHT); CHECK(pend == &t[5] && pend_v == 21);
+    for (int r = 1; pend_v < 240 && n < 100; r++, n++) ui_nav(IN_RIGHT | r << 8);
+    CHECK(pend_v == 240 && n < 40);                                     /* 90 ms each: under 4 s, 20 with single steps */
+    for (int r = 1; r <= 6; r++) ui_nav(IN_LEFT | r << 8);
+    CHECK(pend_v == 230); ui_nav(IN_LEFT); CHECK(pend_v == 229);        /* let go: single steps again */
+    pend = NULL;
+    sel = row(&t[6]); t[6].val = 5; t[6].active = 1; rebuild();
+    ui_nav(IN_RIGHT | 50 << 8); CHECK(pend_v == 6);                     /* a value that needs care never jumps */
+    pend = NULL;
+
+    printf("a row that shows what holds now\n");
+    sel = row(&t[8]); apply_val(&t[8], 2, 0); CHECK(!t[8].active && state == 2);
+    state = 0; refresh_hw(1); value_text(row(&t[8]), b, 128); TEXT_IS(b, L"1 s"); CHECK(!holdable(&t[8]));
+
+    printf("a screen mode is asked about once\n");
+    char mk[64];
+    if (mode_key(mk, sizeof mk) && hw) {
+        cfg_set_str("modes", mk, NULL); t[7].val = t[7].active = 0; rate = 0;
+        CHECK(!mode_known()); ui_mode_note(); CHECK(mode_known());
+        apply_val(&t[7], 1, 0); CHECK(!conf && !trial.c && rate == 1);  /* seen before: no question */
+        vis = 0; CHECK(ui_change(&t[7], 2) == 0 && rate == 2 && !vis); vis = 1;     /* and the key opens no menu */
+        lstrcpyA(cfg_monitor, "OTHER"); ui_mode_note(); cfg_set_str("modes", "OTHER", NULL);
+        mode_key(mk, sizeof mk); cfg_set_str("modes", mk, NULL);
+        CHECK(ui_mode_ask(&t[7]) == 1 && conf == &t[7] && trial.c);     /* another monitor: asked */
+        CHECK(ui_mode_ask(&t[7]) == -1);
+        followed = 0; trial_end(1); CHECK(mode_known() && followed == 1); CHECK(ui_mode_ask(&t[7]) == 0);
+    } else printf("  (no screen here)\n");
+
+    printf("the refresh rate while it follows the FPS target\n");
+    t[7].active = 1; t[7].val = 2; rate = 0; t[7].lent = 1; rebuild();
+    CHECK(locked(&t[7])); value_text(row(&t[7]), b, 128); TEXT_IS(b, L"AutoTDP \x00B7 1 s");
+    rate = 0; ph_apply_all(0); CHECK(rate == 0);
+    t[7].lent = 0; ph_apply_all(0); CHECK(rate == 2);
+    CHECK(widest(dc, f_body, "src/hotkeys.c", "ui_toast(", pw - S(24) - S(28)) > 5);
     DeleteDC(dc);
     DeleteFileW(ini);
     printf("%d checks, %d failed\n", checks, fails);

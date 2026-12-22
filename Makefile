@@ -111,7 +111,7 @@ sim: $(SIM) $(GPT) $(TCT) $(DPT)
 	$(WINERUN)$(DPT)
 
 # the overlay's logic and the HID gamepads, with the real code on Windows' own functions
-UITEST = build/test/ui_test.exe build/test/input_test.exe
+UITEST = build/test/ui_test.exe build/test/hotkeys_test.exe build/test/input_test.exe
 $(UITEST): build/test/%_test.exe: tests/%_test.c $(wildcard src/*.c src/*.h)
 	@mkdir -p build/test
 	$(CC) -O1 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type \
@@ -120,6 +120,7 @@ $(UITEST): build/test/%_test.exe: tests/%_test.c $(wildcard src/*.c src/*.h)
 
 uitest: $(UITEST)
 	$(WINERUN)build/test/ui_test.exe
+	$(WINERUN)build/test/hotkeys_test.exe
 	$(WINERUN)build/test/input_test.exe
 
 # logic that does not need Windows, built and run with the host compiler:

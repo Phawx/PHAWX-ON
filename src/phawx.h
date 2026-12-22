@@ -90,6 +90,11 @@ struct ph_ctl {
     uint8_t            old_index : 1; /* ... and a list position saved by 1.5 still means the same */
     uint8_t            held : 1;      /* ... and the file has a choice that is not offered now */
     uint8_t            zero_top : 2;  /* a clock limit (1 CPU, 2 GPU, 3 uncore): 0 is "No limit", past the highest value */
+    uint8_t            lent : 1;      /* the hardware holds another value for now (the refresh rate that follows the FPS target) */
+    /* choosing a value does something once, it is never a setting in force that is put again: a TDP
+       preset, Start with Windows, a plugin's switch. Such a row shows what get says, unless it is
+       CF_OPTIONAL (Windows keeps the change; Default takes it back) */
+    uint8_t            acts : 1;
     int32_t            ac_val;
     int32_t            dc_val;    /* while plugged in: the battery value */
     int32_t            ask;       /* values above this ask once (cfg_ask), below it where it is negative; 0 = never */
@@ -144,6 +149,7 @@ void     ph_ctl_reset(ph_ctl *c);
 int32_t  ph_ctl_step(const ph_ctl *c, int32_t cur, int dir, int32_t lo, int32_t hi);  /* one step, on the grid */
 ph_ctl  *ph_tdp_ctl(void);           /* the sustained TDP: the built-in cpu.tdp, else the RyzenAdj plugin's */
 void     ph_apply_all(int reapply_only);
+int      ph_ctl_acts(const ph_ctl *c);  /* a row with .acts that shows what holds now */
 /* the uncore, ring and memory controller: lowered like the cores and EPP, one trial at a time */
 void     ph_register_unc_clk(ph_clk *d);
 ph_clk  *ph_unc_clk(void);
@@ -432,6 +438,7 @@ void cfg_ask_yes(ph_ctl *c);                /* it was given: this row never asks
 int  cfg_has_profile(const wchar_t *exe);
 void cfg_del_profile(const wchar_t *exe);  /* with its battery values */
 int  cfg_any_profile(void);                 /* any [game:*] section saved */
+wchar_t *cfg_profiles(int *n);              /* "a.exe\0b.exe\0\0" and how many; ph_free */
 const wchar_t *cfg_dir(void);
 void cfg_mark_dirty(void);
 /* on-battery values: a CF_PROFILE control may keep one of its own, saved as [dc]
@@ -458,8 +465,13 @@ enum { HOLD_PAD = 1, HOLD_KEY = 2, HOLD_PTR = 4 };  /* sources of a hold-to-rese
 void input_init(HWND owner);
 void input_menu_open(int open);         /* raise poll rate while visible */
 void input_shutdown(void);
-void input_capture_combo(void);         /* next held combo becomes the menu combo */
-int  input_capturing(void);
+void input_capture_combo(int act);      /* the next held combo goes to the menu (-1) or to hotkeys_pad_set(act) */
+void input_capture_end(void);           /* no longer */
+int  input_capturing(void);             /* the menu's */
+#define INPUT_ACTS 24
+void input_set_action(int act, uint32_t mask);  /* posts WM_PH_PAD while the menu combo stays what it is; 0 = none */
+int  input_combo_has(uint32_t mask);    /* these buttons open the menu, or are part of what does */
+int  input_combo_ok(uint32_t mask);     /* a game hardly ever sees it by chance: Back, Start or Guide with another button */
 int  input_has_pad(void);
 void input_on_rawinput(HWND h, LPARAM lp);
 void input_on_timer(void);
@@ -474,15 +486,18 @@ void ui_toggle(void);
 void ui_show(int show);
 void ui_show_page(int pg);
 int  ui_visible(void);
-void ui_change(ph_ctl *c, int32_t v);     /* as if set in the menu, which opens */
+int  ui_change(ph_ctl *c, int32_t v);     /* as if set in the menu, which opens if there is a question: 1; 0 = done, -1 = not */
+int  ui_set(void);                        /* the set of values the menu shows, else the one in force (cfg_dc_edit) */
 void ui_set_scale(int pct);                   /* Settings -> UI scale, % of the monitor's own */
-void ui_nav(int action);
+void ui_nav(int action);                /* IN_*, how often a held direction has repeated << 8 */
 void ui_hold(int src, int down);        /* HOLD_* source pressed / released */
 void ui_refresh(void);
 HWND ui_hwnd(void);
 void ui_toast(const wchar_t *msg);
 int  ui_mode_trial(void);               /* "Keep this mode?" is open: nothing about it may be saved */
 void ui_mode_revert(void);              /* ... answer it with no */
+void ui_mode_note(void);                /* the screen mode now is a good one: never asked about again on this monitor */
+int  ui_mode_ask(ph_ctl *c);            /* c changed the mode: 0 = it is a known one, 1 = asks, "no" turns c off, -1 = cannot ask now */
 void ui_drop(void);                     /* other settings take over: close an open question, forget a value not applied yet */
 
 /* ---------- Radeon extras (gpu/amd_display.c, called by gpu/amd.c) ---------- */
@@ -500,14 +515,23 @@ void intel_display_shutdown(void);
 void wake_event(int what);                 /* sys/wake.c: PBT_APMSUSPEND, PBT_APMRESUME* */
 
 /* ---------- presets, the user's hotkeys, HWiNFO (hotkeys.c) ---------- */
-#define HK_USER   10        /* WM_HOTKEY ids from here on */
 #define TM_HOTKEY 16        /* timers of the main window */
 #define TM_HWINFO 17
 void hotkeys_register_ctls(void);
 void hotkeys_start(void);               /* after cfg_load */
 void hotkeys_stop(void);
 void hotkeys_tick(void);
-void hotkeys_fire(int id);
+void hotkeys_fire(int id);              /* WM_HOTKEY */
+void hotkeys_pad(int act);              /* WM_PH_PAD */
+int  hotkeys_pad_set(int act, uint32_t mask);   /* recorded: 0 = taken over; else it has said why not */
+const wchar_t *hotkeys_pad_of(uint32_t mask, int act);  /* the other action these buttons, for act, would also start; act -1: for the menu */
+const wchar_t *hotkeys_menu(void);      /* the key that opens the menu, NULL = another program has it */
+void hotkeys_steps(int on);             /* the TDP and GPU step keys */
+void hotkeys_picked(int i, const wchar_t *path);
+/* "Screen follows the FPS target": the lowest refresh rate that is a whole multiple of fps, 0 = as
+   it was. Main thread. AutoTDP says its target here, whether the row is on or not. */
+void display_follow(int fps);
+void display_follow_again(void);        /* the screen, its rate or the target's kind changed */
 void hwinfo_tick(void);
 void hwinfo_off(void);
 
@@ -535,12 +559,16 @@ void plugins_crash_note(EXCEPTION_POINTERS *ep);   /* crash filter, on the fault
 #define WM_PH_FGCHANGE (WM_APP + 5)
 #define WM_PH_HOLD     (WM_APP + 6)     /* wParam HOLD_* source, lParam 1 down / 0 up */
 #define WM_PH_UPDATE   (WM_APP + 7)     /* wParam plugin, lParam its phx_control */
+#define WM_PH_PAD      (WM_APP + 30)    /* wParam: the action whose gamepad combination was pressed */
+#define WM_PH_PICKED   (WM_APP + 31)    /* wParam PICK_*, lParam the path from ph_pick_file (ph_free) */
 #define TM_FANS        13               /* timer of g_main, run by fans.c */
 extern HWND g_main;
 extern HINSTANCE g_inst;
 enum { TOGGLE_ANY, TOGGLE_PAD };        /* wParam of WM_PH_TOGGLE: a gamepad asked for it */
 void app_tray_update(void);
-int  app_menu_key(void);                /* Ctrl+Alt+P is ours */
+int  app_step(int gpu, int dir);        /* the TDP or the GPU max clock one step up or down; 0 = done */
+void app_auto_toggle(void);             /* AutoTDP on or off, in the set of values that is in force */
+void profiles_list(void);               /* the Settings page opens: which profiles there are */
 const wchar_t *app_profile(void);       /* the game whose profile is in force, "" = global */
 void app_quit(void);
 int  app_restart(void);                 /* relaunch; the new instance waits for this one to exit */
@@ -579,6 +607,9 @@ int   ph_file_string(const wchar_t *path, const wchar_t *name, wchar_t *out, int
 int   ph_program_files(wchar_t *out, int n);            /* the real Program Files, not %ProgramFiles% */
 void  ph_fmt_version(wchar_t *out, int n, const int ver[3]);                  /* "2.0" or "2.0.1" */
 int   ph_open_url(const wchar_t *target);               /* open in the user's (unelevated) shell */
+int   ph_run_user(const wchar_t *file);                 /* start the user's program or script, with the user's rights */
+enum { PICK_PROFILE, PICK_PROGRAM };                    /* PICK_PROGRAM + n: the n-th program */
+void  ph_pick_file(int what, const wchar_t *title, const wchar_t *kinds);  /* a file dialog; WM_PH_PICKED if one was chosen */
 void *ph_alloc(size_t n);
 void  ph_free(void *p);
 

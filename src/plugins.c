@@ -1200,7 +1200,7 @@ static void page_init(void)
     for (int i = 0; i < nplugs; i++) {
         phx_plugin *p = plugs[i];
         p->row = (ph_ctl){ .label = p->name, .type = CT_TOGGLE, .page = PG_PLUGINS, .order = (int16_t)(20 + i),
-                           .flags = NS | CF_CONFIRM, .desc = p->confirm, .get = row_get, .set = row_set,
+                           .flags = NS | CF_CONFIRM, .acts = 1, .desc = p->confirm, .get = row_get, .set = row_set,
                            .sub = row_sub, .ctx = p };
         ph_register_ctl(&p->row);
     }

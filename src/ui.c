@@ -94,6 +94,27 @@ static int ui_scale = 100;              /* Settings -> UI scale, % */
 #define TRIAL_MS 15000
 static struct { ph_ctl *c; int set, had; int32_t v; uint8_t dirty; uint64_t end; } trial;
 
+/* Modes that were seen on a monitor, kept in [modes]: only a new one can leave it black. */
+static int mode_key(char *b, int n)
+{
+    DEVMODEW dm = { .dmSize = sizeof dm };
+    if (!EnumDisplaySettingsExW(NULL, ENUM_CURRENT_SETTINGS, &dm, 0)) return 0;
+    ph_snprintf(b, n, "%s_%lux%lu_%lu", cfg_monitor, dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency);
+    return 1;
+}
+
+static int mode_known(void)
+{
+    char k[64];
+    return mode_key(k, sizeof k) && cfg_get_int("modes", k, 0);
+}
+
+void ui_mode_note(void)
+{
+    char k[64];
+    if (mode_key(k, sizeof k) && !cfg_get_int("modes", k, 0)) cfg_set_int("modes", k, 1);
+}
+
 /* the fan curve being edited: its point under the cursor, and whether up / down
    change that point (A starts and ends editing) */
 static int cpt = 3;
@@ -241,10 +262,17 @@ static int row_visible(const ph_ctl *c)
 }
 
 static int selectable(const ph_ctl *c) { return c->type != CT_HEADER && c->type != CT_INFO && c->type != CT_STATUS; }
-static int locked(const ph_ctl *c) { return c->type != CT_INFO && autotdp_owns(c); }
+static int locked(const ph_ctl *c) { return c->type != CT_INFO && (c->lent || autotdp_owns(c)); }
+
+/* what a locked row is held at (autotdp_live) */
+static int live_val(const ph_ctl *c, int32_t *v)
+{
+    return c->lent ? c->get && !c->get((ph_ctl *)c, v) : autotdp_live(c, v);
+}
 
 /* the set being edited (1 = on battery), and what a row has in it */
 static int eset(void) { return for_on && !(for_row.flags & CF_HIDDEN) ? for_row.val != 0 : cfg_dc_in(); }
+int ui_set(void) { return vis ? eset() : cfg_dc_in(); }
 static int bat_view(const ph_ctl *c) { return eset() && cfg_dc_able(c); }
 static int vget(const ph_ctl *c, int32_t *v) { return cfg_dc_get(c, eset(), v); }
 static int vact(const ph_ctl *c) { int32_t v; return vget(c, &v); }
@@ -252,8 +280,8 @@ static int vact(const ph_ctl *c) { int32_t v; return vget(c, &v); }
 static int in_force(const ph_ctl *c) { return !cfg_dc_able(c) || !c->dc || eset() == cfg_dc_in(); }
 
 /* a persisted setting a long press resets; rows without a key (plugin switches,
-   links) have nothing to reset */
-static int has_default(const ph_ctl *c) { return c->key || c->type == CT_CURVE; }
+   links) and ones that only show what holds have nothing to reset */
+static int has_default(const ph_ctl *c) { return (c->key && !ph_ctl_acts(c)) || c->type == CT_CURVE; }
 
 static int holdable(const ph_ctl *c)
 {
@@ -354,7 +382,7 @@ static void refresh_hw(int info_only)
 {
     for (int i = 0; i < nrows; i++) {
         ph_ctl *c = rows[i];
-        int live = c->type == CT_INFO || c->type == CT_STATUS;
+        int live = c->type == CT_INFO || c->type == CT_STATUS || ph_ctl_acts(c);
         if (info_only && !live) continue;
         if (!c->get || c->type == CT_HEADER || (!live && c->active && !c->failed)) {
             if (!info_only) hwok[i] = 0;
@@ -474,12 +502,13 @@ static void trial_end(int keep)
     trial.c = NULL;
     KillTimer(hw, TM_TRIAL);
     conf = NULL;
-    if (keep) cfg_mark_dirty();
+    if (keep) { ui_mode_note(); cfg_mark_dirty(); }
     else {
         if (trial.had) cfg_dc_edit(c, trial.set, trial.v);
         else cfg_dc_clear(c, trial.set);
         c->dirty = trial.dirty;
     }
+    display_follow_again();     /* it had to wait for the answer */
     if (vis) rebuild();
     inval();
 }
@@ -494,23 +523,45 @@ void ui_drop(void)
     inval();
 }
 
+static void trial_start(ph_ctl *c, int32_t v, int set, int had, int32_t was, uint8_t dirty)
+{
+    trial.c = c;
+    trial.set = set;
+    trial.had = had;
+    trial.v = was;
+    trial.dirty = dirty;
+    trial.end = ph_ms() + TRIAL_MS;
+    ask(c, v, CK_MODE);
+    SetTimer(hw, TM_TRIAL, 1000, NULL);
+}
+
+int ui_mode_ask(ph_ctl *c)
+{
+    if (mode_known()) return 0;
+    if (!hw || trial.c || conf) return -1;
+    ui_show(1);
+    trial_start(c, 1, cfg_dc_in(), 1, 0, c->dirty);
+    return 1;
+}
+
 static void apply_val(ph_ctl *c, int32_t v, int confirmed)
 {
     if (!c) return;
     /* switching a dangerous toggle off only undoes it, so it needs no confirmation */
     if ((c->flags & (CF_DANGER | CF_CONFIRM)) && !confirmed && !(c->type == CT_TOGGLE && v == 0)) {
+        ui_show(1);
         ask(c, v, CK_CHANGE);
         return;
     }
     if (cfg_ask(c, v)) {
-        if (!confirmed) { ask(c, v, CK_HIGH); return; }
+        if (!confirmed) { ui_show(1); ask(c, v, CK_HIGH); return; }
         cfg_ask_yes(c);
     }
     int seq = toast_seq, set = eset(), had = 0;
     int32_t was = 0, hv;
     uint8_t dirty = c->dirty;
     int mode = (c->flags & CF_FLICKER) && !trial.c && !(c->get && !c->get(c, &hv) && hv == v);
-    if (mode) { had = vget(c, &was); if (bat_view(c)) had = c->dc; }
+    if (mode) { had = vget(c, &was); if (bat_view(c)) had = c->dc; ui_mode_note(); }
     int r = cfg_dc_edit(c, set, v);
     if (r) {
         if (seq == toast_seq && c->type != CT_ACTION) {
@@ -518,15 +569,9 @@ static void apply_val(ph_ctl *c, int32_t v, int confirmed)
             ph_swprintf(m, PH_ARRAY(m), L"Could not apply %s", c->label ? c->label : L"setting");
             ui_toast(m);
         }
-    } else if (mode && in_force(c)) {
-        trial.c = c;
-        trial.set = set;
-        trial.had = had;
-        trial.v = was;
-        trial.dirty = dirty;
-        trial.end = ph_ms() + TRIAL_MS;
-        ask(c, v, CK_MODE);
-        SetTimer(hw, TM_TRIAL, 1000, NULL);
+    } else if (mode && in_force(c) && !mode_known()) {
+        ui_show(1);
+        trial_start(c, v, set, had, was, dirty);
     } else if (!(c->flags & CF_NOSAVE) || c->type != CT_ACTION) {
         cfg_mark_dirty();
     }
@@ -535,12 +580,14 @@ static void apply_val(ph_ctl *c, int32_t v, int confirmed)
     inval();
 }
 
-/* a change from outside the menu that needs its questions */
-void ui_change(ph_ctl *c, int32_t v)
+/* a change from outside the menu that may have questions; without one the menu stays closed */
+int ui_change(ph_ctl *c, int32_t v)
 {
-    if (!hw || trial.c || conf) return;
-    ui_show(1);
+    int32_t now;
+    if (!hw || trial.c || conf) return -1;
+    if (!vis) for_row.val = !g_plat.on_ac;      /* as the menu would open */
     apply_val(c, v, 0);
+    return conf ? 1 : vget(c, &now) && now == v ? 0 : -1;
 }
 
 static void commit_pending(void)
@@ -719,6 +766,7 @@ static void goto_tab(int idx)
     sel = -1;
     scroll = 0;
     if (page == PG_PLUGINS) plugins_page_opened();
+    if (page == PG_SETTINGS) profiles_list();
     rebuild();
 }
 
@@ -739,7 +787,17 @@ static void step_choice(ph_ctl *c, int32_t v)
     else apply_val(c, v, 0);
 }
 
-static void adjust(int d)
+/* A held direction on a slider with many steps gets on in fives and then in tens, over round
+   values. Not where a value may need care: those rows ask (undervolts, high limits). */
+static int32_t slide(const ph_ctl *c, int32_t b, int d, int rep)
+{
+    int32_t st = c->step > 0 ? c->step : 1, g;
+    if (rep < 6 || c->ask || c->min < 0 || (c->flags & CF_DANGER) || (c->max - c->min) / st <= 60) return b + d * c->step;
+    g = st * (rep < 16 ? 5 : 10);
+    return d > 0 ? (b / g + 1) * g : ((b + g - 1) / g - 1) * g;
+}
+
+static void adjust(int d, int rep)
 {
     ph_ctl *c = cur();
     if (!c) return;
@@ -747,7 +805,7 @@ static void adjust(int d)
     int32_t b = pend == c ? pend_v : base_val(sel), v;
     switch (c->type) {
     case CT_SLIDER:
-        v = b + d * c->step;
+        v = slide(c, b, d, rep);
         if (c->zero_top) {
             /* "No limit" comes after the highest clock */
             if (b <= 0) v = d < 0 ? c->max : 0;
@@ -758,7 +816,7 @@ static void adjust(int d)
     case CT_TOGGLE:
         v = d > 0 ? 1 : 0;
         int32_t cv;
-        if (vget(c, &cv) && cv == v) return;
+        if (ph_ctl_acts(c) ? b == v : vget(c, &cv) && cv == v) return;
         apply_val(c, v, 0);
         break;
     case CT_CHOICE: step_choice(c, b + d); break;
@@ -796,6 +854,8 @@ void ui_nav(int a)
 {
     if (!hw) return;
     if (!on_ui()) { PostMessageW(hw, WM_UI_NAV, (WPARAM)a, 0); return; }
+    int rep = a >> 8;
+    a &= 0xFF;
     if (a == IN_TOGGLE_MENU) { ui_toggle(); return; }
     if (!vis) return;
     if (conf) {
@@ -819,8 +879,8 @@ void ui_nav(int a)
     switch (a) {
     case IN_UP: move_sel(-1); break;
     case IN_DOWN: move_sel(1); break;
-    case IN_LEFT: adjust(-1); break;
-    case IN_RIGHT: adjust(1); break;
+    case IN_LEFT: adjust(-1, rep); break;
+    case IN_RIGHT: adjust(1, rep); break;
     case IN_OK: activate(); break;
     case IN_BACK: ui_show(0); break;
     case IN_TAB_PREV: switch_tab(-1); break;
@@ -949,7 +1009,7 @@ static COLORREF value_text(int i, wchar_t *b, int n)
     b[0] = 0;
     if (locked(c)) {
         int32_t lv;
-        int l = autotdp_live(c, &lv);
+        int l = live_val(c, &lv);
         if (!l) { lstrcpynW(b, L"AutoTDP", n); return C_ACC; }
         wchar_t t[64];
         fmt_val(c, lv, t, PH_ARRAY(t));
@@ -1196,7 +1256,7 @@ static void draw_row(HDC m, int i, int y)
     if (c->type == CT_STATUS) { draw_status(m, i, y, h, x0, x1); return; }
     if (c->type == CT_CURVE) { draw_curve(m, i, y, h, x0, x1); draw_hold(m, i, y, h); return; }
     int32_t lv_;
-    COLORREF lc = lk ? (autotdp_live(c, &lv_) ? C_DIM : C_FAINT) : (c->flags & CF_DANGER) ? C_DANGER : C_TEXT;
+    COLORREF lc = lk ? (live_val(c, &lv_) ? C_DIM : C_FAINT) : (c->flags & CF_DANGER) ? C_DANGER : C_TEXT;
     COLORREF vc = value_text(i, v, PH_ARRAY(v));
     int vw = v[0] ? text_w(m, f_body, v) : 0;
 
@@ -1226,7 +1286,7 @@ static void draw_row(HDC m, int i, int y)
         int32_t cv = pend == c ? pend_v : base_val(i), lv;
         int range = c->max - c->min, kx0, kx1;
         int ty = y + S(two ? 60 : 46);
-        int live = lk ? autotdp_live(c, &lv) : 0;
+        int live = lk ? live_val(c, &lv) : 0;
         float fv = (float)cv;
         if (live) {
             /* where AutoTDP has it, gliding there over a few frames */
@@ -1410,11 +1470,13 @@ static void foot_hint(wchar_t *b, int n)
     const wchar_t *t = L"LB / RB pages  \x00B7  B closes";
     if (conf) t = pad ? L"A confirms  \x00B7  B cancels" : L"";
     else if (hold_progress() >= 0) t = L"Keep holding to restore Default";
-    else if (c && locked(c)) t = L"Locked while AutoTDP runs";
+    else if (c && locked(c)) t = c->lent ? L"Follows the FPS target" : L"Locked while AutoTDP runs";
     else if (!pad) {
         /* the panel never takes the keyboard from the game, so Esc cannot close it */
-        ph_swprintf(b, n, L"%sClose: \x00D7 above%s", hold ? L"Hold a row: Default  \x00B7  " : L"",
-                    app_menu_key() ? L" or Ctrl+Alt+P" : L"");
+        const wchar_t *k = hotkeys_menu();
+        if (k && lstrlenW(k) > 12) hold = 0;        /* no room for both */
+        ph_swprintf(b, n, L"%sClose: \x00D7 above%s%s", hold ? L"Hold a row: Default  \x00B7  " : L"",
+                    k ? L" or " : L"", k ? k : L"");
         return;
     }
     else if (c && c->type == CT_CURVE && cedit == c) t = L"Up / Down: fan speed  \x00B7  A or B: done";

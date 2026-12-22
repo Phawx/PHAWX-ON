@@ -80,6 +80,8 @@ ph_ctl *ph_ctl_find(const char *key)
     return NULL;
 }
 
+int ph_ctl_acts(const ph_ctl *c) { return c->acts && !(c->flags & CF_OPTIONAL); }
+
 int ph_ctl_apply(ph_ctl *c, int32_t v)
 {
     if (!c) return -1;
@@ -91,7 +93,7 @@ int ph_ctl_apply(ph_ctl *c, int32_t v)
     U();
     if (r == 0) {
         c->val = v;
-        c->active = 1;
+        c->active = !ph_ctl_acts(c);
         c->failed = 0;
         c->dirty = 1;
     }
@@ -144,7 +146,8 @@ void ph_apply_all(int reapply_only)
         if (!c->active || !c->set || (c->flags & CF_HIDDEN)) continue;
         if (c->type == CT_ACTION || c->type == CT_INFO || c->type == CT_HEADER || c->type == CT_CURVE) continue;
         if (reapply_only && !(c->flags & CF_REAPPLY)) continue;
-        if (autotdp_owns(c)) continue;
+        /* doing an action again would only undo what the user has changed since, elsewhere or in another row */
+        if (c->acts || c->lent || autotdp_owns(c)) continue;
         L();
         c->failed = c->set(c, c->val) != 0;
         U();

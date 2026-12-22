@@ -172,7 +172,7 @@ static int t_init(void)
         ctls[n] = (ph_ctl){
             .key = t->key, .label = t->label, .type = t->choices ? CT_CHOICE : CT_TOGGLE,
             .page = PG_SYSTEM, .order = (int16_t)(3001 + i),
-            .flags = (uint16_t)(CF_OPTIONAL | (t->reboot ? CF_NOSAVE : 0) | t->flags), .sub = t->reboot ? sub_reboot : NULL,
+            .flags = (uint16_t)(CF_OPTIONAL | (t->reboot ? CF_NOSAVE : 0) | t->flags), .sub = t->reboot ? sub_reboot : NULL, .acts = t->reboot != 0,
             .choices = t->choices, .get = t_get, .set = t_set, .release = t_release, .ctx = (void *)t,
         };
         /* it stays between runs, so an earlier run's change still is this row's: Default can undo it */

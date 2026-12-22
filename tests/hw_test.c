@@ -800,6 +800,8 @@ static void test_tweaks(void)
     CHECK(dw(HKEY_CURRENT_USER, GB, L"AutoGameModeEnabled") == 1);
     set("sys.hags", 1);
     reg_set_dword(HKEY_LOCAL_MACHINE, GFX, L"HwSchMode", 1);
+    ph_apply_all(0);        /* sleep, the charger, a profile */
+    CHECK(dw(HKEY_LOCAL_MACHINE, GFX, L"HwSchMode") == 1);
     restart(&bk_tweaks);
     CHECK(!h->active && journal() == 0);
     /* ended: the next start puts it back */
