@@ -28,17 +28,18 @@ See [docs/FEATURES.md](docs/FEATURES.md) in the repository for the full feature 
   - Intel: PL1/PL2 and their time windows, through MSR 0x610 with the real power units.
   - AMD Ryzen APUs (Raven through Strix Halo): sustained, boost, slow and APU slow limits, time constants and temperature limit, through the SMU.
   - Three presets of your own on the CPU page, picked on the Quick page or with a hotkey.
-- **Undervolting**, where the hardware allows it: Intel chips with an open voltage control, AMD Ryzen APUs with Curve Optimizer, Radeon, NVIDIA and Arc cards. Many newer Intel chips lock it, and Phawx ON then shows no such row.
+- **Undervolting**, where the hardware allows it: Intel chips with an open voltage control, AMD Ryzen APUs with Curve Optimizer, Radeon, NVIDIA and Arc cards. Many newer Intel chips lock it, and Phawx ON then shows no such row. It goes down one small step at a time, and each has to be kept within ten seconds. *Find an undervolt* looks for one by itself, and *Test my undervolts* checks the ones in use.
 - **EPP.** Windows energy performance preference, set separately for P-cores and E-cores on hybrid CPUs. There a P-core or E-core value counts for its cores, whatever the general one says.
 - **Cores.** On the Quick page, how many cores Windows may keep unparked: **P-cores** and **E-cores** on a hybrid CPU, **Cores** on one with a single kind, as a count ("4 of 6"). The CPU page has the minimum unparked, per-class clock caps and the thread scheduling policy (prefer P or E cores).
 - **CPU clocks.**
   - AMD: per-core CPPC max clock and the Core Performance Boost toggle.
-  - Intel: turbo limits, and the uncore clock (ring and memory controller).
+  - Intel: turbo limits (advanced: by the number of busy cores), and the uncore clock (ring and memory controller).
+  - Raven, Picasso and Dali (advanced): the highest memory clock.
   - Both vendors: the Windows maximum-frequency cap.
 - **GPU clocks.**
   - AMD dGPU: ADLX / ADL.
   - AMD iGPU: a maximum clock on Raven, Picasso, Dali and Lucienne (Ryzen 2000 to 5000U). Newer chips, the ones in handhelds among them, take only one fixed clock: turn on *iGPU clock control*, or let *Test clocks* check whether yours follows it. That clock lasts until the PC sleeps or restarts.
-  - NVIDIA: NVML locked clocks and power limit.
+  - NVIDIA: NVML locked clocks and power limit, and on cards from Ampere on the highest memory clock.
   - Intel iGPU / Arc: IGCL frequency and power limits.
   - Radeon Chill, frame rate target, Anti-Lag, Boost, RSR and sharpening, and (advanced) V-Sync, tessellation and texture filtering.
 - **AutoTDP.**
@@ -152,7 +153,9 @@ The status line shows current and target FPS and the CPU and GPU clock limits Au
 
 **Newer AMD handhelds** (ROG Ally, Legion Go and similar). Their GPU takes only a fixed clock. Until you allow it (GPU page, *iGPU clock control*, or run *Test clocks*), AutoTDP can slow only the CPU, and the Quick page says so.
 
-**Test clocks** (CPU page). AutoTDP does not know where the clocks of your PC stop doing anything. This measures it once, in about two minutes: it takes direct control of the clocks, loads one part after the other and shows a full-screen window meanwhile. Save your work, close games, plug in the charger and leave the PC alone until it is done; *Stop* ends it at any time and changes nothing. The results become AutoTDP's floors and ceilings, and holding X on one puts it back to Default. Run it again after a BIOS update or on a much hotter day. Memory speed is only shown: no driver offers a limit for it.
+**Test clocks** (CPU page). AutoTDP does not know where the clocks of your PC stop doing anything. This measures it once, in two to four minutes: it takes direct control of the clocks, loads one part after the other and shows a full-screen window meanwhile. Save your work, close all other programs, plug in the charger and leave the PC alone until it is done; *Stop* ends it at any time and changes no setting. The results become AutoTDP's floors and ceilings, in every game. The CPU page shows them with the day and the TDP they were found at, and *Forget the results* takes them back. A part that another program disturbed is measured again; if it still does not agree with itself, nothing is stored for it, and the test says so. A top clock found under a low TDP is not used once the TDP is clearly higher. Run it again after a BIOS update, with another TDP, or on a much hotter day. Memory speed is only shown.
+
+**Finding an undervolt** (CPU page, where the hardware takes one). *Find an undervolt* lowers the voltage in small steps. At each step it runs a full load at five clocks from low to high, then on each core alone, and compares every result with the one from without an undervolt. It stops at the first wrong one and offers a value that keeps a distance from the last good one. **The PC may well freeze or restart meanwhile, and work that is not saved is lost.** What it tries is written down first, so after a freeze the next start knows what failed and offers the same; it never sets a value by itself. A pass is a good sign and no proof: a game can ask for more than a test.
 
 How it works:
 

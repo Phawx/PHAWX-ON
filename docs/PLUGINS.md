@@ -592,7 +592,7 @@ Copy what you want into `plugins\intelextra\`, for example from RyzenAdj's Windo
 |---|---|---|
 | `inpoutx64.dll` | **Lift the second power limit** | Intel chips keep the power limits in two places, MSR 610h and the memory controller's registers (MCHBAR + 59A0h), and the lower one wins. While this is on and a TDP is set, the plugin raises the second one as far as the TDP needs, never lowers it, and looks twice a second whether the firmware has written it again. |
 | `WinRing0x64.dll`, `WinRing0x64.sys` | **CPU power priority**, **GPU power priority** | 0 to 31 (MSR 63Ah, 642h). When there is not enough power for both, the higher one gets it first. |
-| the same | **Race to halt**, **Energy efficient turbo** | MSR 1FCh bits 19 and 20, on every core. |
+| the same | **Race to halt**, **Energy efficient turbo** | MSR 1FCh, on every core: bit 20 is race to halt, bit 19 energy efficiency, the name Intel's own Linux driver gives it. Up to 1.7.0 the two were the other way round here. |
 
 The second power limit also needs PawnIO, to read the TDP. Before it writes anything there, the plugin checks that the registers show the same units as the MSR and that the firmware has not locked the limit.
 

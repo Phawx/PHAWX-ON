@@ -164,7 +164,7 @@ in 31:21. Write: set bit32 and offset field, write, then read-back to confirm (c
 - 0x1AD `TURBO_RATIO_LIMIT` (+0x1AE/0x1AF): per-core-count max ratios, 8 bits each (bytes = ratio for
   1C,2C,... active cores). 0x1AE/0x1AF extend core-count groups on newer parts.
 - 0x1A0 `IA32_MISC_ENABLE`: **bit 38 = Turbo Disable** (1 disables turbo). bit 16 = EIST enable.
-- 0x1FC `MSR_IA32_POWER_CTL`: **bit 1 = C1E enable**; **bit 19 = Energy-Efficient (EE) Turbo disable**
+- 0x1FC `MSR_IA32_POWER_CTL`: **bit 1 = C1E enable**; **bit 19 = Energy-Efficient (EE) Turbo disable** (`MSR_IA32_POWER_CTL_BIT_EE` in Intel's intel_pstate; SDM texts from 2017 to 2019 had it swapped with race to halt, bit 20)
   (Linux `MSR_IA32_POWER_CTL_BIT_EE=19`; setting per platform). ("Race-to-halt"/EET control lives
   here — verify polarity per gen.) **[bit 20 not standardized — UNCERTAIN.]**
 - 0x199 `IA32_PERF_CTL`: target ratio bits 15:8 (legacy SpeedStep). 0x198 PERF_STATUS (current).
