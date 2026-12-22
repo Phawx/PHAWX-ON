@@ -254,7 +254,7 @@ static HMODULE load_nvml(void)
 
 static void unload(void)
 {
-    ph_set_power_reader(PWR_GPU, NULL);
+    ph_drop_power_reader(PWR_GPU, read_power);
     nv.power = NULL;
     if (inited && nv.shutdown) nv.shutdown();
     inited = 0;

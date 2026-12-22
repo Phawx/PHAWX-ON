@@ -431,7 +431,8 @@ void  ph_free(void *p);
 typedef struct ph_power { int sys_mw, pkg_mw, gpu_mw, parts_mw; } ph_power;
 enum { PWR_PKG, PWR_GPU, PWR_KINDS };          /* CPU package or APU; a discrete GPU */
 enum { PSRC_NONE, PSRC_PARTS, PSRC_SYSTEM };    /* where a total came from */
-void ph_set_power_reader(int kind, int (*fn)(int *mw));   /* the first one per kind; NULL removes it */
+void ph_set_power_reader(int kind, int (*fn)(int *mw));   /* the first one per kind stays */
+void ph_drop_power_reader(int kind, int (*fn)(int *mw));  /* if it is this one */
 int  ph_power_read(ph_power *p);                /* 0 if anything was read */
 int  ph_battery_mw(void);                       /* the battery's discharge rate alone, -1 on AC */
 int  ph_power_total(const ph_power *p, int *src);   /* battery, else package + GPU; -1 */
