@@ -590,6 +590,60 @@ void cfg_mark_dirty(void)
     if (g_main) PostMessageW(g_main, WM_PH_DIRTY, 0, 0);
 }
 
+/* Another copy has the single-instance mutex. 1 = it is gone now, go on starting. Else
+   its menu was toggled or, when it does not answer, the user was told: a copy stuck in
+   a plugin shows no window and no tray icon, so silence would look like a dead app. */
+static int second_start(HANDLE mtx, int replace)
+{
+    HWND o = NULL;
+    for (int i = 0; i < 2; i++) {
+        DWORD_PTR r;
+        o = FindWindowW(L"PhawxON.main", NULL);
+        if (!replace && o && SendMessageTimeoutW(o, WM_NULL, 0, 0, SMTO_NORMAL, 4000, &r)) {
+            PostMessageW(o, WM_PH_TOGGLE, 0, 0);
+            return 0;
+        }
+        /* closing: it lets go once the hardware is restored */
+        DWORD wr = mtx ? WaitForSingleObject(mtx, replace ? 15000 : 2000) : WAIT_TIMEOUT;
+        if (wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED) return 1;
+        if (replace) break;
+    }
+    char id[160];
+    wchar_t m[512];
+    if (!o)
+        lstrcpyW(m, L"Phawx ON could not start: another copy is still closing, or another program uses its name.\n\n"
+                    L"Try again in a minute. If that does not help, restart Windows.");
+    else if (cfg_get_str("plugins", "~loading", id, sizeof id))
+        ph_swprintf(m, PH_ARRAY(m), L"Phawx ON is already running, but it is stuck in the plugin %S.\n\n"
+                    L"End PhawxON.exe in Task Manager and start it again. It then turns that plugin off.", id);
+    else
+        lstrcpyW(m, L"Phawx ON is already running, but it does not answer.\n\n"
+                    L"End PhawxON.exe in Task Manager and start it again.");
+    MessageBoxW(NULL, m, PH_APPNAME_W, MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+    return 0;
+}
+
+/* PhawxON.exe /uninstall: what an unclean exit left behind is put back by the backends'
+   init, as at any start, and rows an earlier run left changed on purpose show as active
+   then. Plugins have no part in that. */
+static int no_plugins(void) { return 0; }
+static void uninstall(void)
+{
+    bk_plugins.probe = no_plugins;
+    ph_backends_init();
+    for (int i = 0, n = ph_ctl_count(); i < n; i++)
+        if (ph_ctl_at(i)->active && ph_ctl_at(i)->release) ph_ctl_reset(ph_ctl_at(i));
+    ph_backends_shutdown();
+    int left = task_set(0);
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\PhawxON");
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\PhawxON");
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\PhawxON.Boot");
+    MessageBoxW(NULL, left ? L"The startup task PhawxON could not be removed. Delete it in Windows' Task Scheduler, "
+                             L"then delete the PhawxON folder."
+                           : L"Phawx ON no longer starts with Windows. You can delete the PhawxON folder now.",
+                PH_APPNAME_W, MB_OK | MB_SETFOREGROUND);
+}
+
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
 {
     (void)prev; (void)show;
@@ -601,16 +655,12 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     LoadLibraryExW(L"powrprof.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);   /* needed at once and always */
     if (ph_exe_safe()) SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     g_inst = hi;
-    int restart = cmd && wcsstr(cmd, L"/restart") != NULL;
+    int restart = cmd && wcsstr(cmd, L"/restart") != NULL, remove = cmd && wcsstr(cmd, L"/uninstall") != NULL;
     HANDLE mtx = CreateMutexW(NULL, TRUE, L"Local\\PhawxON.single");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        /* after "Restart Phawx ON": wait for the old instance to finish restoring */
-        DWORD wr = restart && mtx ? WaitForSingleObject(mtx, 15000) : WAIT_TIMEOUT;
-        if (wr != WAIT_OBJECT_0 && wr != WAIT_ABANDONED) {
-            if (!restart) {
-                HWND o = FindWindowW(L"PhawxON.main", NULL);
-                if (o) PostMessageW(o, WM_PH_TOGGLE, 0, 0);
-            }
+        HWND o = remove ? FindWindowW(L"PhawxON.main", NULL) : NULL;
+        if (o) PostMessageW(o, WM_CLOSE, 0, 0);
+        if (!second_start(mtx, restart || remove)) {
             if (mtx) CloseHandle(mtx);
             return 0;
         }
@@ -638,6 +688,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     cfg_dir();
     platform_detect();
     g_plat.on_ac = platform_on_ac();
+    if (remove) { uninstall(); return 0; }
     ph_backends_init();
     autotdp_register_ctls();
     ph_register_ctls(app_ctls, PH_ARRAY(app_ctls));
