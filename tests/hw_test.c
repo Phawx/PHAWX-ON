@@ -31,18 +31,36 @@ void ph_log(const char *fmt, ...) {}
 void *ph_alloc(size_t n) { return calloc(1, n); }
 void ph_free(void *p) { free(p); }
 void cpuidex(uint32_t l, uint32_t s, uint32_t r[4]) { memset(r, 0, 16); }
-static int uv_wait, saves;         /* the one setting these files keep */
-int cfg_get_int(const char *s, const char *k, int def) { return strcmp(k, "uv.wait") ? def : uv_wait; }
+/* the settings file */
+static int saves;
+static struct { char k[48]; char v[96]; } ini[64];
+static int ini_at(const char *k, int add)
+{
+    for (int i = 0; i < 64; i++) if (ini[i].k[0] && !strcmp(ini[i].k, k)) return i;
+    for (int i = 0; add && i < 64; i++) if (!ini[i].k[0]) { snprintf(ini[i].k, 48, "%s", k); return i; }
+    return -1;
+}
+int cfg_set_str(const char *s, const char *k, const char *v)
+{
+    int i = ini_at(k, v != NULL);
+    if (i < 0) return 0;
+    if (v) snprintf(ini[i].v, 96, "%s", v);
+    else ini[i].k[0] = 0;
+    return 0;
+}
+int cfg_get_str(const char *s, const char *k, char *o, int n) { int i = ini_at(k, 0); snprintf(o, (size_t)n, "%s", i < 0 ? "" : ini[i].v); return i >= 0; }
+int cfg_get_int(const char *s, const char *k, int def) { int i = ini_at(k, 0); return i < 0 ? def : atoi(ini[i].v); }
+void cfg_set_int(const char *s, const char *k, int v) { char b[16]; snprintf(b, 16, "%d", v); cfg_set_str(s, k, b); }
+int testclk_running(void) { return 0; }
+void ui_refresh(void) {}
+int ld_ram_speed(void) { return 2933; }
 void cfg_mark_dirty(void) {}
 void cfg_save(void) { saves++; }
 int autotdp_running(void) { return 0; }
 static int clks_changed;
 void autotdp_clks_changed(void) { clks_changed++; }
 int32_t ph_ask_above(int32_t start, int32_t rated) { return start; }
-void cfg_set_int(const char *s, const char *k, int v) { if (!strcmp(k, "uv.wait")) uv_wait = v; }
-int cfg_set_str(const char *s, const char *k, const char *v) { return 0; }
-int cfg_get_str(const char *s, const char *k, char *o, int n) { return 0; }
-int ph_snprintf(char *b, int n, const char *f, ...) { return 0; }
+int ph_snprintf(char *b, int n, const char *f, ...) { va_list a; va_start(a, f); int r = vsnprintf(b, (size_t)n, f, a); va_end(a); return r; }
 void ph_set_core_reader(int (*fn)(int *, int *, int)) {}
 void ph_set_power_reader(int k, int (*fn)(int *)) {}
 int ph_core_aperf(int *m, int max) { return -1; }
@@ -236,15 +254,23 @@ static const int32_t smu_factory[S_COUNT] = { [S_STAPM_LIMIT] = 15000, [S_FAST_L
     [S_APU_SLOW_LIMIT] = 24000, [S_STAPM_TIME] = 275, [S_SLOW_TIME] = 5, [S_TCTL_TEMP] = 100 };
 int smu_detect(void) { return AF_PHOENIX; }
 int smu_init(void) { return 0; }
+static int smu_old;                 /* the memory's clock */
+static int smu_co_of[8];            /* each core's count */
 static int smu_new;                 /* also the fixed iGPU clock and Curve Optimizer */
 int smu_has(int s)
 {
+    if (s == S_MAX_FCLK) return smu_old;
     if (s >= S_GFX_CLK) return smu_new && s != S_VRMGFX_CUR;
     return s != S_MAX_GFXCLK && s != S_MIN_GFXCLK && s < S_POWER_SAVING;
 }
 int smu_gfx_top(void) { return 2800; }
 static int32_t smu_most = 1 << 30;   /* the chip takes no more than this */
-int smu_set(int s, uint32_t v) { smu_v[s] = (int32_t)v < smu_most ? (int32_t)v : smu_most; smu_n++; return 0; }
+int smu_set(int s, uint32_t v)
+{
+    if (s == S_CO_ALL) for (int i = 0; i < 8; i++) smu_co_of[i] = (int)(v << 12) >> 12;
+    if (s == S_CO_PER) { if (v >> 20 > 7) return -1; smu_co_of[v >> 20] = (int)(v << 12) >> 12; smu_n++; return 0; }
+    smu_v[s] = (int32_t)v < smu_most ? (int32_t)v : smu_most; smu_n++; return 0;
+}
 int smu_pm_ok(void) { return table; }
 int smu_pm_refresh(void) { return table ? 0 : -1; }
 int smu_tctl(int *c) { *c = 50; return 0; }
@@ -268,7 +294,7 @@ static uint64_t hwcr = 0x0100, cstate = 0x404040;
 #define TURBO0 0x2A2A2C2E2E303030ull    /* 4800 MHz with up to 3 cores busy, 4200 with all */
 #define UNC0   0x0828ull                /* 800 to 4000 MHz */
 static uint64_t i_turbo = TURBO0, i_turbo_e = 0x2020202224242424ull, i_unc = UNC0, i_box;
-static int i_uv[5], i_locked, i_uvlocked, i_writes;
+static int i_uv[6], i_locked, i_uvlocked, i_writes;
 static int intel_rd(uint32_t r, uint64_t *v)
 {
     if (r == 0x1AD) *v = i_turbo;
@@ -282,7 +308,7 @@ int drv_wrmsr(uint32_t r, uint64_t v)
 {
     if (r == 0x150) {
         int pl = (int)(v >> 40) & 7, op = (int)(v >> 32) & 0xFF;
-        if (!(v >> 63) || pl > 4) return -1;
+        if (!(v >> 63) || pl > 5) return -1;
         if (op == 0x11 && !i_uvlocked) { i_uv[pl] = (int)(v >> 21) & 0x7FF; i_writes++; }
         i_box = (uint64_t)i_uv[pl] << 21;
         return 0;
@@ -393,6 +419,7 @@ static void test_amd_new(void)
     printf("AMD: one iGPU clock, Curve Optimizer\n");
     memcpy(smu_v, smu_factory, sizeof smu_v);
     smu_new = 1;
+    g_plat.hybrid = 0;
     restart(&bk_amd);
     /* there, but nothing uses it before the user turns it on */
     ph_ctl *t = ph_ctl_find("gpu.igpufix"), *r = ph_ctl_find("gpu.igpuclk");
@@ -422,6 +449,21 @@ static void test_amd_new(void)
     ph_gpu_clk()->refused(ph_gpu_clk());
     CHECK(!ph_gpu_clk() && !t->active && (r->flags & CF_HIDDEN));
 
+    /* one core's own count, beside the one for all */
+    set("cpu.co3", -20);
+    CHECK(smu_co_of[2] == -20 && !smu_co_of[1] && journal());
+    set("cpu.co", -5);
+    CHECK(smu_co_of[2] == -20 && smu_co_of[1] == -5);
+    reset("cpu.co");
+    CHECK(smu_co_of[2] == -20 && !smu_co_of[1] && journal());
+    set("cpu.co", -5); reset("cpu.co3");
+    CHECK(smu_co_of[2] == -5 && journal());
+    reset("cpu.co");
+    CHECK(!smu_co_of[2] && !smu_co_of[0] && !uv_any() && journal() == 0);
+    set("cpu.co3", -20); bk_amd.shutdown();
+    CHECK(!smu_co_of[2] && journal() == 0);
+    set("cpu.co3", -20); restart(&bk_amd); uv_register_ctls();
+    CHECK(!smu_co_of[2] && journal() == 0);
     set("cpu.co", -15);
     CHECK(smu_v[S_CO_ALL] == 0xFFFF1 && uv_any());
     set("gpu.co", -5);
@@ -460,7 +502,20 @@ static void test_amd_new(void)
     CHECK(smu_v[S_CO_ALL] == 0 && journal() == 0);
     reset("cpu.co");
     smu_new = 0;
+    g_plat.hybrid = 1;
     smu_v[S_GFX_CLK] = 0;
+    /* the old chips' memory clock: half of 2933 MT/s is what "no limit" sends */
+    smu_old = 1;
+    ph_ctl *f = ph_ctl_find("cpu.fclk");
+    f->flags &= (uint16_t)~CF_HIDDEN;
+    restart(&bk_amd);
+    CHECK(f && !(f->flags & CF_HIDDEN) && f->max == 1466 && !smu_v[S_MAX_FCLK]);
+    set("cpu.fclk", 800); CHECK(smu_v[S_MAX_FCLK] == 800 && journal());
+    reset("cpu.fclk"); CHECK(smu_v[S_MAX_FCLK] == 1466 && journal() == 0);
+    set("cpu.fclk", 800); bk_amd.shutdown(); CHECK(smu_v[S_MAX_FCLK] == 1466 && journal() == 0);
+    set("cpu.fclk", 800); restart(&bk_amd); CHECK(smu_v[S_MAX_FCLK] == 1466 && journal() == 0);
+    smu_old = 0;
+    smu_v[S_MAX_FCLK] = 0;
 }
 
 static void test_intel(void)
@@ -477,6 +532,16 @@ static void test_intel(void)
     CHECK(i_turbo_e == 0x1414141414141414ull);
     reset("cpu.turbo_p"); reset("cpu.turbo_e");
     CHECK(i_turbo == TURBO0 && i_turbo_e == 0x2020202224242424ull && journal() == 0);
+    /* by the number of busy cores: the lower one of the two counts, and there are as many as P-cores */
+    set("cpu.turbo_1", 4000);
+    CHECK(i_turbo == 0x2A2A2C2E2E303028ull);
+    set("cpu.turbo_p", 4300);
+    CHECK(i_turbo == 0x2A2A2B2B2B2B2B28ull);
+    set("cpu.turbo_4", 3000); reset("cpu.turbo_1"); reset("cpu.turbo_p");
+    CHECK(i_turbo == 0x2A2A2C2E1E303030ull && journal());
+    CHECK((ph_ctl_find("cpu.turbo_5")->flags & CF_HIDDEN) && !(ph_ctl_find("cpu.turbo_4")->flags & CF_HIDDEN));
+    reset("cpu.turbo_4");
+    CHECK(i_turbo == TURBO0 && journal() == 0);
     /* the uncore: the row's limit and AutoTDP's, the lower one counts */
     ph_clk *u = ph_unc_clk();
     CHECK(u && u->max_mhz == 4000 && u->min_mhz == 800);
@@ -498,6 +563,21 @@ static void test_intel(void)
     CHECK(i_uv[0] == (-102 & 0x7FF) && i_uv[2] == i_uv[0] && !i_uv[1] && !i_uv[3]);
     set("gpu.uv", -50);
     CHECK(i_uv[1] == (-51 & 0x7FF));
+    /* the cache with an offset of its own, and without it again with the cores */
+    set("cpu.uv_cache", -40);
+    CHECK(i_uv[0] == (-102 & 0x7FF) && i_uv[2] == (-41 & 0x7FF));
+    set("cpu.uv", -60);
+    CHECK(i_uv[0] == (-61 & 0x7FF) && i_uv[2] == (-41 & 0x7FF));
+    reset("cpu.uv");
+    CHECK(!i_uv[0] && i_uv[2] == (-41 & 0x7FF) && journal());
+    set("cpu.uv", -100); reset("cpu.uv_cache");
+    CHECK(i_uv[2] == (-102 & 0x7FF));
+    /* the planes that sources do not agree on are rows of their own */
+    set("cpu.uv_sa", -20); set("cpu.uv_io", -30); set("cpu.uv_e", -40);
+    CHECK(i_uv[3] == (-20 & 0x7FF) && i_uv[4] == (-31 & 0x7FF) && i_uv[5] == (-41 & 0x7FF));
+    reset("cpu.uv_sa"); reset("cpu.uv_io"); reset("cpu.uv_e");
+    CHECK(!i_uv[3] && !i_uv[4] && !i_uv[5]);
+    CHECK(!(ph_ctl_find("cpu.uv")->flags & CF_PROFILE));
     /* ended: all of it goes back at the next start */
     u->set_max(u, 1000);
     set("cpu.turbo_p", 3000);

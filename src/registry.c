@@ -177,6 +177,10 @@ static ph_clk *unc_clk;
 void ph_register_unc_clk(ph_clk *d) { if (!unc_clk) unc_clk = d; }
 ph_clk *ph_unc_clk(void) { return unc_clk && !unc_clk->off ? unc_clk : NULL; }
 
+static ph_clk *mem_clk;
+void ph_register_mem_clk(ph_clk *d) { mem_clk = d; }
+ph_clk *ph_mem_clk(void) { return mem_clk; }
+
 static int (*volatile igpu_rd)(int *, int *);
 void ph_set_igpu_reader(int (*fn)(int *mhz, int *pct)) { igpu_rd = fn; }
 int ph_igpu_read(int *mhz, int *pct)

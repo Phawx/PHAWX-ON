@@ -7,6 +7,7 @@
 #include "phawx.h"
 
 extern int test_busy_mw, test_load;     /* what the card draws; its load in %, -1 = not told */
+extern int arc_old, arc_mhz, arc_max, arc_waived;       /* the Arc card takes the first offset calls; its offset; its clock limit; the waiver */
 
 #if PART
 static HMODULE t_load(const wchar_t *n, HANDLE f, DWORD fl);
@@ -47,10 +48,36 @@ static ctl_result_t c_tele(ctl_device_adapter_handle_t d, ctl_power_telemetry_t 
     t->gpuEnergyCounter = i;
     return 0;
 }
+/* the Arc card's clock and its offset: a card that wants the second pair of calls refuses the first */
+static ctl_result_t c_doms(ctl_device_adapter_handle_t d, uint32_t *n, ctl_freq_handle_t *h) { *n = d == (void *)2; if (h && *n) h[0] = (void *)3; return 0; }
+static ctl_result_t c_fprops(ctl_freq_handle_t h, ctl_freq_properties_t *p) { (void)h; p->type = CTL_FREQ_DOMAIN_GPU; p->canControl = true; p->min = 300; p->max = 2400; return 0; }
+static ctl_result_t c_frange(ctl_freq_handle_t h, ctl_freq_range_t *r) { (void)h; r->min = 300; r->max = arc_max; return 0; }
+static ctl_result_t c_fset(ctl_freq_handle_t h, const ctl_freq_range_t *r) { (void)h; arc_max = (int)r->max; return 0; }
+static ctl_result_t c_oc(ctl_device_adapter_handle_t d, ctl_oc_properties_t *p)
+{
+    (void)d;
+    p->bSupported = p->gpuFrequencyOffset.bSupported = p->gpuFrequencyOffset.bRelative = true;
+    p->gpuFrequencyOffset.units = CTL_UNITS_FREQUENCY_MHZ;
+    p->gpuFrequencyOffset.max = 300;
+    return 0;
+}
+static ctl_result_t c_waive(ctl_device_adapter_handle_t d) { (void)d; arc_waived = 1; return 0; }
+static ctl_result_t c_get1(ctl_device_adapter_handle_t d, double *v) { (void)d; *v = arc_mhz; return arc_old ? 0 : 0x40000003; }
+static ctl_result_t c_set1(ctl_device_adapter_handle_t d, double v) { (void)d; if (!arc_old || !arc_waived) return 0x44000008; arc_mhz = (int)v; return 0; }
+static ctl_result_t c_get2(ctl_device_adapter_handle_t d, double *v) { (void)d; *v = arc_mhz; return arc_old ? 0x40000003 : 0; }
+static ctl_result_t c_set2(ctl_device_adapter_handle_t d, double v) { (void)d; if (arc_old || !arc_waived) return 0x44000008; arc_mhz = (int)v; return 0; }
+
 static HMODULE t_load(const wchar_t *n, HANDLE f, DWORD fl) { (void)n; (void)f; (void)fl; return (HMODULE)1; }
 static FARPROC t_sym(HMODULE m, const char *n)
 {
     (void)m;
+    static const struct { const char *n; void *f; } more[] = {
+        { "ctlEnumFrequencyDomains", c_doms }, { "ctlFrequencyGetProperties", c_fprops }, { "ctlFrequencyGetRange", c_frange },
+        { "ctlFrequencySetRange", c_fset }, { "ctlOverclockGetProperties", c_oc }, { "ctlOverclockWaiverSet", c_waive },
+        { "ctlOverclockGpuFrequencyOffsetGet", c_get1 }, { "ctlOverclockGpuFrequencyOffsetSet", c_set1 },
+        { "ctlOverclockGpuFrequencyOffsetGetV2", c_get2 }, { "ctlOverclockGpuFrequencyOffsetSetV2", c_set2 },
+    };
+    for (int i = 0; i < PH_ARRAY(more); i++) if (!strcmp(n, more[i].n)) return (FARPROC)more[i].f;
     return !strcmp(n, "ctlInit") ? (FARPROC)(void *)c_init : !strcmp(n, "ctlClose") ? (FARPROC)(void *)c_close :
            !strcmp(n, "ctlEnumerateDevices") ? (FARPROC)(void *)c_enum : !strcmp(n, "ctlGetDeviceProperties") ? (FARPROC)(void *)c_props :
            !strcmp(n, "ctlPowerTelemetryGet") ? (FARPROC)(void *)c_tele : NULL;
@@ -95,7 +122,8 @@ static FARPROC t_sym(HMODULE m, const char *n)
 #include <stdlib.h>
 
 ph_platform g_plat;
-int test_busy_mw, test_load = -1;
+int test_busy_mw, test_load = -1, arc_old, arc_mhz, arc_max = 2400, arc_waived;
+static ph_uv *arc;
 static uint64_t now = 1000000;
 uint64_t ph_ms(void) { return now; }
 void ph_log(const char *f, ...) { (void)f; }
@@ -129,12 +157,13 @@ int rv_set(const ph_rv *r, DWORD v) { (void)r; (void)v; return -1; }
 int rv_back(const ph_rv *r, DWORD *was) { (void)r; (void)was; return 0; }
 int ph_restoring(void) { return 0; }
 void ph_set_igpu_reader(int (*fn)(int *mhz, int *pct)) { (void)fn; }
-void uv_register(ph_uv *u) { (void)u; }
+void uv_register(ph_uv *u) { u->now = u->orig; if (!strcmp(u->key, "arc.uv")) arc = u; }
+void uv_check(void) {}
 void radeon_display_init(void) {}
 void intel_display_init(HMODULE l, void *const *g, int n) { (void)l; (void)g; (void)n; }
 void intel_display_shutdown(void) {}
 void radeon_display_shutdown(void) {}
-int uv_put(ph_uv *u, int v) { (void)u; (void)v; return -1; }
+int uv_put(ph_uv *u, int v) { int r = u->put(u, v); if (!r) u->now = v; return r; }
 void ph_lock(CRITICAL_SECTION *c) { EnterCriticalSection(c); }
 int ph_exe_dir(wchar_t *o, int n) { (void)o; (void)n; return -1; }
 
@@ -171,8 +200,26 @@ static int check(const char *name, ph_backend *b)
     return bad;
 }
 
+/* the Arc undervolt: the first calls where the card takes them, else the second ones; no more than its own
+   highest clock meanwhile; and a reset of the driver is seen */
+static int arc_uv(int old)
+{
+    int bad = 0;
+    arc_old = old; arc_mhz = arc_waived = 0; arc_max = 2400; arc = NULL;
+    if (bk_intelgpu.probe()) bk_intelgpu.init();
+    if (!arc || arc_waived) { printf("  Arc undervolt, %s calls: no row\n", old ? "first" : "second"); return 1; }
+    bad |= uv_put(arc, 60) || arc_mhz != 60 || !arc_waived || arc->gone(arc);
+    arc_mhz = 0; bad |= arc->gone(arc) != 1;
+    bad |= uv_put(arc, 90) || arc_mhz != 90;
+    bk_intelgpu.shutdown();
+    bad |= arc_mhz != 0;
+    printf("  Arc undervolt, %s calls: %s\n", old ? "first" : "second", bad ? "FAILED" : "ok");
+    return bad;
+}
+
 int main(void)
 {
+    if (arc_uv(1) | arc_uv(0)) return 1;
     ph_set_power_reader(PWR_PKG, package);
     int bad = check("Radeon", &bk_amdgpu) + check("Arc", &bk_intelgpu);
     printf(bad ? "GPU power: FAILED\n" : "GPU power: ok\n");

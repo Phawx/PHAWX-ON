@@ -27,16 +27,6 @@ static int top_ratio(uint64_t v)
     return m;
 }
 
-/* no ratio above r, and none above what the firmware allows */
-static uint64_t cut(uint64_t v, int r)
-{
-    for (int i = 0; i < 8; i++) {
-        int b = (int)(v >> (8 * i)) & 0xFF;
-        if (b > r) v = (v & ~(0xFFull << (8 * i))) | ((uint64_t)r << (8 * i));
-    }
-    return v;
-}
-
 static CRITICAL_SECTION rcs;                    /* wrote, regs and the journal: AutoTDP's worker and the main thread */
 
 static int put_locked(int i, uint64_t v)
@@ -71,27 +61,51 @@ static int put(int i, uint64_t v)
     return r;
 }
 
-/* ---------- turbo limits ---------- */
+/* ---------- turbo limits ----------
+   One for each kind of core, and for whoever wants it one for each number of busy (P-)cores:
+   byte i of 1ADh holds while i + 1 of them work. The lowest of them counts, and none goes above
+   what the firmware allows. */
 
-static int set_turbo(ph_ctl *c, int32_t mhz) { return put(c->arg, cut(regs[c->arg].orig, mhz / 100)); }
+enum { C_HDR, C_TP, C_TE, C_UMAX, C_UMIN, C_BHDR, C_B1, C_N = C_B1 + 8 };
+static ph_ctl ctls[C_N];
 
-static void release_turbo(ph_ctl *c)
+static int turbo_put(int i)
 {
-    if (put(c->arg, regs[c->arg].orig)) c->flags |= CF_KEPT;
+    uint64_t v = regs[i].orig;
+    for (int k = 0; k < 8; k++) {
+        const ph_ctl *all = &ctls[C_TP + i], *own = &ctls[C_B1 + k];
+        int b = (int)(v >> (8 * k)) & 0xFF;
+        if (all->active && all->val / 100 < b) b = all->val / 100;
+        if (i == R_TURBO && own->active && !(own->flags & CF_HIDDEN) && own->val / 100 < b) b = own->val / 100;
+        v = (v & ~(0xFFull << (8 * k))) | (uint64_t)b << (8 * k);
+    }
+    return put(i, v);
 }
+
+static int turbo_row(ph_ctl *c, int on, int32_t v)
+{
+    int32_t ov = c->val;
+    uint8_t oa = c->active;
+    c->active = (uint8_t)on;
+    c->val = v;
+    int r = turbo_put(c->arg & 0xFF);
+    if (r) { c->active = oa; c->val = ov; }
+    return r;
+}
+
+static int set_turbo(ph_ctl *c, int32_t v) { return turbo_row(c, 1, v); }
+static void release_turbo(ph_ctl *c) { if (turbo_row(c, 0, c->def)) c->flags |= CF_KEPT; }
 
 static int get_turbo(ph_ctl *c, int32_t *o)
 {
     uint64_t v;
-    if (drv_rdmsr(msr_of[c->arg], &v)) return -1;
-    *o = top_ratio(v) * 100;
+    if (drv_rdmsr(msr_of[c->arg & 0xFF], &v)) return -1;
+    *o = (c->arg >> 8 ? (int)(v >> (8 * ((c->arg >> 8) - 1))) & 0xFF : top_ratio(v)) * 100;
     return 0;
 }
 
 /* ---------- uncore ---------- */
 
-enum { C_HDR, C_TP, C_TE, C_UMAX, C_UMIN, C_N };
-static ph_ctl ctls[C_N];
 static int auto_max;                            /* AutoTDP's limit in MHz, 0 = none */
 static CRITICAL_SECTION cs;
 
@@ -159,7 +173,7 @@ static ph_clk unc_clk = { .name = L"Uncore", .step_mhz = 100, .set_max = unc_max
    firmware's and stay as they are. A chip with undervolt protection answers with
    the old offset. */
 
-enum { PL_CORE = 1 << 0, PL_GT = 1 << 1, PL_CACHE = 1 << 2, PL_SA = 1 << 3, PL_ALL = 5 };
+enum { PL_CORE = 1 << 0, PL_GT = 1 << 1, PL_CACHE = 1 << 2, PL_SA = 1 << 3, PL_IO = 1 << 4, PL_E = 1 << 5, PL_ALL = 6 };
 
 typedef struct { int32_t orig[PL_ALL]; uint32_t mask; } volts;
 static uint32_t rest[PL_ALL];                   /* bits 20:0 as read */
@@ -195,6 +209,22 @@ static int to_mv(int32_t raw) { return (raw * 1000 + (raw < 0 ? -512 : 512)) / 1
 
 static void vjournal(void) { jr_put(JR_BOOT, L"IntelVolts", &vj, vj.mask ? sizeof vj : 0); }
 
+enum { U_CPU, U_CACHE, U_E, U_GT, U_SA, U_IO, U_N };
+static ph_uv uvs[U_N];
+
+/* The cache goes with the cores unless it has an offset of its own. */
+static int32_t raw_for(int p, const ph_uv *u, int v)
+{
+    const ph_uv *own = &uvs[U_CACHE];
+    if (p == 2) {
+        int cache = u == own ? v : own->now;
+        int cores = u == &uvs[U_CPU] ? v : uvs[U_CPU].now;
+        if (cache) return to_raw(cache);
+        return cores == uvs[U_CPU].orig ? vj.orig[p] : to_raw(cores);
+    }
+    return v == u->orig ? vj.orig[p] : to_raw(v);
+}
+
 static int uv_apply(ph_uv *u, int v)
 {
     uint32_t m = vj.mask;
@@ -202,25 +232,37 @@ static int uv_apply(ph_uv *u, int v)
     vj.mask |= (uint32_t)u->arg;
     if (vj.mask != m) vjournal();
     for (int p = 0; p < PL_ALL && !r; p++)
-        if (u->arg & (1 << p)) r = plane_put(p, v == u->orig ? vj.orig[p] : to_raw(v));
+        if (u->arg & (1 << p)) r = plane_put(p, raw_for(p, u, v));
     if (r && v != u->orig) {                    /* not half of it */
         int bad = 0;
-        for (int p = 0; p < PL_ALL; p++) if (u->arg & (1 << p)) bad |= plane_put(p, u->now == u->orig ? vj.orig[p] : to_raw(u->now));
+        for (int p = 0; p < PL_ALL; p++) if (u->arg & (1 << p)) bad |= plane_put(p, raw_for(p, u, u->now));
         if (!bad) { vj.mask = m; vjournal(); }
         return -1;
     }
-    if (!r && v == u->orig) { vj.mask &= ~(uint32_t)u->arg; vjournal(); }
+    if (!r && v == u->orig) {
+        for (int p = 0; p < PL_ALL; p++) if ((u->arg & (1 << p)) && raw_for(p, u, v) == vj.orig[p]) vj.mask &= ~(1u << p);
+        vjournal();
+    }
     return r;
 }
 
-static ph_uv uvs[] = {
+/* Which plane is what: 0 cores, 1 iGPU, 2 cache, 3 system agent by most public sources; 4 is the
+   analog I/O for them and the system agent for one written for newer chips, which also has the
+   E-cores at 5. So 4 and 5 are rows of their own, there only where the mailbox takes them. */
+static ph_uv uvs[U_N] = {
     /* cores and cache share a supply on most chips, where the higher of the two offsets counts */
-    { .key = "cpu.uv", .label = L"CPU undervolt", .unit = L"mV", .deepest = -200, .step = 5, .put = uv_apply,
+    [U_CPU] = { .key = "cpu.uv", .label = L"CPU undervolt", .unit = L"mV", .deepest = -200, .step = 5, .stage = 25, .put = uv_apply,
       .arg = PL_CORE | PL_CACHE, .page = PG_CPU, .order = 121 },
-    { .key = "gpu.uv", .label = L"iGPU undervolt", .unit = L"mV", .deepest = -200, .step = 5, .put = uv_apply, .arg = PL_GT,
-      .page = PG_GPU, .order = 318 },
-    { .key = "cpu.uv_sa", .label = L"System agent undervolt", .unit = L"mV", .deepest = -100, .step = 5, .put = uv_apply,
-      .arg = PL_SA, .page = PG_CPU, .order = 122, .flags = CF_ADVANCED },
+    [U_CACHE] = { .key = "cpu.uv_cache", .label = L"Cache undervolt", .unit = L"mV", .deepest = -200, .step = 5, .stage = 25, .put = uv_apply,
+      .arg = PL_CACHE, .page = PG_CPU, .order = 122, .flags = CF_ADVANCED, .zero = L"As the cores", .sub = L"On most chips the smaller of the two counts" },
+    [U_E] = { .key = "cpu.uv_e", .label = L"E-core undervolt", .unit = L"mV", .deepest = -200, .step = 5, .stage = 25, .put = uv_apply,
+      .arg = PL_E, .page = PG_CPU, .order = 123, .flags = CF_ADVANCED, .sub = L"Voltage plane 5" },
+    [U_GT] = { .key = "gpu.uv", .label = L"iGPU undervolt", .unit = L"mV", .deepest = -200, .step = 5, .stage = 25, .put = uv_apply, .arg = PL_GT,
+      .page = PG_GPU, .order = 318, .load = UL_GPU, .vendor = 0x8086, .igpu = 1 },
+    [U_SA] = { .key = "cpu.uv_sa", .label = L"System agent undervolt", .unit = L"mV", .deepest = -100, .step = 5, .stage = 25, .put = uv_apply,
+      .arg = PL_SA, .page = PG_CPU, .order = 124, .flags = CF_ADVANCED, .load = UL_MEM, .sub = L"Voltage plane 3" },
+    [U_IO] = { .key = "cpu.uv_io", .label = L"Voltage plane 4 undervolt", .unit = L"mV", .deepest = -100, .step = 5, .stage = 25, .put = uv_apply,
+      .arg = PL_IO, .page = PG_CPU, .order = 125, .flags = CF_ADVANCED, .load = UL_MEM, .sub = L"Analog I/O, or the uncore on newer chips" },
 };
 static ph_ctl uv_hdr = { .label = L"CPU voltage", .type = CT_HEADER, .page = PG_CPU, .order = 120 };
 
@@ -245,13 +287,14 @@ static void volts_init(void)
     }
     vj.mask = 0;
     vjournal();
-    for (int i = 0; i < PH_ARRAY(uvs); i++) {
-        int ok = 1;
+    for (int i = 0; i < U_N; i++) uvs[i].now = uvs[i].orig = 0;
+    for (int i = 0; i < U_N; i++) {
+        int ok = i != U_E || g_plat.hybrid;
         for (int p = 0; p < PL_ALL && ok; p++) if (uvs[i].arg & (1 << p)) ok = plane_open(p);
         if (!ok) continue;
         int p = 0;
         while (!(uvs[i].arg & (1 << p))) p++;
-        uvs[i].orig = to_mv(vj.orig[p]);
+        uvs[i].orig = i == U_CACHE ? 0 : to_mv(vj.orig[p]);
         uv_register(&uvs[i]);
         if (uvs[i].page == PG_CPU) n++;
     }
@@ -273,6 +316,11 @@ static ph_ctl ctls[C_N] = {
       .unit = L"MHz", .get = get_unc, .set = set_unc, .release = release_unc, .fmt = fmt_mhz, .arg = 0, .order = 115 },
     [C_UMIN] = { .key = "cpu.uncmin", .label = L"Uncore min clock", .type = CT_SLIDER, .page = PG_CPU, .flags = HWF | CF_ADVANCED,
       .step = 100, .unit = L"MHz", .get = get_unc, .set = set_unc, .release = release_unc, .fmt = fmt_mhz, .arg = 1, .order = 116 },
+    [C_BHDR] = { .label = L"Turbo limit by busy cores", .type = CT_HEADER, .page = PG_CPU, .order = 117, .flags = CF_ADVANCED },
+#define BUSY(n, l) [C_B1 + n - 1] = { .key = "cpu.turbo_" #n, .label = l, .type = CT_SLIDER, .page = PG_CPU, .flags = HWF | CF_ADVANCED, .step = 100, \
+      .unit = L"MHz", .get = get_turbo, .set = set_turbo, .release = release_turbo, .fmt = fmt_mhz, .arg = R_TURBO | n << 8, .order = 117 }
+    BUSY(1, L"1 core busy"), BUSY(2, L"2 cores busy"), BUSY(3, L"3 cores busy"), BUSY(4, L"4 cores busy"), BUSY(5, L"5 cores busy"),
+    BUSY(6, L"6 cores busy"), BUSY(7, L"7 cores busy"), BUSY(8, L"8 cores busy"),
 };
 
 static int it_probe(void) { return g_plat.vendor == VENDOR_INTEL; }
@@ -308,6 +356,15 @@ static int it_init(void)
         if (!have[i]) c->flags |= CF_HIDDEN;
     }
     if (g_plat.hybrid) ctls[C_TP].label = L"P-core turbo limit";
+    /* only as many as there are cores, and none on the few chips that count them in other steps */
+    int np = g_plat.hybrid ? g_plat.ncores1 : g_plat.ncores, busy = have[R_TURBO] && np > 1 && np <= 8 && (regs[R_TURBO].orig & 0xFF);
+    if (!busy) ctls[C_BHDR].flags |= CF_HIDDEN;
+    for (int k = 0; k < 8; k++) {
+        ph_ctl *c = &ctls[C_B1 + k];
+        c->max = c->def = (int)(regs[R_TURBO].orig >> (8 * k) & 0xFF) * 100;
+        c->min = ctls[C_TP].min;
+        if (!busy || k >= np || c->max <= c->min) c->flags |= CF_HIDDEN;
+    }
     int hi = (int)(regs[R_UNCORE].orig & 0x7F) * 100, lo = (int)(regs[R_UNCORE].orig >> 8 & 0x7F) * 100;
     for (int i = C_UMAX; i <= C_UMIN; i++) {
         ctls[i].min = 400;
@@ -327,7 +384,7 @@ static int it_init(void)
 
 static void it_shutdown(void)
 {
-    for (int i = 0; i < PH_ARRAY(uvs); i++) if (uvs[i].now != uvs[i].orig || (vj.mask & (uint32_t)uvs[i].arg)) uv_put(&uvs[i], uvs[i].orig);
+    for (int i = U_N - 1; i >= 0; i--) if (uvs[i].now != uvs[i].orig || (vj.mask & (uint32_t)uvs[i].arg)) uv_put(&uvs[i], uvs[i].orig);
     for (int i = 0; i < R_N; i++) if (wrote & (1 << i)) put(i, regs[i].orig);
 }
 

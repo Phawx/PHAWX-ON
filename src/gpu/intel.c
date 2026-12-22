@@ -115,6 +115,8 @@ static struct {
     PFN_ctlOverclockWaiverSet waiver;
     PFN_ctlOffsetGet getoff;
     PFN_ctlOffsetSet setoff;
+    PFN_ctlOffsetGet getoff2;               /* the calls of newer cards, where the first ones are refused */
+    PFN_ctlOffsetSet setoff2;
 } igcl;
 
 typedef struct {
@@ -144,6 +146,7 @@ typedef struct {
     int cur_min, cur_max;
     wchar_t name[64];
     int uv_on;              /* the curve is offset: no clock above the chip's own highest */
+    int v2;
     double off_orig;
     ph_uv uv;
     saved left;             /* what an ended run left */
@@ -391,6 +394,35 @@ static void release_pl(ph_ctl *c)
    card's own highest. Intel wants its overclocking waiver first, which the row's question asks
    the user for. */
 
+/* The first calls, or those that newer cards want in their place. Setting fails before the waiver,
+   so which of the two a card takes shows at the first change. */
+static int off_get(igpu *g, double *v)
+{
+    if (!g->v2 && igcl.getoff && igcl.getoff(g->dev, v) == CTL_OK) return 0;
+    if (!igcl.getoff2 || !igcl.setoff2 || igcl.getoff2(g->dev, v) != CTL_OK) return -1;
+    if (!igcl.getoff || !igcl.setoff) g->v2 = 1;
+    return 0;
+}
+
+static int off_set(igpu *g, double v)
+{
+    if (!g->v2 && igcl.setoff && igcl.setoff(g->dev, v) == CTL_OK) return 0;
+    if (!igcl.getoff2 || !igcl.setoff2 || igcl.setoff2(g->dev, v) != CTL_OK) return -1;
+    g->v2 = 1;
+    return 0;
+}
+
+/* Intel: the offset does not live through a reset of the driver, and is not to be set again by itself */
+static int uv_gone(ph_uv *u)
+{
+    igpu *g = gpus[u->arg];
+    double v;
+    lk();
+    int r = !g->uv_on || off_get(g, &v) ? -1 : v > g->off_orig - 1 && v < g->off_orig + 1;
+    ulk();
+    return r;
+}
+
 static int uv_apply(ph_uv *u, int v)
 {
     igpu *g = gpus[u->arg];
@@ -401,7 +433,7 @@ static int uv_apply(ph_uv *u, int v)
         if (!was) journal(g);
         r = igcl.waiver(g->dev) != CTL_OK || apply_range(g) ? -1 : 0;
     }
-    if (!r) r = igcl.setoff(g->dev, on ? (double)v : g->off_orig) == CTL_OK ? 0 : -1;
+    if (!r) r = off_set(g, on ? (double)v : g->off_orig);
     if (r ? on && !was : !on) {
         g->uv_on = 0;
         apply_range(g);
@@ -417,13 +449,14 @@ static void uv_find(igpu *g, int idx)
     memset(&p, 0, sizeof p);
     p.Size = sizeof p;
     p.Version = 1;
-    if (g->integrated || !g->can_freq || !igcl.ocprops || !igcl.waiver || !igcl.getoff || !igcl.setoff) return;
+    if (g->integrated || !g->can_freq || !igcl.ocprops || !igcl.waiver) return;
     if (igcl.ocprops(g->dev, &p) != CTL_OK || !p.bSupported || !p.gpuFrequencyOffset.bSupported || !p.gpuFrequencyOffset.bRelative ||
-        p.gpuFrequencyOffset.units != CTL_UNITS_FREQUENCY_MHZ || p.gpuFrequencyOffset.max < 15 || g->uv_on || igcl.getoff(g->dev, &g->off_orig) != CTL_OK)
+        p.gpuFrequencyOffset.units != CTL_UNITS_FREQUENCY_MHZ || p.gpuFrequencyOffset.max < 15 || g->uv_on || off_get(g, &g->off_orig))
         return;
     int hi = (int)p.gpuFrequencyOffset.max;
     if (g->off_orig < 0 || g->off_orig >= hi) return;       /* the user's own tuning in another program */
-    g->uv = (ph_uv){ .key = "arc.uv", .label = L"GPU undervolt", .unit = L"MHz", .step = 15, .put = uv_apply, .arg = idx, .page = PG_GPU,
+    g->uv = (ph_uv){ .key = "arc.uv", .label = L"GPU undervolt", .unit = L"MHz", .step = 15, .stage = 30, .put = uv_apply, .gone = uv_gone,
+                     .arg = idx, .page = PG_GPU, .load = UL_GPU, .vendor = 0x8086,
                      .order = 330, .orig = (int)g->off_orig, .deepest = (hi < 210 ? hi : 210) / 15 * 15,
                      .desc = L"This uses Intel's overclocking control, and turning it on accepts Intel's waiver: Intel says such settings "
                              L"can shorten the card's life and end its warranty. Too much can freeze or restart the PC, and work that is "
@@ -566,6 +599,8 @@ static int load_syms(void)
     SYM(waiver, "ctlOverclockWaiverSet");
     SYM(getoff, "ctlOverclockGpuFrequencyOffsetGet");
     SYM(setoff, "ctlOverclockGpuFrequencyOffsetSet");
+    SYM(getoff2, "ctlOverclockGpuFrequencyOffsetGetV2");
+    SYM(setoff2, "ctlOverclockGpuFrequencyOffsetSetV2");
     return igcl.init && igcl.close && igcl.enumdev && igcl.devprops;
 }
 
@@ -573,9 +608,9 @@ static int load_syms(void)
 static void left_offset(igpu *g)
 {
     double now = -1;
-    if (!g->left.off_set || !igcl.setoff || !igcl.getoff) return;
+    if (!g->left.off_set) return;
     if (igcl.waiver) igcl.waiver(g->dev);           /* the user took it in the run that set the offset */
-    if (igcl.setoff(g->dev, g->left.off) == CTL_OK && igcl.getoff(g->dev, &now) == CTL_OK && now < g->left.off + 1 && now > g->left.off - 1) {
+    if (!off_get(g, &now) && !off_set(g, g->left.off) && !off_get(g, &now) && now < g->left.off + 1 && now > g->left.off - 1) {
         g->left.off_set = 0;
         return;
     }
@@ -643,6 +678,15 @@ static void find_power(igpu *g, int *lo, int *hi, int *def)
     }
 }
 
+/* bits 0 and 1 power, 2 current, 3 heat, 4 the power supply */
+static int clk_held(ph_clk *d)
+{
+    igpu *g = d->ctx;
+    ctl_freq_state_t st = { sizeof st, 0 };
+    if (!g->freq || igcl.freqstate(g->freq, &st) != CTL_OK) return -1;
+    return (st.throttleReasons & 0x17 ? HB_POWER : 0) | (st.throttleReasons & 0x08 ? HB_HEAT : 0);
+}
+
 static void setup(igpu *g, int idx)
 {
     const char *const *keys = g->integrated ? keys_igpu : keys_arc;
@@ -674,6 +718,7 @@ static void setup(igpu *g, int idx)
         g->clk.set_min = clk_set_min;
         g->clk.reset = clk_reset;
         g->clk.cur = igcl.freqstate ? clk_cur : NULL;
+        g->clk.held = igcl.freqstate ? clk_held : NULL;
         g->clk.util = igcl.telemetry && g->ui.sup_load ? clk_util : NULL;
         g->clk.ctx = g;
         g->clk.prio = g->integrated ? 25 : 30;
@@ -817,6 +862,7 @@ static void ig_resume(void)
 static void ig_tick(void)
 {
     if (!api) return;
+    uv_check();
     lk();
     for (int i = 0; i < ngpu; i++) {
         igpu *g = gpus[i];

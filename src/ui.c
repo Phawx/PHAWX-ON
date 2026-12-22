@@ -92,6 +92,7 @@ static int ui_scale = 100;              /* Settings -> UI scale, % */
 
 /* a screen mode on trial: what it goes back to unless it is kept in time */
 #define TRIAL_MS 15000
+#define TRIAL_UV_MS 10000
 static struct { ph_ctl *c; int set, had; int32_t v; uint8_t dirty; uint64_t end; } trial;
 
 /* the fan curve being edited: its point under the cursor, and whether up / down
@@ -502,14 +503,14 @@ static void apply_val(ph_ctl *c, int32_t v, int confirmed)
         ask(c, v, CK_CHANGE);
         return;
     }
-    if (cfg_ask(c, v)) {
-        if (!confirmed) { ask(c, v, CK_HIGH); return; }
-        cfg_ask_yes(c);
-    }
+    int uv = uv_ask(c, &v);         /* an undervolt: one stage at a time, and each on trial */
+    if (uv == UVA_ASK ? !confirmed : cfg_ask(c, v) && !confirmed) { ask(c, v, CK_HIGH); return; }
+    if (uv == UVA_ASK) uv_ask_yes(c);
+    else if (cfg_ask(c, v)) cfg_ask_yes(c);
     int seq = toast_seq, set = eset(), had = 0;
     int32_t was = 0, hv;
     uint8_t dirty = c->dirty;
-    int mode = (c->flags & CF_FLICKER) && !trial.c && !(c->get && !c->get(c, &hv) && hv == v);
+    int mode = ((c->flags & CF_FLICKER) || uv) && !trial.c && !(c->get && !c->get(c, &hv) && hv == v);
     if (mode) { had = vget(c, &was); if (bat_view(c)) had = c->dc; }
     int r = cfg_dc_edit(c, set, v);
     if (r) {
@@ -524,7 +525,7 @@ static void apply_val(ph_ctl *c, int32_t v, int confirmed)
         trial.had = had;
         trial.v = was;
         trial.dirty = dirty;
-        trial.end = ph_ms() + TRIAL_MS;
+        trial.end = ph_ms() + (uv ? TRIAL_UV_MS : TRIAL_MS);
         ask(c, v, CK_MODE);
         SetTimer(hw, TM_TRIAL, 1000, NULL);
     } else if (!(c->flags & CF_NOSAVE) || c->type != CT_ACTION) {
@@ -1339,13 +1340,14 @@ static void draw_confirm(HDC m)
     const wchar_t *head = NULL, *no = L"Cancel", *yes = conf->type == CT_TOGGLE ? L"Turn on" : L"Yes";
     if (conf_kind == CK_MODE) {
         uint64_t t0 = ph_ms();
-        head = L"Keep this mode?";
+        head = uv_is(conf) ? L"Keep this undervolt?" : L"Keep this mode?";
         no = L"Go back";
         yes = L"Keep";
         ph_swprintf(msg, PH_ARRAY(msg), L"%s: %s. Without an answer the old one comes back in %d s.", lbl, v,
                     trial.end > t0 ? (int)((trial.end - t0 + 999) / 1000) : 0);
     } else if (conf_kind == CK_HIGH && conf->desc) {
         head = L"Before you do this";
+        if (uv_is(conf)) { ph_swprintf(up, PH_ARRAY(up), L"%s: %s?", lbl, v); head = up; }
         yes = L"Go on";
         lstrcpynW(msg, conf->desc, PH_ARRAY(msg));
     } else if (conf_kind == CK_HIGH) {

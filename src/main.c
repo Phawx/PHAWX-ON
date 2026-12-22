@@ -441,6 +441,7 @@ static int act_reset_all(ph_ctl *c, int32_t v)
     }
     /* and no battery values: both sets are at Default now */
     for (int i = 0, n = ph_ctl_count(); i < n; i++) ph_ctl_at(i)->dc = 0;
+    uv_forget();
     wp_commit();
     cfg_save_fresh();
     cfg_front_sync(1);      /* a profile saved later must not bring the old values back */
@@ -690,11 +691,12 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_POWERBROADCAST:
         if (cleaned) return TRUE;       /* logging off: everything is back already */
         if (w == PBT_APMSUSPEND || w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) wake_event((int)w);
-        if (w == PBT_APMSUSPEND) testclk_abort(1);
+        if (w == PBT_APMSUSPEND) { uv_check(); testclk_abort(1); }
         if (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) {
             static uint64_t last;
             if (ph_ms() - last > 3000) {
                 last = ph_ms();
+                uv_slept();
                 ph_backends_resume();
                 /* plugged in or out while asleep */
                 int ac = platform_on_ac();
@@ -715,6 +717,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         }
         return TRUE;
     case WM_DISPLAYCHANGE:
+        uv_check();                     /* a graphics driver that was reset sends this too */
         if (display_changed()) {
             ui_mode_revert();
             app_save();                 /* the old monitor's choices, under its own keys */

@@ -107,3 +107,26 @@ X int nvmlDeviceSetClockOffsets(void *d, offs *o)
     st_set("nv_off", (u)o->offset);
     return 0;
 }
+/* the memory's clock: "nv_mem", 0 = free; "mem_old 1" = a card from before Ampere */
+X int nvmlDeviceGetSupportedMemoryClocks(void *d, u *n, u *v)
+{
+    static const u m[] = { 10501, 9501, 5001, 810, 405 };
+    if (*n < 5) return 7;
+    *n = 5;
+    memcpy(v, m, sizeof m);
+    return 0;
+}
+X int nvmlDeviceSetMemoryLockedClocks(void *d, u a, u b)
+{
+    if (st1("mem_old")) return 3;
+    st_set("nv_mem", b);
+    hlog("NV memory %u-%u", a, b);
+    return 0;
+}
+X int nvmlDeviceResetMemoryLockedClocks(void *d)
+{
+    if (st1("mem_old")) return 3;
+    st_set("nv_mem", 0);
+    hlog("NV memory released");
+    return 0;
+}

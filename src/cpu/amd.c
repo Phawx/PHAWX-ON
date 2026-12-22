@@ -36,7 +36,7 @@ static int ccs_ready;
 
 enum {
     C_TDP, C_BOOST, C_HDR, C_PWR, C_TEMP, C_TCTL, C_SLOW, C_APUSLOW, C_STAPMT, C_SLOWT,
-    C_SMUMODE, C_CLKHDR, C_CPB, C_CC6, C_GHDR, C_GMIN, C_GMAX, C_GFIX, C_GCLK, C_GCUR, C_N
+    C_SMUMODE, C_CLKHDR, C_CPB, C_CC6, C_FCLK, C_GHDR, C_GMIN, C_GMAX, C_GFIX, C_GCLK, C_GCUR, C_N
 };
 static ph_ctl ctls[C_N];
 
@@ -356,12 +356,66 @@ static int co_put(ph_uv *u, int v)
     return r;
 }
 
+/* One core's own count. The message for all cores sets every one of them, so theirs follow it;
+   taking that one back to 0 takes these back as well. */
+#define NCO 8
+static ph_uv co_core[NCO];
+
+static int co_cores(void)
+{
+    int r = 0;
+    for (int i = 0; i < NCO; i++)
+        if (co_core[i].now && smu_set(S_CO_PER, (uint32_t)i << 20 | smu_co(co_core[i].now))) r = -1;
+    return r;
+}
+
+static int co_all(ph_uv *u, int v)
+{
+    int r = co_put(u, v), any = 0;
+    for (int i = 0; i < NCO; i++) any |= co_core[i].now;
+    if (r || !any) return r;
+    wlk();
+    if (!(wrote & (1u << S_CO_ALL))) { wrote |= 1u << S_CO_ALL; journal(); }
+    wulk();
+    return co_cores();
+}
+
 static ph_uv uvs[] = {
-    { .key = "cpu.co", .label = L"CPU undervolt (Curve Optimizer)", .deepest = -40, .step = 1, .put = co_put, .arg = S_CO_ALL, .sub = L"Default is AMD's curve, not the BIOS's own",
+    { .key = "cpu.co", .label = L"CPU undervolt (Curve Optimizer)", .deepest = -40, .step = 1, .stage = 5, .put = co_all, .arg = S_CO_ALL, .sub = L"Default is AMD's curve, not the BIOS's own",
       .page = PG_CPU, .order = 121 },
-    { .key = "gpu.co", .label = L"iGPU undervolt (Curve Optimizer)", .deepest = -40, .step = 1, .put = co_put, .arg = S_CO_GFX, .sub = L"Default is AMD's curve, not the BIOS's own",
-      .page = PG_GPU, .order = 305 },
+    { .key = "gpu.co", .label = L"iGPU undervolt (Curve Optimizer)", .deepest = -40, .step = 1, .stage = 5, .put = co_put, .arg = S_CO_GFX, .sub = L"Default is AMD's curve, not the BIOS's own",
+      .page = PG_GPU, .order = 305, .load = UL_GPU, .vendor = 0x1002, .igpu = 1 },
 };
+
+static int co_one(ph_uv *u, int v)
+{
+    int was = u->now, all = uvs[0].now, r;
+    wlk();
+    if (!(wrote & (1u << S_CO_ALL))) { wrote |= 1u << S_CO_ALL; journal(); }
+    wulk();
+    r = smu_set(S_CO_PER, (uint32_t)u->arg << 20 | smu_co(v ? v : all));
+    if (r && r != 1) smu_set(S_CO_PER, (uint32_t)u->arg << 20 | smu_co(was ? was : all));
+    int any = all;
+    for (int i = 0; i < NCO; i++) any |= &co_core[i] == u ? (r ? was : v) : co_core[i].now;
+    if (!any && !smu_set(S_CO_ALL, 0)) smu_done(S_CO_ALL);
+    return r;
+}
+
+/* Which number a core has is only sure where the chip has all of its cores, and of one kind */
+static void co_cores_init(void)
+{
+    static const wchar_t *const nm[NCO] = { L"Core 1 undervolt", L"Core 2 undervolt", L"Core 3 undervolt", L"Core 4 undervolt",
+                                            L"Core 5 undervolt", L"Core 6 undervolt", L"Core 7 undervolt", L"Core 8 undervolt" };
+    static const char *const key[NCO] = { "cpu.co1", "cpu.co2", "cpu.co3", "cpu.co4", "cpu.co5", "cpu.co6", "cpu.co7", "cpu.co8" };
+    int n = fam == AF_VANGOGH ? 4 : 8;
+    if (!smu_has(S_CO_PER) || g_plat.ncores != n || g_plat.hybrid) return;
+    for (int i = 0; i < n; i++) {
+        co_core[i] = (ph_uv){ .key = key[i], .label = nm[i], .deepest = -40, .step = 1, .stage = 5, .put = co_one, .arg = i, .page = PG_CPU,
+                              .order = 122, .flags = CF_ADVANCED, .zero = L"As the others", .sub = L"In place of the value for all cores",
+                              .core = (uint8_t)(i + 1) };
+        uv_register(&co_core[i]);
+    }
+}
 static ph_ctl uv_hdr = { .label = L"CPU voltage", .type = CT_HEADER, .page = PG_CPU, .order = 120 };
 
 static int get_cpb(ph_ctl *c, int32_t *out)
@@ -427,6 +481,23 @@ static int sub_cc6(const ph_ctl *c, wchar_t *b, int n)
 {
     lstrcpynW(b, L"Off: less latency, more idle power", n);
     return TONE_DIM;
+}
+
+/* ---------- the memory's clock (Raven, Picasso, Dali) ----------
+   In MHz, half the modules' MT/s; the fabric runs with it. AMD's own Linux driver (smu10) takes the
+   limit off by setting it to the highest, and so does this. It can not be read. */
+
+static int fclk_top(void)
+{
+    int m = ld_ram_speed() / 2;
+    return m > 1200 && m <= 2000 ? m : 1200;
+}
+
+static void release_fclk(ph_ctl *c)
+{
+    if (!(wrote & (1u << S_MAX_FCLK))) return;
+    if (smu_apply(S_MAX_FCLK, c->max)) c->flags |= CF_KEPT;
+    else smu_done(S_MAX_FCLK);
 }
 
 /* the firmware's power-saving or max-performance profile (SMU) */
@@ -696,6 +767,9 @@ static ph_ctl ctls[C_N] = {
     [C_CC6] = { .key = "cpu.cc6", .label = L"Deep core sleep (CC6)", .type = CT_TOGGLE, .page = PG_CPU,
       .flags = HWF | CF_ADVANCED, .max = 1, .def = 1, .get = get_cc6, .set = set_cc6, .fmt = fmt_onoff,
       .sub = sub_cc6, .release = release_cc6, .order = 112 },
+    [C_FCLK] = { .key = "cpu.fclk", .label = L"Max memory clock", .type = CT_SLIDER, .page = PG_CPU,
+      .flags = HWF | CF_PROFILE | CF_ADVANCED, .min = 400, .max = 1200, .step = 50, .def = 1200, .unit = L"MHz",
+      .set = set_smu, .release = release_fclk, .fmt = fmt_mhz, .arg = S_MAX_FCLK, .order = 113 },
     [C_GHDR] = { .label = L"Integrated GPU (SMU)", .type = CT_HEADER, .page = PG_GPU, .order = 300 },
     [C_GMIN] = { .key = "gpu.igpumin", .label = L"iGPU min clock", .type = CT_SLIDER, .page = PG_GPU,
       .flags = HWF | CF_PROFILE, .min = GFX_LO, .step = 50, .def = GFX_LO, .unit = L"MHz",
@@ -786,6 +860,8 @@ static void limits_init(const saved *j)
         ph_register_gpu_clk(&gfix_clk);
     } else { hide(C_GFIX); hide(C_GCLK); }
     if (!smu_has(S_VRMGFX_CUR)) hide(C_GCUR);
+    if (smu_has(S_MAX_FCLK)) ctls[C_FCLK].max = ctls[C_FCLK].def = fclk_top();
+    else hide(C_FCLK);
     if (!smu_has(S_MIN_GFXCLK)) { hide(C_GMIN); gpu_clk.set_min = NULL; }
 }
 
@@ -820,7 +896,8 @@ static void put_back(void)
 {
     for (int s = 0; s < S_COUNT; s++) {
         int co = s == S_CO_ALL || s == S_CO_GFX;
-        int32_t v = s == S_MAX_GFXCLK ? gfx_hi : s == S_MIN_GFXCLK ? GFX_LO : s == S_GFX_CLK ? smu_gfx_top() : co ? 0 : orig[s];
+        int32_t v = s == S_MAX_GFXCLK ? gfx_hi : s == S_MIN_GFXCLK ? GFX_LO : s == S_GFX_CLK ? smu_gfx_top() :
+                    s == S_MAX_FCLK ? ctls[C_FCLK].max : co ? 0 : orig[s];
         if (!(wrote & (1u << s)) || (v <= 0 && !co) || smu_set(s, (uint32_t)v)) continue;
         if (now[s]) now[s] = v;
         smu_done(s);
@@ -848,13 +925,13 @@ static int amd_init(void)
     cppc_init();
     /* what an ended run wrote that cannot be read */
     static const uint8_t blind[] = { S_STAPM_TIME, S_SLOW_TIME, S_MAX_GFXCLK, S_MIN_GFXCLK, S_POWER_SAVING, S_MAX_PERF,
-                                     S_GFX_CLK, S_CO_ALL, S_CO_GFX, S_VRMGFX_CUR };
+                                     S_GFX_CLK, S_CO_ALL, S_CO_GFX, S_VRMGFX_CUR, S_MAX_FCLK };
     for (int i = 0; i < PH_ARRAY(blind); i++) wrote |= j.wrote & (1u << blind[i]);
     put_back();
     for (int i = 0; i < C_N; i++)
         if (ctls[i].release == release_smu && (wrote & (1u << ctls[i].arg))) ctls[i].flags |= CF_KEPT;
     journal();
-    if ((ctls[C_CPB].flags & CF_HIDDEN) && (ctls[C_CC6].flags & CF_HIDDEN)) hide(C_CLKHDR);
+    if ((ctls[C_CPB].flags & CF_HIDDEN) && (ctls[C_CC6].flags & CF_HIDDEN) && (ctls[C_FCLK].flags & CF_HIDDEN)) hide(C_CLKHDR);
     sample();
     int t;
     if (read_temp(&t) == 0) ph_set_cpu_temp_reader(read_temp);
@@ -863,6 +940,7 @@ static int amd_init(void)
     ph_set_core_reader(core_read);
     ph_register_ctls(ctls, C_N);
     for (int i = 0; i < PH_ARRAY(uvs); i++) if (smu_has(uvs[i].arg)) uv_register(&uvs[i]);
+    co_cores_init();
     if (smu_has(S_CO_ALL)) ph_register_ctl(&uv_hdr);
     return 0;
 }
@@ -870,6 +948,7 @@ static int amd_init(void)
 static void amd_shutdown(void)
 {
     learn();
+    for (int i = 0; i < NCO; i++) if (co_core[i].now) uv_put(&co_core[i], 0);
     for (int i = 0; i < PH_ARRAY(uvs); i++) if (uvs[i].now) uv_put(&uvs[i], 0);
     put_back();
     if (cores) cppc_apply(-1);

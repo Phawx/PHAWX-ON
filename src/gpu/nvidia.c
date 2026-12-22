@@ -2,7 +2,9 @@
 
 typedef struct nvmlDevice_st *nvmlDevice_t;
 typedef int nvmlReturn_t;
-enum { NVML_SUCCESS = 0, NVML_ERROR_INSUFFICIENT_SIZE = 7 };
+enum { NVML_SUCCESS = 0, NVML_ERROR_NOT_SUPPORTED = 3, NVML_ERROR_INSUFFICIENT_SIZE = 7, NVML_ERROR_GPU_IS_LOST = 15, NVML_ERROR_RESET_REQUIRED = 16 };
+/* why the clocks are where they are */
+enum { NR_SW_POWER = 0x4, NR_HW_SLOWDOWN = 0x8, NR_SW_HEAT = 0x20, NR_HW_HEAT = 0x40, NR_HW_POWER = 0x80 };
 enum { NVML_CLOCK_GRAPHICS = 0 };
 enum { NVML_TEMPERATURE_GPU = 0 };
 typedef struct { unsigned int gpu, memory; } nvmlUtilization_t;
@@ -32,6 +34,7 @@ typedef nvmlReturn_t (*PFN_offs)(nvmlDevice_t, nvmlClockOffset_v1_t *);
 typedef nvmlReturn_t (*PFN_i32)(nvmlDevice_t, int *);
 typedef nvmlReturn_t (*PFN_i32x2)(nvmlDevice_t, int *, int *);
 typedef nvmlReturn_t (*PFN_seti32)(nvmlDevice_t, int);
+typedef nvmlReturn_t (*PFN_u64)(nvmlDevice_t, unsigned long long *);
 
 static struct {
     PFN_init init;
@@ -54,6 +57,9 @@ static struct {
     PFN_i32 getvf;
     PFN_i32x2 vfrange;
     PFN_seti32 setvf;
+    PFN_setlock setmem;                 /* the memory's clock, Ampere and later */
+    PFN_dev resetmem;
+    PFN_u64 reasons;
 } nv;
 
 static HMODULE lib;
@@ -67,6 +73,7 @@ static unsigned int orig_plimit, now_plimit;
 static int plimit_written;
 static int vf_on;                       /* the curve is offset: no clock above the card's own highest */
 static int vf_orig;
+static int mem_on;                      /* the memory's clock is limited */
 static CRITICAL_SECTION cs;
 
 static int s_mhz = -1, s_load = -1, s_mw = -1, s_temp = -1;
@@ -78,12 +85,12 @@ static void lk(void) { ph_lock(&cs); }
 static void ulk(void) { LeaveCriticalSection(&cs); }
 
 /* NVML has no way to ask for a clock lock, so a run that is ended leaves word of its own */
-typedef struct { uint32_t locked, plimit, now; int32_t vf_set, vf; } saved;
+typedef struct { uint32_t locked, plimit, now; int32_t vf_set, vf, mem; } saved;
 
 static void journal(void)
 {
-    saved j = { (uint32_t)locked, plimit_written ? orig_plimit : 0, now_plimit, vf_on, vf_orig };
-    jr_put(JR_BOOT, L"Nvidia", &j, locked || plimit_written || vf_on ? sizeof j : 0);
+    saved j = { (uint32_t)locked, plimit_written ? orig_plimit : 0, now_plimit, vf_on, vf_orig, mem_on };
+    jr_put(JR_BOOT, L"Nvidia", &j, locked || plimit_written || vf_on || mem_on ? sizeof j : 0);
 }
 
 static int apply_lock(void)
@@ -250,7 +257,19 @@ static int uv_apply(ph_uv *u, int v)
     return r;
 }
 
-static ph_uv uv = { .key = "nvidia.uv", .label = L"GPU undervolt", .unit = L"MHz", .step = 15, .put = uv_apply, .page = PG_GPU, .order = 209 };
+/* a reset of the driver takes the offset with it */
+static int uv_gone(ph_uv *u)
+{
+    nvmlClockOffset_v1_t o = { nvmlClockOffset_v1, NVML_CLOCK_GRAPHICS, 0, 0, 0, 0 };
+    int v = 0;
+    if (!inited) return -1;
+    nvmlReturn_t r = nv.setoffs ? nv.getoffs(dev, &o) : nv.getvf(dev, &v);
+    if (r == NVML_ERROR_GPU_IS_LOST || r == NVML_ERROR_RESET_REQUIRED) return 1;
+    return r != NVML_SUCCESS ? -1 : (nv.setoffs ? o.offset : v) == u->orig;
+}
+
+static ph_uv uv = { .key = "nvidia.uv", .label = L"GPU undervolt", .unit = L"MHz", .step = 15, .stage = 30, .put = uv_apply, .gone = uv_gone,
+                    .page = PG_GPU, .order = 209, .load = UL_GPU, .vendor = 0x10DE };
 
 static void uv_find(void)
 {
@@ -260,6 +279,62 @@ static void uv_find(void)
     uv.deepest = (hi < 210 ? hi : 210) / 15 * 15;
     if (vf_orig < 0 || vf_orig >= uv.deepest) return;   /* the user's own tuning in another program */
     uv_register(&uv);
+}
+
+/* ---------- the memory's clock ----------
+   Only to the values the card lists. The lowest one stays allowed, so that it still idles.
+   Whether a card takes it is known once it is tried: the row goes if it does not. */
+
+#define MAX_MEM 8
+static unsigned int mem_mhz[MAX_MEM], mem_lo;
+static wchar_t mem_txt[MAX_MEM][16];
+static const wchar_t *mem_ch[MAX_MEM + 1];
+static int n_mem;
+
+static int set_mem(ph_ctl *c, int32_t v)
+{
+    if (!inited || v < 0 || v >= n_mem) return -1;
+    lk();
+    int was = mem_on;
+    mem_on = 1;
+    if (!was) journal();
+    nvmlReturn_t r = nv.setmem(dev, mem_lo, mem_mhz[v]);
+    if (r != NVML_SUCCESS) {
+        mem_on = was;
+        if (!was) journal();
+        if (r == NVML_ERROR_NOT_SUPPORTED) c->flags |= CF_HIDDEN;
+    }
+    ulk();
+    return r != NVML_SUCCESS;
+}
+
+static void mem_back(void)
+{
+    if (!mem_on || nv.resetmem(dev) != NVML_SUCCESS) return;
+    mem_on = 0;
+    journal();
+}
+
+/* the row's own limit holds again after the test */
+static int mclk_max(ph_clk *d, int mhz)
+{
+    int r;
+    if (!inited) return -1;
+    lk();
+    if (!mem_on) { mem_on = 1; journal(); }
+    r = nv.setmem(dev, mem_lo, (unsigned)mhz) != NVML_SUCCESS;
+    ulk();
+    return r;
+}
+static int mclk_reset(ph_clk *d) { lk(); mem_back(); ulk(); return mem_on; }
+static ph_clk mem_clk = { .name = L"NVIDIA memory", .step_mhz = 1, .set_max = mclk_max, .reset = mclk_reset, .list = mem_mhz, .vendor = 0x10DE };
+
+static void release_mem(ph_ctl *c)
+{
+    lk();
+    mem_back();
+    ulk();
+    if (mem_on) c->flags |= CF_KEPT;
 }
 
 #define NVF (CF_OPTIONAL | CF_PROFILE)
@@ -284,9 +359,11 @@ static ph_ctl ctls[] = {
     { .key = "nvidia.power", .label = L"GPU power limit", .type = CT_SLIDER, .page = PG_GPU,
       .flags = NVF, .step = 1000, .unit = L"W", .get = get_plimit, .set = set_plimit, .release = release,
       .fmt = fmt_watts_mw, .order = 208 },
+    { .key = "nvidia.memclk", .label = L"Max memory clock", .type = CT_CHOICE, .page = PG_GPU, .flags = NVF, .choices = mem_ch,
+      .set = set_mem, .release = release_mem, .order = 208 },
 };
 
-enum { C_HDR, C_NAME, C_MHZ, C_LOAD, C_PWR, C_TEMP, C_MAX, C_MIN, C_PLIM };
+enum { C_HDR, C_NAME, C_MHZ, C_LOAD, C_PWR, C_TEMP, C_MAX, C_MIN, C_PLIM, C_MEM };
 
 static int clk_set_max(ph_clk *d, int mhz)
 {
@@ -340,8 +417,17 @@ static int clk_util(ph_clk *d, int *pct)
     return 0;
 }
 
+/* a load that the power limit or the cooler slows down says nothing about where the clock ends */
+static int clk_held(ph_clk *d)
+{
+    unsigned long long r;
+    if (!nv.reasons || nv.reasons(dev, &r) != NVML_SUCCESS) return -1;
+    return (r & (NR_SW_POWER | NR_HW_POWER) ? HB_POWER : 0) |
+           (r & (NR_SW_HEAT | NR_HW_HEAT) || (r & (NR_HW_SLOWDOWN | NR_HW_POWER)) == NR_HW_SLOWDOWN ? HB_HEAT : 0);
+}
+
 static ph_clk clk = {
-    L"NVIDIA GPU", 0, 0, 15, 0, clk_set_max, clk_set_min, clk_reset, clk_cur, clk_util, NULL, 30, .vendor = 0x10DE
+    L"NVIDIA GPU", 0, 0, 15, 0, clk_set_max, clk_set_min, clk_reset, clk_cur, clk_util, NULL, 30, .vendor = 0x10DE, .held = clk_held
 };
 
 static HMODULE load_nvml(void)
@@ -392,6 +478,26 @@ static void find_min_clock(void)
     if (lo >= 100 && (int)lo < hw_max) hw_min = (int)lo;
 }
 
+/* from the highest down; more than the row can list: the lowest are left out */
+static void find_mem(void)
+{
+    unsigned int mem[64], n = PH_ARRAY(mem);
+    n_mem = 0;
+    if (!nv.setmem || !nv.resetmem || !nv.memclks || nv.memclks(dev, &n, mem) != NVML_SUCCESS) return;
+    if (n > PH_ARRAY(mem)) n = PH_ARRAY(mem);
+    mem_lo = 0;
+    for (unsigned int i = 0; i < n; i++) if (mem[i] && (!mem_lo || mem[i] < mem_lo)) mem_lo = mem[i];
+    for (unsigned int last = ~0u; n_mem < MAX_MEM; ) {
+        unsigned int top = 0;
+        for (unsigned int i = 0; i < n; i++) if (mem[i] < last && mem[i] > top) top = mem[i];
+        if (!top) break;
+        mem_mhz[n_mem] = last = top;
+        ph_swprintf(mem_txt[n_mem], PH_ARRAY(mem_txt[0]), L"%u MHz", top);
+        mem_ch[n_mem] = mem_txt[n_mem];
+        n_mem++;
+    }
+}
+
 static int nv_init(void)
 {
     if (!lib) return 0;
@@ -419,6 +525,10 @@ static int nv_init(void)
     SYM(getvf, "nvmlDeviceGetGpcClkVfOffset");
     SYM(vfrange, "nvmlDeviceGetGpcClkMinMaxVfOffset");
     SYM(setvf, "nvmlDeviceSetGpcClkVfOffset");
+    SYM(setmem, "nvmlDeviceSetMemoryLockedClocks");
+    SYM(resetmem, "nvmlDeviceResetMemoryLockedClocks");
+    SYM(reasons, "nvmlDeviceGetCurrentClocksEventReasons");
+    if (!nv.reasons) SYM(reasons, "nvmlDeviceGetCurrentClocksThrottleReasons");
     if (!nv.init || !nv.count || !nv.handle || !nv.clock || !nv.util || nv.init() != NVML_SUCCESS) {
         unload();
         return 0;
@@ -443,6 +553,7 @@ static int nv_init(void)
         int v, lo, hi;
         if (j.vf_set && !vf_get(&v, &lo, &hi)) vf_set(j.vf);
         if (j.locked && nv.resetlock) nv.resetlock(dev);
+        if (j.mem && nv.resetmem) nv.resetmem(dev);
         if (j.plimit && nv.plimit && nv.setplimit && nv.plimit(dev, &pcur) == NVML_SUCCESS && pcur == j.now)
             nv.setplimit(dev, j.plimit);
         ph_log("nvidia: released what an unclean exit left");
@@ -483,6 +594,15 @@ static int nv_init(void)
         ctls[C_PLIM].flags |= CF_HIDDEN;
     }
 
+    find_mem();
+    if (n_mem < 2) ctls[C_MEM].flags |= CF_HIDDEN;
+    else {
+        mem_clk.min_mhz = (int)mem_mhz[n_mem - 1];
+        mem_clk.max_mhz = (int)mem_mhz[0];
+        mem_clk.nlist = n_mem;
+        ph_register_mem_clk(&mem_clk);
+    }
+
     unsigned int v;
     if (!nv.power || nv.power(dev, &v) != NVML_SUCCESS) ctls[C_PWR].flags |= CF_HIDDEN;
     else ph_set_power_reader(PWR_GPU, read_power);
@@ -501,6 +621,7 @@ static void nv_shutdown(void)
     lk();
     user_min = user_max = clk_min = clk_max = 0;
     apply_lock();
+    mem_back();
     plimit_back();
     ulk();
     unload();
@@ -522,6 +643,7 @@ static void nv_resume(void)
 static void nv_tick(void)
 {
     if (!inited) return;
+    uv_check();
     lk();
     int changed = 0;
     if (user_max && !ctls[C_MAX].active) { user_max = 0; changed = 1; }

@@ -96,6 +96,7 @@ struct ph_ctl {
 };
 
 /* ---------- clock domains used by AutoTDP ---------- */
+enum { HB_POWER = 1, HB_HEAT = 2 };
 typedef struct ph_clk {
     const wchar_t *name;
     int  min_mhz, max_mhz, step_mhz;
@@ -113,6 +114,9 @@ typedef struct ph_clk {
     uint16_t vendor;                              /* a GPU's PCI vendor, 0 = not known: whose adapter Test clocks loads */
     uint8_t igpu;                                 /* it is the integrated one */
     void (*refused)(struct ph_clk *d);            /* optional: the hardware takes the value but does not follow it */
+    const unsigned int *list;                     /* optional: the only clocks it takes, the highest first */
+    int  nlist;
+    int  (*held)(struct ph_clk *d);               /* optional: what slows it down now, HB_*; -1 = not known */
 } ph_clk;
 
 /* ---------- backends (plugins) ---------- */
@@ -147,6 +151,9 @@ void     ph_apply_all(int reapply_only);
 /* the uncore, ring and memory controller: lowered like the cores and EPP, one trial at a time */
 void     ph_register_unc_clk(ph_clk *d);
 ph_clk  *ph_unc_clk(void);
+/* a graphics card's memory: Test clocks measures it, nothing else moves it by itself */
+void     ph_register_mem_clk(ph_clk *d);
+ph_clk  *ph_mem_clk(void);
 /* the integrated GPU's clock (MHz) and load (%), -1 where the driver does not say */
 void     ph_set_igpu_reader(int (*fn)(int *mhz, int *pct));
 int      ph_igpu_read(int *mhz, int *pct);
@@ -190,21 +197,29 @@ int  ph_take(HANDLE mutex);                    /* 0 = go on; ReleaseMutex afterw
    there after a restart that was no clean one, every undervolt waits until the user allows it
    again. A backend fills key, label, put, orig and deepest and calls uv_register. */
 typedef struct ph_uv ph_uv;
+enum { UL_CPU, UL_GPU, UL_MEM };    /* what the undervolt test loads for it */
 struct ph_uv {
     const char    *key;
     const wchar_t *label;
     const wchar_t *unit;            /* L"mV", or NULL for a bare count */
     int   deepest;                  /* the far end: -150 mV, -30 counts, or +150 MHz at the same voltage */
     int   step;
+    int   stage;                    /* the most that one change in the menu goes deeper */
     int   orig;                     /* what the firmware had set, 0 = nothing */
     int  (*put)(ph_uv *u, int v);   /* write v (orig = as it was); 0 ok, 1 locked for good, -1 failed */
+    int  (*gone)(ph_uv *u);         /* optional: 1 = the hardware no longer holds it, though nobody changed it */
     int   arg, page, order, flags;  /* more CF_* */
     const wchar_t *desc;            /* optional: asked before the first use instead of the plain question */
     const wchar_t *sub;             /* optional: the second line */
+    const wchar_t *zero;            /* optional: what 0 is called instead of "None" */
+    uint8_t  load, igpu, core;      /* UL_*; whose GPU; a single core's: its number from 1 */
+    uint16_t vendor;
     /* undervolt.c */
     int     now;                    /* in force */
+    int     bad, why, down, slept;  /* the value the graphics driver or a test failed with; Windows went down with; sleep may have dropped it */
     ph_ctl  row;
 };
+enum { UB_DRIVER = 1, UB_TEST };
 void uv_register(ph_uv *u);
 void uv_start(void);                /* before the backends: did Windows go down with one in force? */
 int  uv_count(void);
@@ -213,7 +228,23 @@ int  uv_put(ph_uv *u, int v);       /* the marker comes first */
 int  uv_waiting(void);              /* Windows went down: nothing is applied until uv_allow */
 void uv_allow(void);
 int  uv_any(void);
-void uv_register_ctls(void);        /* after the backends: the row that asks whether to go on */
+void uv_register_ctls(void);        /* after the backends: the rows that ask whether to go on */
+enum { UVA_NO, UVA_TRY, UVA_ASK };
+int  uv_ask(const ph_ctl *c, int32_t *v);   /* the menu wants v, which is cut to one stage. TRY: goes back by itself unless kept; ASK: a question before that */
+void uv_ask_yes(const ph_ctl *c);
+int  uv_is(const ph_ctl *c);
+void uv_forget(void);               /* after "Revert everything": every question is asked again */
+void uv_check(void);                /* has a graphics driver lost one? */
+void uv_slept(void);                /* sleep: a value that is gone now is no sign of a crash */
+void uv_fail(ph_uv *u, int why);    /* off until the user allows it */
+void uv_hold(int on);               /* all of them off for a test, and back */
+int  uv_pick(const ph_uv *u, int good);     /* clear of the deepest value that held */
+void uv_text(const ph_uv *u, int v, wchar_t *b, int n);
+/* a test of undervolts leaves word, on disk, of what it tries */
+typedef struct { char key[24]; int32_t find, v, mhz, good; } uv_trying;
+void uv_note_try(const uv_trying *t);       /* NULL = over */
+int  uv_take(void);                 /* use what uv_offer keeps */
+void uv_offer(const ph_uv *u, int v, int good, int bad, int mhz);   /* v 0 = none */
 
 /* ---------- low level hardware access (hw/drv.c) ---------- */
 typedef struct ph_drv {
@@ -377,16 +408,22 @@ int  autotdp_live(const ph_ctl *c, int32_t *out); /* the value it holds it at: 1
 
 /* ---------- Test clocks (testclk.c, loads.c) ---------- */
 int  testclk_running(void);                      /* it has the clocks: nothing else may move them */
+int  testclk_ceil_ok(int gpu, int mhz);         /* 0: it found this ceiling under a lower TDP, or on another GPU */
 int  testclk_open(void);                         /* its window is there */
 void testclk_nav(int action);                    /* IN_* from a gamepad */
 void testclk_abort(int sleep);                   /* stop now; the clocks are back when it returns. Main thread. */
 void testclk_crash(void);
 void testclk_register_ctls(void);
-enum { LD_CORE, LD_CORES, LD_COPY, LD_WALK, LD_GPU };   /* one core, all, memory copies, single reads, the GPU */
+/* one core, all, memory copies, single reads, the GPU; from LD_VCORE on every result is checked:
+   one core (its number in place of the vendor), all, memory, the GPU. LD_GCOPY: copies in the GPU's memory */
+enum { LD_CORE, LD_CORES, LD_COPY, LD_WALK, LD_GPU, LD_VCORE, LD_VCORES, LD_VMEM, LD_VGPU, LD_GCOPY };
 int    ld_begin(int kind, int vendor, int igpu); /* 0 = it runs */
 double ld_done(void);                            /* work done so far; LD_COPY in bytes, LD_WALK in reads */
 void   ld_end(void);
 void   ld_abandon(void);
+int    ld_errors(void);                          /* wrong results since ld_begin; a lost graphics driver counts */
+void   ld_forget(void);                          /* the results that later ones are compared with */
+double ld_others(void);                          /* processors kept busy by other programs since the last call, -1 = not known */
 int    ld_ram_speed(void);                       /* MT/s, 0 = not told */
 
 /* ---------- session log for testers (sessionlog.c) ---------- */
