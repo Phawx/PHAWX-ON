@@ -14,16 +14,12 @@ static int advanced;
 static int autostart_state = -1;
 static HICON tray_icon;
 static volatile LONG cleaned, hw_restored;
-static int menu_taken;                      /* another app holds Ctrl+Alt+P */
 
 #define ID_OPEN   1
 #define ID_AUTO   2
 #define ID_START  3
 #define ID_EXIT   4
 #define ID_SAVEP  5
-#define HK_MENU   1
-#define HK_TDP_UP 2         /* ... HK_GPU_DN: the step hotkeys, in step_keys order */
-#define HK_GPU_DN 5
 
 enum { TM_SAVE = 10, TM_PROFILE = 11, TM_TRAY = 12, TM_CHECK = 14 };   /* 13 is TM_FANS */
 #define WM_PH_DIRTY (WM_APP + 20)
@@ -59,6 +55,15 @@ void app_tray_update(void)
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
+/* through its row: on battery it becomes the battery's value, like a change in the menu */
+void app_auto_toggle(void)
+{
+    ph_ctl *c = ph_ctl_find("auto.on");
+    if (!c || cfg_dc_edit(c, cfg_dc_in(), !autotdp_running())) return;
+    cfg_mark_dirty();
+    ui_refresh();
+}
+
 static void tray_menu(int x, int y)
 {
     HMENU m = CreatePopupMenu();
@@ -74,7 +79,7 @@ static void tray_menu(int x, int y)
     PostMessageW(g_main, WM_NULL, 0, 0);
     switch (id) {
     case ID_OPEN: ui_show(1); break;
-    case ID_AUTO: if (autotdp_running()) autotdp_stop(); else autotdp_start(); app_tray_update(); ui_refresh(); break;
+    case ID_AUTO: app_auto_toggle(); app_tray_update(); break;
     case ID_START: app_autostart_set(!app_autostart_get()); break;
     case ID_EXIT: app_quit(); break;
     }
@@ -152,10 +157,20 @@ static void apply_all(void)
 
 /* ---------- per-game profiles ---------- */
 
+#define NRECENT 8
+static wchar_t recent[NRECENT][64];     /* programs that were in front, the last one first */
+
+static void recent_add(const wchar_t *exe)
+{
+    int k = 0;
+    while (k < NRECENT - 1 && lstrcmpiW(recent[k], exe)) k++;
+    for (; k > 0; k--) lstrcpyW(recent[k], recent[k - 1]);
+    lstrcpynW(recent[0], exe, PH_ARRAY(recent[0]));
+}
+
 static HANDLE game_proc, game_wait;     /* the game cur_profile belongs to */
 static DWORD game_pid;
 
-int app_menu_key(void) { return !menu_taken; }
 const wchar_t *app_profile(void) { return cur_profile; }
 
 static void profile_name(const wchar_t *exe)
@@ -206,7 +221,7 @@ static void profile_switch(const wchar_t *exe)
     cfg_dc_use(!g_plat.on_ac);
     for (int i = 0; was && i < n; i++) {
         ph_ctl *c = ph_ctl_at(i);
-        if (was[i] && !c->active && !autotdp_owns(c)) ph_ctl_reset(c);
+        if (was[i] && !c->active && !c->lent && !autotdp_owns(c)) ph_ctl_reset(c);
     }
     ph_free(was);
     profile_name(exe);
@@ -222,6 +237,7 @@ static void profile_check(void)
     wchar_t exe[64];
     DWORD pid;
     int fg = ph_fg_app(&pid, exe, PH_ARRAY(exe));
+    if (fg == FG_APP) recent_add(exe);
     if (fg == FG_NONE || testclk_running()) return;
     /* the mode on trial belongs to the settings it was chosen in; the answer takes 15 s at most */
     if (ui_mode_trial()) { SetTimer(g_main, TM_PROFILE, 1500, NULL); return; }
@@ -248,6 +264,19 @@ static void CALLBACK fg_proc(HWINEVENTHOOK h, DWORD ev, HWND w, LONG o, LONG c, 
     SetTimer(g_main, TM_PROFILE, 1500, NULL);
 }
 
+static void profile_saved(const wchar_t *exe)
+{
+    /* saving a profile only makes sense with switching on, so turn it on rather than
+       leave the user stuck in a profile that never switches back */
+    int turned_on = 0;
+    ph_ctl *p = ph_ctl_find("app.profiles");
+    if (!profiles_on && p && ph_ctl_apply(p, 1) == 0) { turned_on = 1; cfg_mark_dirty(); }
+    wchar_t m[128];
+    ph_swprintf(m, 128, turned_on ? L"Profiles are on, saved for %s" : L"Saved profile for %s", exe);
+    ui_toast(m);
+    profiles_list();
+}
+
 static int act_save_profile(ph_ctl *c, int32_t v)
 {
     (void)c; (void)v;
@@ -265,14 +294,7 @@ static int act_save_profile(ph_ctl *c, int32_t v)
     if (!cur_profile[0]) cfg_front_saved();
     profile_name(exe);
     game_track(pid);
-    /* saving a profile only makes sense with switching on, so turn it on rather than
-       leave the user stuck in a profile that never switches back */
-    int turned_on = 0;
-    ph_ctl *p = ph_ctl_find("app.profiles");
-    if (!profiles_on && p && ph_ctl_apply(p, 1) == 0) { turned_on = 1; cfg_mark_dirty(); }
-    wchar_t m[128];
-    ph_swprintf(m, 128, turned_on ? L"Profiles are on, saved for %s" : L"Saved profile for %s", exe);
-    ui_toast(m);
+    profile_saved(exe);
     return 0;
 }
 
@@ -284,9 +306,141 @@ static int act_del_profile(ph_ctl *c, int32_t v)
     cfg_del_profile(cur_profile);
     profile_switch(NULL);
     profile_check();        /* the game may still be in front */
+    profiles_list();
     ui_toast(L"Profile deleted");
     return 0;
 }
+
+/* ---------- the profiles of programs that are not in front ----------
+   Two lists on the Settings page: the saved ones, and the programs seen since Phawx ON
+   started, with a file dialog for any other. Read anew when the page opens. */
+
+static wchar_t *saved_buf;
+static const wchar_t **saved_ch;        /* never NULL once the page was open */
+static int saved_at, new_at;
+static wchar_t new_nm[NRECENT][64];    /* a copy: recent[] goes on while the page is open */
+static const wchar_t *new_ch[NRECENT + 2];
+static const wchar_t other_file[] = L"Pick a file";
+enum { PF_HDR, PF_SAVED, PF_DEL, PF_NEW, PF_MAKE, PF_N };
+static ph_ctl pf[PF_N];
+
+static void del_text(void)
+{
+    static wchar_t ask[160];
+    ph_swprintf(ask, PH_ARRAY(ask), L"Delete the profile of %s, its battery values too?", saved_ch ? saved_ch[saved_at] : L"");
+    pf[PF_DEL].desc = ask;
+}
+
+void profiles_list(void)
+{
+    int n, k = 0, m = 0;
+    wchar_t keep[64] = L"", want[64] = L"";
+    wchar_t *b = cfg_profiles(&n);
+    const wchar_t **ch = b ? ph_alloc(((size_t)n + 2) * sizeof *ch) : NULL;
+    if (!ch) { ph_free(b); return; }
+    if (saved_ch && saved_ch[saved_at]) lstrcpynW(keep, saved_ch[saved_at], PH_ARRAY(keep));
+    if (new_ch[new_at]) lstrcpynW(want, new_ch[new_at], PH_ARRAY(want));
+    saved_at = 0;
+    for (const wchar_t *s = b; *s; s += lstrlenW(s) + 1) {
+        if (!lstrcmpiW(s, keep)) saved_at = k;
+        ch[k++] = s;
+    }
+    if (!k) ch[k++] = L"None";
+    ph_free((void *)saved_ch);
+    ph_free(saved_buf);
+    saved_ch = ch;
+    saved_buf = b;
+    pf[PF_SAVED].choices = ch;
+    pf[PF_SAVED].max = k - 1;
+    pf[PF_SAVED].flags = (uint16_t)(n ? pf[PF_SAVED].flags & ~CF_HIDDEN : pf[PF_SAVED].flags | CF_HIDDEN);
+    pf[PF_DEL].flags = (uint16_t)(n ? pf[PF_DEL].flags & ~CF_HIDDEN : pf[PF_DEL].flags | CF_HIDDEN);
+    del_text();
+    new_at = 0;
+    for (int i = 0; i < NRECENT; i++) {
+        if (!recent[i][0] || cfg_has_profile(recent[i])) continue;
+        if (!lstrcmpiW(recent[i], want)) new_at = m;
+        lstrcpyW(new_nm[m], recent[i]);
+        new_ch[m] = new_nm[m];
+        m++;
+    }
+    new_ch[m++] = other_file;
+    new_ch[m] = NULL;
+    pf[PF_NEW].max = m - 1;
+    ui_refresh();
+}
+
+static int get_at(ph_ctl *c, int32_t *o) { *o = *(int *)c->ctx; return 0; }
+static int set_at(ph_ctl *c, int32_t v) { *(int *)c->ctx = v; if (saved_ch) del_text(); return 0; }
+
+static int act_del_saved(ph_ctl *c, int32_t v)
+{
+    if (!saved_buf || !saved_buf[0]) return -1;
+    const wchar_t *exe = saved_ch[saved_at];
+    if (!lstrcmpiW(exe, cur_profile)) return act_del_profile(c, v);
+    cfg_del_profile(exe);
+    fps_profile_saved();
+    profiles_list();
+    ui_toast(L"Profile deleted");
+    return 0;
+}
+
+/* A profile with the settings in force now, for a program that is not in front: the settings
+   themselves stay as they are, except the ones that were made for that program. */
+static void profile_for(const wchar_t *exe)
+{
+    wchar_t m[128];
+    if (cfg_has_profile(exe)) {
+        ph_swprintf(m, PH_ARRAY(m), L"%s has a profile already", exe);
+        ui_toast(m);
+        return;
+    }
+    if (cur_profile[0]) { app_save(); cfg_save_profile(exe); }
+    else {
+        cfg_front(exe);
+        cfg_save_profile(exe);
+        cfg_front_saved();
+        profile_switch(NULL);
+        SetTimer(g_main, TM_PROFILE, 200, NULL);        /* and what is in front counts again */
+    }
+    fps_profile_saved();
+    profile_saved(exe);
+}
+
+static int act_make_profile(ph_ctl *c, int32_t v)
+{
+    (void)c; (void)v;
+    wchar_t exe[64];
+    if (!new_ch[new_at] || new_ch[new_at] == other_file) {
+        ph_pick_file(PICK_PROFILE, L"The game's program file", L"*.exe");
+        return 0;
+    }
+    lstrcpynW(exe, new_ch[new_at], PH_ARRAY(exe));
+    profile_for(exe);
+    return 0;
+}
+
+/* the answer of a file dialog, on the main thread */
+static void picked(int what, const wchar_t *path)
+{
+    wchar_t exe[64];
+    const wchar_t *s = path + lstrlenW(path);
+    if (what >= PICK_PROGRAM) { hotkeys_picked(what - PICK_PROGRAM, path); return; }
+    while (s > path && s[-1] != L'\\') s--;
+    lstrcpynW(exe, s, PH_ARRAY(exe));           /* cut like the name of a program in front */
+    profile_for(exe);
+}
+
+static ph_ctl pf[PF_N] = {
+    [PF_HDR] = { .label = L"Profiles of other programs", .type = CT_HEADER, .page = PG_SETTINGS, .order = 14 },
+    [PF_SAVED] = { .key = "app.savedprof", .label = L"Saved profiles", .type = CT_CHOICE, .page = PG_SETTINGS, .order = 14,
+                   .flags = CF_NOSAVE | CF_NOPIN | CF_HIDDEN, .acts = 1, .get = get_at, .set = set_at, .ctx = &saved_at },
+    [PF_DEL] = { .key = "app.delsaved", .label = L"Delete this profile", .type = CT_ACTION, .page = PG_SETTINGS, .order = 14,
+                 .flags = CF_NOSAVE | CF_NOPIN | CF_CONFIRM | CF_HIDDEN, .set = act_del_saved },
+    [PF_NEW] = { .key = "app.newprof", .label = L"New profile for", .type = CT_CHOICE, .page = PG_SETTINGS, .order = 14,
+                 .flags = CF_NOSAVE | CF_NOPIN, .choices = new_ch, .acts = 1, .get = get_at, .set = set_at, .ctx = &new_at },
+    [PF_MAKE] = { .key = "app.makeprof", .label = L"Save the settings now as its profile", .type = CT_ACTION, .page = PG_SETTINGS, .order = 14,
+                  .flags = CF_NOSAVE | CF_NOPIN, .set = act_make_profile },
+};
 
 static void fmt_profile(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 {
@@ -296,33 +450,14 @@ static void fmt_profile(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 
 static int set_profiles(ph_ctl *c, int32_t v)
 {
+    /* the game in front does not come to the front again */
+    if (v && !profiles_on && g_main) SetTimer(g_main, TM_PROFILE, 200, NULL);
     profiles_on = v;
     if (!v && cur_profile[0]) { c->val = 0; app_save(); profile_switch(NULL); game_track(0); profile_check(); }
     return 0;
 }
 
-/* ---------- TDP and GPU clock step hotkeys ---------- */
-
-static const struct { UINT mod, vk; } step_keys[] = {
-    { MOD_CONTROL | MOD_ALT, VK_UP }, { MOD_CONTROL | MOD_ALT, VK_DOWN },
-    { MOD_CONTROL | MOD_ALT | MOD_SHIFT, VK_UP }, { MOD_CONTROL | MOD_ALT | MOD_SHIFT, VK_DOWN },
-};
-static int step_on = -1, step_taken;
-
-static void stepkeys_register(int on)
-{
-    on = on != 0;
-    if (!g_main || on == step_on) return;
-    step_on = on;
-    step_taken = 0;
-    for (int i = 0; i < PH_ARRAY(step_keys); i++) {
-        UnregisterHotKey(g_main, HK_TDP_UP + i);
-        if (on && !RegisterHotKey(g_main, HK_TDP_UP + i, step_keys[i].mod | MOD_NOREPEAT, step_keys[i].vk)) {
-            ph_log("hotkey %d is taken (%lu)", i, GetLastError());
-            step_taken++;
-        }
-    }
-}
+/* ---------- TDP and GPU clock steps (hotkeys.c has the keys) ---------- */
 
 /* a CPU Phawx ON can set the TDP of, but the driver is not there (it is looked for
    at start only) */
@@ -335,58 +470,57 @@ static int tdp_needs_driver(void)
 static int act_need_driver(ph_ctl *c, int32_t v) { (void)c; (void)v; ui_show_page(PG_PLUGINS); return 0; }
 
 /* one control step, applied to the value in force, shown in a toast */
-static void step_hotkey(int id)
+int app_step(int gpu, int dir)
 {
-    int gpu = id >= HK_TDP_UP + 2, dir = (id - HK_TDP_UP) % 2 ? -1 : 1;
     ph_ctl *c = gpu ? ph_ctl_find("auto.gpumax") : ph_tdp_ctl();
     if (!c || (c->flags & CF_HIDDEN) || !c->set) {
-        ui_toast(gpu ? L"No GPU clock control on this device" : tdp_needs_driver() ? L"TDP needs PawnIO: see Plugins" :
+        const ph_clk *g = ph_gpu_clk_at(0);     /* one that the user has not allowed yet */
+        ui_toast(gpu ? g && g->off ? L"Turn on iGPU clock control (GPU page) first" : L"No GPU clock control on this device" : tdp_needs_driver() ? L"TDP needs PawnIO: see Plugins" :
                  L"No TDP control on this device");
-        return;
+        return -1;
     }
     if (autotdp_owns(c)) {
         ui_toast(gpu ? L"AutoTDP is managing the GPU clock" : L"AutoTDP is managing the TDP");
-        return;
+        return -1;
     }
-    int32_t cur = c->val, lo = c->min, hi = c->max;
+    int set = ui_set();
+    int32_t cur, lo = c->min, hi = c->max;
+    int on = cfg_dc_get(c, set, &cur), was = cur;
     if (gpu) {
         /* 0 is "no cap": the domain's full speed */
         ph_clk *d = ph_gpu_clk();
         if (d && d->min_mhz > lo) lo = d->min_mhz;
-        if (!c->active || cur <= 0) cur = hi;
-    } else if (!c->active) {
+        if (!on || cur <= 0) cur = hi;
+    } else if (!on) {
         int32_t hv;
-        cur = c->get && c->get(c, &hv) == 0 ? hv : c->def;
+        cur = c->get && (!c->dc || set == cfg_dc_in()) && c->get(c, &hv) == 0 ? hv : c->def;
     }
     int32_t v = ph_ctl_step(c, cur, dir, lo, hi);
     wchar_t b[48], m[96];
     int ask = cfg_ask(c, v);        /* the question is asked in the menu, not over a running game */
     if (ask) v = cur;
-    else if (!c->active || v != c->val) {
-        if (ph_ctl_apply(c, v)) {
+    else if (!on || v != was) {
+        if (cfg_dc_edit(c, set, v)) {
             ph_swprintf(m, PH_ARRAY(m), L"Could not apply %s", c->label ? c->label : L"setting");
             ui_toast(m);
-            return;
+            return -1;
         }
         cfg_mark_dirty();
         ui_refresh();
     }
     if (c->fmt) c->fmt(c, v, b, PH_ARRAY(b));
     else ph_swprintf(b, PH_ARRAY(b), L"%d", (int)v);
-    ph_swprintf(m, PH_ARRAY(m), L"%s: %s%s", c->label ? c->label : L"", b,
+    ph_swprintf(m, PH_ARRAY(m), L"%s: %s%s%s", c->label ? c->label : L"", b, set == cfg_dc_in() ? L"" : set ? L" on battery" : L" plugged in",
                 ask ? L". Go higher in the menu first" :
                 v >= hi && dir > 0 ? L" (highest)" : v <= lo && dir < 0 ? L" (lowest)" : L"");
     ui_toast(m);
+    return ask ? -1 : 0;
 }
 
-static int set_stepkeys(ph_ctl *c, int32_t v) { (void)c; stepkeys_register(v); return 0; }
+static int set_stepkeys(ph_ctl *c, int32_t v) { (void)c; hotkeys_steps(v); return 0; }
 static int sub_stepkeys(const ph_ctl *c, wchar_t *b, int n)
 {
-    if (step_on > 0 && step_taken) {
-        lstrcpynW(b, L"Some of these keys are taken by another app", n);
-        return TONE_BAD;
-    }
-    lstrcpynW(b, L"Ctrl+Alt+Up/Down: TDP, with Shift: GPU", n);
+    lstrcpynW(b, c->val ? L"Their keys are under Hotkeys below" : L"Ctrl+Alt+Up/Down: TDP, with Shift: GPU", n);
     return TONE_DIM;
 }
 
@@ -415,13 +549,15 @@ static int act_secure(ph_ctl *c, int32_t v)
     if (ph_exe_secure()) { ui_toast(L"Failed. Delete the folder, extract the zip again"); return -1; }
     return app_restart();
 }
-static int act_combo(ph_ctl *c, int32_t v) { (void)c; (void)v; input_capture_combo(); ui_toast(L"Hold the new button combo..."); return 0; }
+static int act_combo(ph_ctl *c, int32_t v) { (void)c; (void)v; input_capture_combo(-1); ui_toast(L"Hold the new button combo..."); return 0; }
 static void rel_combo(ph_ctl *c) { (void)c; input_set_combo(0); }
 static int sub_combo(const ph_ctl *c, wchar_t *b, int n)
 {
     (void)c;
-    lstrcpynW(b, menu_taken ? L"Ctrl+Alt+P is already taken" : L"On a keyboard: Ctrl+Alt+P", n);
-    return menu_taken ? TONE_BAD : TONE_DIM;
+    const wchar_t *k = hotkeys_menu();
+    if (k) ph_swprintf(b, n, L"On a keyboard: %s", k);
+    else lstrcpynW(b, L"Its key is taken by another app: see Hotkeys", n);
+    return k ? TONE_DIM : TONE_BAD;
 }
 static int set_adv(ph_ctl *c, int32_t v) { (void)c; advanced = v; ui_refresh(); return 0; }
 static int set_uiscale(ph_ctl *c, int32_t v) { (void)c; ui_set_scale(v); return 0; }
@@ -492,7 +628,7 @@ static ph_ctl app_ctls[] = {
     { .key = "app.combo", .label = L"Open menu combo", .type = CT_ACTION, .page = PG_SETTINGS, .set = act_combo, .fmt = fmt_combo,
       .sub = sub_combo, .release = rel_combo, .flags = CF_NOSAVE | CF_OPTIONAL, .order = 1 },
     { .key = "app.autostart", .label = L"Start with Windows", .type = CT_TOGGLE, .page = PG_SETTINGS, .set = set_autostart, .get = get_autostart,
-      .sub = sub_autostart, .flags = CF_NOSAVE, .order = 2 },
+      .sub = sub_autostart, .flags = CF_NOSAVE, .acts = 1, .order = 2 },
     { .key = "app.advanced", .label = L"Show advanced options", .type = CT_TOGGLE, .page = PG_SETTINGS, .set = set_adv, .order = 3 },
     { .key = "app.stepkeys", .label = L"TDP and GPU hotkeys", .type = CT_TOGGLE, .page = PG_SETTINGS, .def = 1,
       .set = set_stepkeys, .sub = sub_stepkeys, .order = 7 },
@@ -561,8 +697,6 @@ static void app_cleanup(void)
         KillTimer(m, TM_TRAY);
         KillTimer(m, TM_FANS);
         KillTimer(m, TM_CHECK);
-        UnregisterHotKey(m, HK_MENU);
-        for (int i = HK_TDP_UP; i <= HK_GPU_DN; i++) UnregisterHotKey(m, i);
         hotkeys_stop();
     }
     if (fg_hook) { UnhookWinEvent(fg_hook); fg_hook = NULL; }
@@ -666,9 +800,13 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_PH_UPDATE: plugins_update((void *)w, (void *)l); return 0;
     case WM_HOTKEY:
         if (testclk_open()) return 0;
-        if (w == HK_MENU) ui_toggle();
-        else if (w >= HK_TDP_UP && w <= HK_GPU_DN) step_hotkey((int)w);
-        else if (w >= HK_USER) hotkeys_fire((int)w);
+        hotkeys_fire((int)w);
+        return 0;
+    case WM_PH_PAD: if (!testclk_open()) hotkeys_pad((int)w); return 0;
+    case WM_PH_PICKED:
+        if (!l) return 0;
+        if (!testclk_open()) picked((int)w, (const wchar_t *)l);
+        ph_free((void *)l);
         return 0;
     case WM_INPUT: input_on_rawinput(h, l); return DefWindowProcW(h, m, w, l);
     case WM_INPUT_DEVICE_CHANGE: input_on_devchange(); return 0;
@@ -723,6 +861,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
             ui_mode_revert();
             app_save();                 /* the old monitor's choices, under its own keys */
             display_use(cur_profile);
+            display_follow_again();
         }
         ui_refresh();
         return 0;
@@ -852,6 +991,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     autotdp_register_ctls();
     testclk_register_ctls();
     ph_register_ctls(app_ctls, PH_ARRAY(app_ctls));
+    ph_register_ctls(pf, PF_N);
     hotkeys_register_ctls();
     if (tdp_needs_driver()) ph_register_ctl(&need_driver);
     if (!ph_exe_safe() && ph_exe_fixable()) ph_register_ctl(&secure_row);
@@ -887,10 +1027,6 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     input_init(g_main);
     combo_sync();
     tray_add();
-    menu_taken = !RegisterHotKey(g_main, HK_MENU, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'P');
-    if (menu_taken) ph_log("hotkey Ctrl+Alt+P is taken (%lu)", GetLastError());
-    ph_ctl *sk = ph_ctl_find("app.stepkeys");
-    stepkeys_register(sk ? sk->val : 1);
     hotkeys_start();
     fg_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, NULL, fg_proc, 0, 0,
                               WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);

@@ -199,6 +199,25 @@ static void test_ask(void)
     tdp->ask = 0;
 }
 
+static void test_profile_list(void)
+{
+    int n = -1;
+    printf("the list of profiles\n");
+    cfg_clear("game:a.exe"); cfg_clear("game:B b.exe");
+    wchar_t *l = cfg_profiles(&n);
+    int before = n;
+    ph_free(l);
+    cfg_set_int("game:a.exe", "cpu.tdp", 9000); cfg_set_int("dc:game:a.exe", "cpu.tdp", 8000); cfg_set_int("game:B b.exe", "cpu.tdp", 9000);
+    l = cfg_profiles(&n);
+    int hit = 0;
+    for (wchar_t *s = l; *s; s += lstrlenW(s) + 1) hit += !lstrcmpW(s, L"a.exe") + 10 * !lstrcmpW(s, L"B b.exe");
+    CHECK(n == before + 2 && hit == 11);
+    ph_free(l);
+    cfg_del_profile(L"a.exe"); cfg_del_profile(L"B b.exe");
+    ph_free(cfg_profiles(&n));
+    CHECK(n == before && !cfg_get_int("dc:game:a.exe", "cpu.tdp", 0));
+}
+
 int main(void)
 {
     ph_register_ctls(t_ctls, PH_ARRAY(t_ctls));
@@ -208,6 +227,7 @@ int main(void)
     test_monitor();
     test_front();
     test_ask();
+    test_profile_list();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

@@ -13,6 +13,8 @@ static int fails, checks;
 /* what they need from the rest of Phawx ON */
 const wchar_t *cfg_dir(void) { return L"."; }
 void ui_toast(const wchar_t *m) { (void)m; }
+HWND g_main;
+void ui_show(int s) { (void)s; }
 
 static int safe(const char *sddl)
 {

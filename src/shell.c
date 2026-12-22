@@ -13,7 +13,7 @@
 /* Phawx ON runs elevated, and ShellExecute from here would start the browser (and
    whatever it downloads) elevated too. Ask the desktop's Explorer to run it instead,
    which gives the user's normal token (Raymond Chen's IShellDispatch2 method). */
-static int via_explorer(const wchar_t *target)
+static int via_explorer(const wchar_t *target, const wchar_t *folder)
 {
     IShellWindows *sw = NULL;
     IDispatch *disp = NULL, *bg = NULL, *app = NULL;
@@ -43,7 +43,7 @@ static int via_explorer(const wchar_t *target)
     file = SysAllocString(target);
     args.vt = dir.vt = op.vt = VT_BSTR;
     args.bstrVal = SysAllocString(L"");
-    dir.bstrVal = SysAllocString(L"");
+    dir.bstrVal = SysAllocString(folder);
     op.bstrVal = SysAllocString(L"open");
     show.vt = VT_I4;
     show.lVal = SW_SHOWNORMAL;
@@ -63,6 +63,8 @@ out:
     if (sw) IShellWindows_Release(sw);
     return ok;
 }
+
+static int on_thread(LPTHREAD_START_ROUTINE fn, const wchar_t *s);
 
 static int to_clipboard(const wchar_t *s)
 {
@@ -85,7 +87,7 @@ static DWORD WINAPI open_thread(LPVOID p)
 {
     wchar_t *target = p;
     HRESULT co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    if (!(SUCCEEDED(co) && via_explorer(target))) {
+    if (!(SUCCEEDED(co) && via_explorer(target, L""))) {
         /* No Explorer desktop (e.g. a custom handheld shell). Starting the browser
            from here would run it as administrator, so hand over the link instead. */
         ph_log("shell: no explorer desktop to open %ls", target);
@@ -100,15 +102,84 @@ static DWORD WINAPI open_thread(LPVOID p)
 
 int ph_open_url(const wchar_t *target)
 {
-    if (!target || !target[0]) return -1;
-    int n = lstrlenW(target) + 1;
-    wchar_t *copy = ph_alloc((size_t)n * sizeof(wchar_t));
+    return target && target[0] ? on_thread(open_thread, target) : -1;
+}
+
+/* The user's own program or script. Phawx ON runs as administrator, and what it starts itself
+   would too: anybody who can change that file, or the path in phawx.ini, would then own the PC.
+   So the desktop's Explorer starts it (via_explorer): it runs with the user's normal rights, as
+   after a double click, in its own folder, and is no child of Phawx ON. */
+static DWORD WINAPI run_thread(LPVOID p)
+{
+    wchar_t *file = p, dir[MAX_PATH];
+    int n = lstrlenW(file);
+    while (n > 0 && file[n - 1] != L'\\') n--;
+    lstrcpynW(dir, file, n > 3 ? PH_CLAMP(n, 1, MAX_PATH) : PH_CLAMP(n + 1, 1, MAX_PATH));      /* "C:\" keeps its end */
+    HRESULT co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    int ok = SUCCEEDED(co) && via_explorer(file, dir);
+    ph_log("run: %ls in %ls: %s", file, dir, ok ? "started by Explorer" : "no Explorer desktop, not started");
+    wchar_t m[160];
+    ph_swprintf(m, PH_ARRAY(m), ok ? L"Started %s" : L"Explorer is not running: %s not started", file + n);
+    ui_toast(m);
+    if (SUCCEEDED(co)) CoUninitialize();
+    ph_free(file);
+    return 0;
+}
+
+static int on_thread(LPTHREAD_START_ROUTINE fn, const wchar_t *s)
+{
+    wchar_t *copy = ph_alloc(((size_t)lstrlenW(s) + 1) * sizeof *copy);
     if (!copy) return -1;
-    lstrcpyW(copy, target);
-    HANDLE t = CreateThread(NULL, 0, open_thread, copy, 0, NULL);
+    lstrcpyW(copy, s);
+    HANDLE t = CreateThread(NULL, 0, fn, copy, 0, NULL);
     if (!t) { ph_free(copy); return -1; }
     CloseHandle(t);
     return 0;
+}
+
+int ph_run_user(const wchar_t *file) { return on_thread(run_thread, file); }
+
+/* ---------- a file dialog ----------
+   On a thread of its own: its message loop must not swallow what the main one waits for. */
+
+typedef struct { int what; const wchar_t *title, *kinds; } pick;
+static pick asked;
+static volatile LONG picking;
+
+static DWORD WINAPI pick_thread(LPVOID p)
+{
+    const pick *a = p;
+    HRESULT co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    IFileOpenDialog *d = NULL;
+    IShellItem *it = NULL;
+    wchar_t *s = NULL, *copy;
+    if (SUCCEEDED(co) && SUCCEEDED(CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOpenDialog, (void **)&d)) && d) {
+        COMDLG_FILTERSPEC f[] = { { L"Programs", a->kinds }, { L"All files", L"*.*" } };
+        IFileOpenDialog_SetOptions(d, FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_NODEREFERENCELINKS | FOS_DONTADDTORECENT | FOS_NOCHANGEDIR);
+        IFileOpenDialog_SetFileTypes(d, PH_ARRAY(f), f);
+        IFileOpenDialog_SetTitle(d, a->title);
+        if (SUCCEEDED(IFileOpenDialog_Show(d, NULL)) && SUCCEEDED(IFileOpenDialog_GetResult(d, &it)) && it &&
+            SUCCEEDED(IShellItem_GetDisplayName(it, SIGDN_FILESYSPATH, &s)) && s && (copy = ph_alloc(((size_t)lstrlenW(s) + 1) * sizeof *copy))) {
+            lstrcpyW(copy, s);
+            if (!PostMessageW(g_main, WM_PH_PICKED, (WPARAM)a->what, (LPARAM)copy)) ph_free(copy);
+        }
+        CoTaskMemFree(s);
+        if (it) IShellItem_Release(it);
+        IFileOpenDialog_Release(d);
+    } else ui_toast(L"Could not open the file dialog");
+    if (SUCCEEDED(co)) CoUninitialize();
+    InterlockedExchange(&picking, 0);
+    return 0;
+}
+
+void ph_pick_file(int what, const wchar_t *title, const wchar_t *kinds)
+{
+    if (InterlockedExchange(&picking, 1)) return;
+    asked = (pick){ what, title, kinds };
+    ui_show(0);             /* the menu stays above every other window */
+    HANDLE t = CreateThread(NULL, 0, pick_thread, &asked, 0, NULL);
+    if (t) CloseHandle(t);
+    else InterlockedExchange(&picking, 0);
 }
 
 /* ---------- "Start with Windows" ----------

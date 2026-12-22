@@ -189,6 +189,25 @@ int cfg_any_profile(void)
     return hit;
 }
 
+/* the programs with a profile, one after the other, each ended by a 0, the last by two; the caller frees it */
+wchar_t *cfg_profiles(int *n)
+{
+    DWORD cch = 32768, r;
+    cfg_open();
+    *n = 0;
+    wchar_t *b = ph_alloc(cch * sizeof(wchar_t)), *o = b;
+    if (!b) return NULL;
+    r = GetPrivateProfileSectionNamesW(b, cch, ini);
+    for (wchar_t *s = b, *next; r && s < b + r && *s; s = next) {
+        next = s + lstrlenW(s) + 1;
+        if (_wcsnicmp(s, L"game:", 5) || !s[5]) continue;
+        for (s += 5; (*o++ = *s++); ) {}
+        ++*n;
+    }
+    *o = 0;
+    return b;
+}
+
 int cfg_has_profile(const wchar_t *exe)
 {
     wchar_t s[160], b[8];
@@ -245,7 +264,7 @@ void cfg_dc_power(int dc)
     /* back on the plugged-in set: what it has at Default goes back to Default */
     for (int i = 0, n = ph_ctl_count(); i < n; i++) {
         ph_ctl *c = ph_ctl_at(i);
-        if (c->dc && !c->active && !autotdp_owns(c)) ph_ctl_reset(c);
+        if (c->dc && !c->active && !c->lent && !autotdp_owns(c)) ph_ctl_reset(c);
     }
 }
 

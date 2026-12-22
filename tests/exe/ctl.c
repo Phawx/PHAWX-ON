@@ -2,11 +2,21 @@
    power | resume | endsession | profile | toggle | quit | hk <2..5> | nav <IN_*> | hold <ms> | fg <title> | box [ok] | msg <n> <w> <l>
    crash: a thread of it that runs into a bad address | holdec <ms>: another program holds the fan controller's mutex
    close <title> | display | grab <s> (another app that holds Ctrl+Alt+P) | mouse <x> <y> [<x2> <y2> [hold ms [<x3> <y3>]]]
-   (in the open overlay: press, move there in steps, wait, maybe move on, release) */
+   pick <title> <path>: types a path into the file dialog and presses Open
+   (mouse, in the open overlay: press, move there in steps, wait, maybe move on, release) */
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static BOOL CALLBACK edit_of(HWND w, LPARAM l)
+{
+    char n[32];
+    GetClassNameA(w, n, sizeof n);
+    if (lstrcmpiA(n, "Edit") || !IsWindowVisible(w)) return TRUE;
+    *(HWND *)l = w;
+    return FALSE;
+}
 
 int main(int c, char **v)
 {
@@ -35,6 +45,15 @@ int main(int c, char **v)
         while ((t = FindWindowExW(b, t, L"Static", NULL)))
             if (GetWindowTextA(t, m, sizeof m)) puts(m);
         if (c > 2) PostMessageW(b, WM_COMMAND, IDOK, 0);
+        return 0;
+    }
+    if (IS("pick")) {
+        HWND d = FindWindowA("#32770", v[2]), e = NULL;
+        if (!d) return 1;
+        EnumChildWindows(d, edit_of, (LPARAM)&e);
+        if (!e) return 1;
+        SendMessageA(e, WM_SETTEXT, 0, (LPARAM)v[3]);
+        PostMessageA(d, WM_COMMAND, IDOK, 0);
         return 0;
     }
     if (IS("close")) return !PostMessageA(FindWindowA(NULL, v[2]), WM_CLOSE, 0, 0);
