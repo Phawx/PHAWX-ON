@@ -1,3 +1,33 @@
+Phawx ON 1.7
+
+This version adds Test clocks, undervolting, and the clock, display and sleep controls that were still missing, and AutoTDP uses the new clocks. It was tried on simulated hardware only: **nothing in it has been confirmed on a real device yet.** Each hardware setting starts at Default, so nothing changes until you set it. Exit the old version from its tray icon before you copy the new files.
+
+New: AutoTDP
+- **Test clocks** (CPU page). Measures where the clocks of your PC stop adding speed and where they stop saving energy, for the CPU, the GPU and the uncore, and keeps AutoTDP between them. It takes direct control of the hardware for about two minutes. Save your work first, and do not use the PC until it is done.
+- **The GPU on newer AMD handhelds.** Their chips take one fixed clock instead of a limit. Turn on *iGPU clock control* on the GPU page, or let Test clocks check whether yours follows it. AutoTDP then slows the GPU too. A fixed clock lasts until the PC sleeps or restarts, also after Phawx ON exits; at exit it is set to the highest clock AMD rates the chip for.
+- **Smaller steps at the target**, and on Intel a lower **uncore clock** where it saves power. AutoTDP still holds the target with the clocks alone, without a frame limiter. In the simulated games it draws about as much as 1.6 did.
+
+New: hardware
+- **Undervolting** where the hardware allows it. Too much of it can freeze or restart the PC, and work that is not saved is lost: go down in small steps. If Windows goes down while an undervolt is in use, Phawx ON leaves all of them off until you turn them on again.
+  - Intel: only chips whose voltage control is open. Many newer ones lock it, and then no such row is shown.
+  - AMD Ryzen APUs: Curve Optimizer. Not on Mendocino, and on Strix and Krackan for the CPU only. Default is AMD's own curve, not one that was set in the BIOS.
+  - Radeon cards: a lower voltage. NVIDIA and Arc cards: a higher clock at the same voltage, which saves power together with a max GPU clock.
+- Turbo limits and uncore clock limits on Intel.
+- Display: how lower resolutions fill the screen, integer scaling, Virtual Super Resolution, Vari-Bright and extra refresh rates on Radeon; scaling and retro scaling on Intel. More Radeon 3D settings, as advanced options.
+- Sleep: when the PC hibernates, what may wake it, and hibernating again after it woke with the lid closed. PCI Express and SSD power saving. One thread per core.
+
+New: **Intel extras** plugin, off by default
+- Raises the second power limit that some firmware holds below the TDP, and sets whether the CPU or the GPU gets power first, race to halt and the energy efficient turbo.
+- **It needs drivers that are not included and are not safe.** You copy InpOut or WinRing0 into its folder yourself. While such a driver is loaded, any program on the PC can use it to take full control of the PC, and InpOut stays installed after Phawx ON exits. Windows may block them; Phawx ON never turns off a Windows protection. Read the plugin guide first.
+
+New: at hand
+- Three **TDP presets**, and ten actions that can get **hotkeys** of your own.
+- The TDP and AutoTDP's clock limits as sensors in HWiNFO.
+
+Not included
+- A limit for the memory clock. Its speed is measured and shown.
+- A wider variable refresh rate range and custom resolutions.
+
 Phawx ON 1.6
 
 This version fixes what an independent review of 1.5 found. The fixes were tried on simulated hardware only, not on real devices yet. Each hardware setting still starts at Default, so nothing changes until you set it.
