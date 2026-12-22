@@ -93,7 +93,8 @@ typedef struct hid_pad {
     uint32_t latch;         /* momentary presses since the last poll (ROG Ally keys) */
 } hid_pad;
 
-static hid_pad hpad[HID_MAX];
+/* pointers: Windows writes into ov and buf while a read is in flight, so a pad never moves */
+static hid_pad *hpad[HID_MAX];
 static int hid_n, hid_rescan;
 
 typedef struct touch_dev {
@@ -279,14 +280,13 @@ static void hid_close(hid_pad *p)
     }
     if (p->ov.hEvent) CloseHandle(p->ov.hEvent);
     ph_free(p->buf);
-    ZeroMemory(p, sizeof *p);
+    ph_free(p);
 }
 
 static void hid_drop(int i)
 {
-    hid_close(&hpad[i]);
-    if (i != hid_n - 1) { hpad[i] = hpad[hid_n - 1]; ZeroMemory(&hpad[hid_n - 1], sizeof hpad[0]); }
-    hid_n--;
+    hid_close(hpad[i]);
+    hpad[i] = hpad[--hid_n];
 }
 
 static uint64_t path_id(const wchar_t *s)
@@ -328,11 +328,11 @@ static void hid_open(const wchar_t *path, uint64_t id)
     CloseHandle(q);
     if (!ok) return;
 
-    hid_pad *p = &hpad[hid_n];
-    ZeroMemory(p, sizeof *p);
+    hid_pad *p = (hid_pad *)ph_alloc(sizeof *p);
+    if (!p) return;
     p->h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
                        FILE_FLAG_OVERLAPPED, NULL);
-    if (p->h == INVALID_HANDLE_VALUE) { p->h = NULL; return; }   /* e.g. another app holds it exclusively */
+    if (p->h == INVALID_HANDLE_VALUE) { ph_free(p); return; }   /* e.g. another app holds it exclusively */
     p->len = caps.InputReportByteLength;
     p->buf = (uint8_t *)ph_alloc(p->len);
     p->ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -344,7 +344,7 @@ static void hid_open(const wchar_t *path, uint64_t id)
     p->seen = 1;
     /* a gamepad only needs its latest state: few buffered reports, little to drain */
     if (dv->kind != HP_ALLY) hd_nbuf(p->h, 2);
-    hid_n++;
+    hpad[hid_n++] = p;
     ph_log("input: HID pad %04x:%04x (%s)", a.VendorID, a.ProductID,
            dv->kind == HP_ALLY ? "ROG Ally keys" : p->bt ? "Bluetooth" : "USB");
 }
@@ -354,7 +354,7 @@ static void hid_scan(void)
 {
     hid_rescan = 0;
     if (!hd_guid || !hp_caps) return;
-    for (int i = 0; i < hid_n; i++) hpad[i].seen = 0;
+    for (int i = 0; i < hid_n; i++) hpad[i]->seen = 0;
     GUID g;
     hd_guid(&g);
     HDEVINFO di = SetupDiGetClassDevsW(&g, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
@@ -371,15 +371,15 @@ static void hid_scan(void)
             if (SetupDiGetDeviceInterfaceDetailW(di, &d, det, need, NULL, NULL) && path_maybe(det->DevicePath)) {
                 uint64_t id = path_id(det->DevicePath);
                 int k = 0;
-                while (k < hid_n && hpad[k].id != id) k++;
-                if (k < hid_n) hpad[k].seen = 1;
+                while (k < hid_n && hpad[k]->id != id) k++;
+                if (k < hid_n) hpad[k]->seen = 1;
                 else hid_open(det->DevicePath, id);
             }
             ph_free(det);
         }
         SetupDiDestroyDeviceInfoList(di);
     }
-    for (int i = hid_n - 1; i >= 0; i--) if (!hpad[i].seen) hid_drop(i);
+    for (int i = hid_n - 1; i >= 0; i--) if (!hpad[i]->seen) hid_drop(i);
 }
 
 static void hid_take(hid_pad *p, DWORD n)
@@ -445,7 +445,7 @@ void input_on_timer(void)
         pad_match[i] = (uint8_t)hit;
     }
     for (int i = hid_n - 1; i >= 0; i--) {
-        hid_pad *p = &hpad[i];
+        hid_pad *p = hpad[i];
         int ok;
         uint32_t b = hid_read(p, &ok);
         if (!ok) { hid_drop(i); continue; }
@@ -466,7 +466,7 @@ void input_on_timer(void)
         toggle_quiet = now + 300;
         suppress = all;
         nav_prev = nav_bits(all);
-        PostMessageW(owner, WM_PH_TOGGLE, 0, 0);
+        PostMessageW(owner, WM_PH_TOGGLE, TOGGLE_PAD, 0);
     } else if (menu_open) {
         do_nav(all, now);
     }
@@ -761,6 +761,7 @@ void input_capture_combo(void)
 }
 
 int input_capturing(void) { return cap_phase != 0; }
+int input_has_pad(void) { return any_pad(); }
 
 uint32_t input_combo(void) { return combo; }
 
@@ -770,7 +771,7 @@ void input_set_combo(uint32_t mask)
     if (!guide_ok()) mask &= ~BTN_GUIDE;
     combo = mask;
     for (int i = 0; i < XUSER_MAX_COUNT; i++) pad_match[i] = (uint8_t)combo_hit(pad_btn[i]);
-    for (int i = 0; i < hid_n; i++) hpad[i].match = 1;   /* a combo held while it was set does not fire */
+    for (int i = 0; i < hid_n; i++) hpad[i]->match = 1;   /* a combo held while it was set does not fire */
     cfg_set_int("global", "input.combo", (int)mask);
 }
 
