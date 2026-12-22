@@ -454,6 +454,15 @@ static void test_limits(void)
     for (int i = 0; i < 10; i++) { msr = 0x00DD80A000DD8050ull; bk_intel.tick(); }
     CHECK(hw_tdp == 10000);
     ctl_fresh();
+    /* a TDP that equals what the chip had is kept as well */
+    ph_ctl_apply(tdp, 14000);
+    ph_ctl_apply(tdp, FACTORY_W);
+    msr = 0x00DD80F000DD80E0ull;            /* 28 W, 30 W */
+    bk_intel.tick();
+    CHECK(hw_tdp == FACTORY_W && hw_boost == 30000);
+    ph_ctl_reset(tdp);
+    CHECK(msr == 0x00DD80F000DD80E0ull);
+    ctl_fresh();
 }
 
 /* ---------- hotkey steps ---------- */

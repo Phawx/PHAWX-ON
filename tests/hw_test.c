@@ -226,7 +226,8 @@ static const int32_t smu_factory[S_COUNT] = { [S_STAPM_LIMIT] = 15000, [S_FAST_L
 int smu_detect(void) { return AF_PHOENIX; }
 int smu_init(void) { return 0; }
 int smu_has(int s) { return s != S_MAX_GFXCLK && s != S_MIN_GFXCLK && s < S_POWER_SAVING; }
-int smu_set(int s, uint32_t v) { smu_v[s] = (int32_t)v; smu_n++; return 0; }
+static int32_t smu_most = 1 << 30;   /* the chip takes no more than this */
+int smu_set(int s, uint32_t v) { smu_v[s] = (int32_t)v < smu_most ? (int32_t)v : smu_most; smu_n++; return 0; }
 int smu_pm_ok(void) { return table; }
 int smu_pm_refresh(void) { return table ? 0 : -1; }
 int smu_tctl(int *c) { *c = 50; return 0; }
@@ -333,6 +334,76 @@ static void test_amd(void)
     CHECK(smu_v[S_STAPM_LIMIT] == 8000 && (ph_ctl_find("cpu.tdp")->flags >> 15));
     bk_amd.shutdown();
     RegDeleteKeyW(HKEY_LOCAL_MACHINE, L"Software\\PhawxON.Boot");       /* Windows restarts */
+    table = 1;
+}
+
+/* what the firmware does with the limits when the charger comes or goes */
+static void firmware(int stapm, int fast, int slow)
+{
+    smu_v[S_STAPM_LIMIT] = stapm;
+    smu_v[S_FAST_LIMIT] = fast;
+    smu_v[S_SLOW_LIMIT] = slow;
+}
+static int limits(int stapm, int fast, int slow)
+{
+    return smu_v[S_STAPM_LIMIT] == stapm && smu_v[S_FAST_LIMIT] == fast && smu_v[S_SLOW_LIMIT] == slow;
+}
+static void amd_secs(int n) { while (n--) { now_ms += 1000; bk_amd.tick(); } }
+
+static void test_amd_source(void)
+{
+    ph_ctl *t = ph_ctl_find("cpu.tdp");
+    int32_t v;
+    printf("AMD limits that firmware changes with the power source\n");
+    memcpy(smu_v, smu_factory, sizeof smu_v);
+    restart(&bk_amd);
+    /* started on battery, a game with a TDP of its own on the charger */
+    firmware(28000, 40000, 35000);
+    now_ms += 60000;
+    set("cpu.tdp", 20000);
+    CHECK(limits(20000, 40000, 20000));
+    now_ms += 60000;
+    reset("cpu.tdp");
+    CHECK(limits(28000, 40000, 35000));
+    /* at Default the row, and the hotkey's first step, show what the chip has now */
+    firmware(18000, 30000, 25000);
+    now_ms += 60000;
+    CHECK(t->get(t, &v) == 0 && v == 18000);
+    /* the charger comes while the TDP is set: ours again, and Default knows the new value */
+    set("cpu.tdp", 9000);
+    firmware(28000, 40000, 35000);
+    amd_secs(5);
+    CHECK(limits(9000, 40000, 9000));
+    now_ms += 60000;
+    reset("cpu.tdp");
+    CHECK(limits(28000, 40000, 35000) && journal() == 0);
+    /* a TDP equal to what the chip had, also at the start, is watched too */
+    firmware(28000, 40000, 35000);
+    restart(&bk_amd);
+    now_ms += 60000;
+    set("cpu.tdp", 28000);
+    firmware(15000, 30000, 25000);
+    amd_secs(5);
+    CHECK(limits(28000, 30000, 28000));
+    now_ms += 60000;
+    bk_amd.shutdown();
+    CHECK(limits(15000, 30000, 25000) && journal() == 0);
+    /* the chip takes less than was asked: that is no original, also after a kill */
+    now_ms += 60000;
+    restart(&bk_amd);
+    smu_most = 54000;
+    set("cpu.tdp", 65000);
+    toast[0] = 0;
+    amd_secs(12);
+    CHECK(toast[0] && t->get(t, &v) == 0 && v == 54000);
+    restart(&bk_amd);
+    CHECK(limits(15000, 30000, 25000));
+    set("cpu.tdp", 65000);
+    amd_secs(12);
+    reset("cpu.tdp");
+    CHECK(limits(15000, 30000, 25000) && journal() == 0);
+    smu_most = 1 << 30;
+    bk_amd.shutdown();
 }
 
 static const GUID EPP0 = { 0x36687f9e, 0xe3a5, 0x4dbf, { 0xb1, 0xdc, 0x15, 0xeb, 0x38, 0x1c, 0x68, 0x63 } },
@@ -504,6 +575,7 @@ int main(void)
     bk_drv = bk_intel = bk_nvidia = bk_amdgpu = bk_intelgpu = bk_display = bk_devices = bk_hwinfo = bk_plugins = none;
     test_fans();
     test_amd();
+    test_amd_source();
     test_plan();
     test_mode();
     test_tweaks();

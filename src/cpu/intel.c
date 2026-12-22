@@ -134,9 +134,11 @@ static uint64_t want_limit(void)
 
 static void journal(void) { jr_put(JR_BOOT, L"Tdp", &pl, wrote ? sizeof pl : 0); }
 
+/* While a row is set the register is watched, also where the row asks for what was there. */
 static int put_limit(void)
 {
     uint64_t v, w;
+    int on = ctls[C_PL1].active || ctls[C_PL2].active || ctls[C_TW1].active || ctls[C_TW2].active;
     if (read_limit(&v)) return -1;
     pl.orig = wrote ? without(v) : v;
     w = want_limit();
@@ -151,8 +153,8 @@ static int put_limit(void)
         if (!drv_rdmsr(MSR_PKG_LIMIT, &v)) pl.now = v;
         pl.prev = pl.now;
         journal();
-    }
-    if (wrote && w == pl.orig) { wrote = 0; journal(); }
+    } else if (!wrote) pl.now = pl.prev = v;
+    if (wrote != on && w == pl.orig) { wrote = on; journal(); }
     return 0;
 }
 
