@@ -33,6 +33,11 @@ typedef BOOL (*PINIT_ONCE_FN)(PINIT_ONCE, PVOID, PVOID *);
 #define INIT_ONCE_STATIC_INIT { 0 }
 #define INVALID_HANDLE_VALUE ((HANDLE)(intptr_t)-1)
 #define GENERIC_WRITE 0x40000000
+#define GENERIC_READ 0x80000000
+#define OPEN_EXISTING 3
+#define CP_ACP 0
+#define MOVEFILE_REPLACE_EXISTING 1
+#define MOVEFILE_WRITE_THROUGH 8
 #define CREATE_NEW 1
 #define ERROR_FILE_EXISTS 80
 #define ERROR_ALREADY_EXISTS 183
@@ -86,6 +91,12 @@ DWORD GetLastError(void);
 DWORD GetEnvironmentVariableW(const wchar_t *n, wchar_t *b, DWORD sz);
 BOOL CreateDirectoryW(const wchar_t *p, void *sa);
 BOOL WriteFile(HANDLE h, const void *b, DWORD n, DWORD *w, void *ov);
+/* the ini lives in memory: opening it to look at its bytes fails (logic_test.c) */
+static inline DWORD GetFileSize(HANDLE h, DWORD *hi) { (void)h; (void)hi; return 0; }
+static inline BOOL ReadFile(HANDLE h, void *b, DWORD n, DWORD *r, void *ov) { (void)h; (void)b; (void)n; (void)r; (void)ov; return FALSE; }
+static inline BOOL FlushFileBuffers(HANDLE h) { (void)h; return TRUE; }
+static inline BOOL MoveFileExW(const wchar_t *a, const wchar_t *b, DWORD f) { (void)a; (void)b; (void)f; return FALSE; }
+static inline BOOL DeleteFileW(const wchar_t *p) { (void)p; return FALSE; }
 void GetLocalTime(SYSTEMTIME *t);
 int WideCharToMultiByte(UINT cp, DWORD fl, const wchar_t *w, int nw, char *a, int na, const char *d, BOOL *u);
 int MultiByteToWideChar(UINT cp, DWORD fl, const char *a, int na, wchar_t *w, int nw);

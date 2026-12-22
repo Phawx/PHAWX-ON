@@ -997,12 +997,15 @@ static ph_ctl rows[R_N];
 #define URL_MODULES    L"https://github.com/namazso/PawnIO.Modules/releases"
 #define URL_PRESENTMON L"https://game.intel.com/story/intel-presentmon/"
 
-static int pawnio_get(ph_ctl *c, int32_t *out) { (void)c; *out = drv_ok() ? TONE_GOOD : TONE_BAD; return 0; }
+static int driver_back;     /* PawnIO was installed or started while Phawx ON ran */
+
+static int pawnio_get(ph_ctl *c, int32_t *out) { (void)c; *out = drv_ok() || driver_back ? TONE_GOOD : TONE_BAD; return 0; }
 
 static void pawnio_fmt(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 {
     (void)c; (void)v;
     wchar_t ver[16];
+    if (driver_back) { lstrcpynW(b, L"PawnIO is installed: restart Phawx ON", n); return; }
     switch (drv_state()) {
     case DRV_OK:
         a2w(drv_version(), ver, PH_ARRAY(ver));
@@ -1117,8 +1120,16 @@ int plugins_restart_pending(void)
 
 static void restart_row_sync(void)
 {
-    if (plugins_restart_pending()) rows[R_RESTART].flags &= (uint16_t)~CF_HIDDEN;
+    if (driver_back || plugins_restart_pending()) rows[R_RESTART].flags &= (uint16_t)~CF_HIDDEN;
     else rows[R_RESTART].flags |= CF_HIDDEN;
+}
+
+void plugins_page_opened(void)
+{
+    if (drv_ok() || driver_back || !drv_came_back()) return;
+    driver_back = 1;
+    rows[R_PAWNIO_DL].flags |= CF_HIDDEN;
+    restart_row_sync();
 }
 
 static int row_get(ph_ctl *c, int32_t *out) { *out = ((phx_plugin *)c->ctx)->enabled; return 0; }

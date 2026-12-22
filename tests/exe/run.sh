@@ -7,7 +7,7 @@ if [ "$1" = --one ]; then
     CASE=$2; DIR=$3; N=$4; W=$5
     export WINEPREFIX=$W/$CASE DISPLAY=:$N WINEDEBUG=-all PHAWX_LOG=1 WINEDLLOVERRIDES='mscoree,mshtml=;powrprof,nvml,taskschd=n'
     cp -a "$W/template" "$WINEPREFIX"
-    Xvfb :$N -screen 0 1920x1080x24 >/dev/null 2>&1 & X=$!
+    Xvfb :$N -screen 0 ${SCREEN:-1920x1080}x24 >/dev/null 2>&1 & X=$!
     command -v openbox >/dev/null && { sleep 0.5; openbox --sm-disable >/dev/null 2>&1 & O=$!; }
     . "$HERE/lib.sh"; mkdir -p "$APP"; cp -r "$DIR/." "$APP/"
     { . "$HERE/case_$CASE.sh"; } >"$W/$CASE.out" 2>&1

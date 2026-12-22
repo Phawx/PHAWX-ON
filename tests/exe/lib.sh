@@ -22,7 +22,9 @@ freqcap() { get_hw pw_ac_${PLAN}_75b0ae3f00 0; }      # MHz, 0 = none
 coresmax() { get_hw pw_ac_${PLAN}_ea06203128 100; }   # %
 coresmin() { get_hw pw_ac_${PLAN}_0cc5b64783 10; }
 logged() { grep -c "$1" "$HW/log.txt" 2>/dev/null; }
-cfg() { awk -v s="[$1]" -v k="$2" -F= '{sub(/\r$/,"")} $0==s{f=1;next} /^\[/{f=0} f&&$1==k{print $2}' "$INI"; }
+# phawx.ini as plain text: it is UTF-16 once the app has run
+initext() { if [ "$(head -c2 "$INI" | od -An -tx1 | tr -d ' ')" = fffe ]; then iconv -f UTF-16 -t UTF-8 "$INI"; else cat "$INI"; fi; }
+cfg() { initext | awk -v s="[$1]" -v k="$2" -F= '{sub(/\r$/,"")} $0==s{f=1;next} /^\[/{f=0} f&&$1==k{print $2}'; }
 is() { CHECKS=$((CHECKS + 1)); if [ "$2" = "$3" ]; then echo "  ok   $1 ($2)"; else FAILS=$((FAILS + 1)); echo "  FAIL $1: is $2, should be $3"; fi; }
 ok() { CHECKS=$((CHECKS + 1)); local n="$1"; shift; if "$@"; then echo "  ok   $n"; else FAILS=$((FAILS + 1)); echo "  FAIL $n"; fi; }
 shot() { import -window root "${SHOTS:-$HW}/$CASE-$1.png" 2>/dev/null; }

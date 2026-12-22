@@ -90,6 +90,7 @@ int ph_ctl_apply(ph_ctl *c, int32_t v)
     if (r == 0) {
         c->val = v;
         c->active = 1;
+        c->failed = 0;
         c->dirty = 1;
     }
     return r;
@@ -98,7 +99,7 @@ int ph_ctl_apply(ph_ctl *c, int32_t v)
 void ph_ctl_reset(ph_ctl *c)
 {
     if (!c) return;
-    c->active = 0;
+    c->active = c->failed = 0;
     c->val = c->def;
     c->dirty = 1;
     c->flags &= (uint16_t)~CF_KEPT;
@@ -143,7 +144,7 @@ void ph_apply_all(int reapply_only)
         if (reapply_only && !(c->flags & CF_REAPPLY)) continue;
         if (autotdp_owns(c)) continue;
         L();
-        c->set(c, c->val);
+        c->failed = c->set(c, c->val) != 0;
         U();
     }
     if (!reapply_only) ph_backends_tick();

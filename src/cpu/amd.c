@@ -276,7 +276,7 @@ static void release_cc6(ph_ctl *c)
 
 static int sub_cc6(const ph_ctl *c, wchar_t *b, int n)
 {
-    lstrcpynW(b, L"On: lower idle power. Off: less latency, more idle power", n);
+    lstrcpynW(b, L"Off: less latency, more idle power", n);
     return TONE_DIM;
 }
 
@@ -522,7 +522,7 @@ static ph_ctl ctls[C_N] = {
     [C_TEMP] = { .label = L"Temperature", .type = CT_INFO, .page = PG_CPU,
       .get = get_temp, .fmt = fmt_temp, .order = 102 },
     [C_TCTL] = { .key = "cpu.tctl", .label = L"Temperature limit", .type = CT_SLIDER, .page = PG_CPU,
-      .flags = HWF, .min = 60, .max = 105, .step = 1, .def = 95, .unit = L"\x00B0" L"C",
+      .flags = HWF, .min = 60, .max = 105, .step = 1, .def = 95, .ask = 95, .unit = L"\x00B0" L"C",
       .get = get_limit, .set = set_smu, .release = release_smu, .fmt = fmt_c, .arg = S_TCTL_TEMP, .order = 103 },
     [C_SLOW] = { .key = "cpu.slow", .label = L"Slow limit", .type = CT_SLIDER, .page = PG_CPU,
       .flags = HWF | CF_ADVANCED | CF_PROFILE, .step = 1000, .unit = L"W", .get = get_limit,
@@ -596,9 +596,11 @@ static void limits_init(const saved *j)
         c->min = lo;
         c->max = hi;
         c->def = PH_CLAMP((d + 500) / 1000 * 1000, lo, hi);
+        /* without a reading: half the range, about where each family is rated */
+        c->ask = orig[lim[i].s] >= 0 ? ph_ask_above(d, 0) : hi / 2;
         if (!smu_has(lim[i].s)) hide(lim[i].c);
     }
-    if (limit_init(S_TCTL_TEMP, j, &v) == 0) ctls[C_TCTL].def = PH_CLAMP(v, ctls[C_TCTL].min, ctls[C_TCTL].max);
+    if (limit_init(S_TCTL_TEMP, j, &v) == 0) ctls[C_TCTL].ask = ctls[C_TCTL].def = PH_CLAMP(v, ctls[C_TCTL].min, ctls[C_TCTL].max);
     else ctls[C_TCTL].sub = sub_kept;
     if (!smu_has(S_TCTL_TEMP)) hide(C_TCTL);
     if (!smu_has(S_STAPM_TIME)) hide(C_STAPMT);

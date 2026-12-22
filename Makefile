@@ -91,8 +91,21 @@ sim: $(SIM) $(GPT)
 	$(WINERUN)$(SIM) $(SIM_ARGS)
 	$(WINERUN)$(GPT)
 
+# the overlay's logic and the HID gamepads, with the real code on Windows' own functions
+UITEST = build/test/ui_test.exe build/test/input_test.exe
+$(UITEST): build/test/%_test.exe: tests/%_test.c $(wildcard src/*.c src/*.h)
+	@mkdir -p build/test
+	$(CC) -O1 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type \
+		-Wno-unused-function -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc -o $@ $< \
+		-luser32 -lgdi32 -lshell32 -ladvapi32 -lhid -lsetupapi
+
+uitest: $(UITEST)
+	$(WINERUN)build/test/ui_test.exe
+	$(WINERUN)build/test/input_test.exe
+
 # logic that does not need Windows, built and run with the host compiler:
-# tests/logic_test.c (config, registry, session log) against tests/native/windows.h,
+# tests/logic_test.c (config, registry, session log) and tests/settings_test.c (phawx.ini)
+# against tests/native/windows.h,
 # and tests/hidpad_test.c (HID gamepad report parsing)
 HOSTCC ?= gcc
 TEST = build/logic_test
@@ -108,6 +121,12 @@ $(HWTEST): tests/hw_test.c $(HWSRC) $(wildcard tests/native/*.h src/*.h src/cpu/
 	@mkdir -p build
 	$(HOSTCC) -O1 -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
 		-Wno-cast-function-type -Itests/native -Isrc -o $@ tests/hw_test.c $(HWSRC)
+
+SETTEST = build/test/settings_test
+$(SETTEST): tests/settings_test.c tests/logic_test.c tests/native/windows.h src/config.c src/registry.c src/sessionlog.c $(wildcard src/*.h)
+	@mkdir -p build/test
+	$(HOSTCC) -O1 -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-unused-function \
+		-Itests/native -Isrc -o $@ $<
 
 HIDTEST = build/test/hidpad_test
 $(HIDTEST): tests/hidpad_test.c src/hidpad.h
@@ -126,8 +145,9 @@ $(WINTEST): tests/win_test.c src/util.c src/shell.c src/phawx.h
 wintest: $(WINTEST)
 	$(if $(filter Windows_NT,$(OS)),,WINEPREFIX=$(WINTEST_PREFIX) WINEDLLOVERRIDES='mscoree,mshtml=' WINEDEBUG=-all wine )$(WINTEST)
 
-test: $(TEST) $(HWTEST) $(HIDTEST) wintest
+test: $(TEST) $(SETTEST) $(HWTEST) $(HIDTEST) wintest uitest
 	$(TEST)
+	$(SETTEST)
 	$(HWTEST)
 	$(HIDTEST)
 
@@ -141,4 +161,4 @@ version:
 clean:
 	rm -rf build dist
 
-.PHONY: all plugins dist version clean sim test wintest exetest
+.PHONY: all plugins dist version clean sim test wintest uitest exetest

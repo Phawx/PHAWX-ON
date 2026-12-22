@@ -1,4 +1,5 @@
 #include "phawx.h"
+#include <string.h>
 
 static wchar_t dir[MAX_PATH];
 static wchar_t ini[MAX_PATH];
@@ -15,6 +16,43 @@ const wchar_t *cfg_dir(void)
     return dir;
 }
 
+/* The profile functions write a file in the PC's code page unless it starts with a
+   UTF-16 mark, and a game called ゲーム.exe would become [game:???.exe]. New files get
+   the mark. An older one is converted once, into a new file that then takes its
+   place, so whatever goes wrong the settings are still there. */
+static void to_utf16(void)
+{
+    wchar_t tmp[MAX_PATH + 8];
+    DWORD n, w = 0;
+    HANDLE f = CreateFileW(ini, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    n = GetFileSize(f, NULL);
+    char *a = n < 4u << 20 ? ph_alloc(n + 1) : NULL;
+    int ok = a && ReadFile(f, a, n, &w, NULL) && w == n;
+    CloseHandle(f);
+    if (!ok || (n >= 2 && !memcmp(a, "\xFF\xFE", 2))) { ph_free(a); return; }
+    int u8 = n >= 3 && !memcmp(a, "\xEF\xBB\xBF", 3), len = 0;      /* saved by an editor */
+    const char *t = u8 ? a + 3 : a;
+    int tn = (int)n - (u8 ? 3 : 0);
+    wchar_t *o = ph_alloc(((size_t)n + 1) * sizeof(wchar_t));
+    if (o) {
+        o[0] = 0xFEFF;
+        len = tn ? MultiByteToWideChar(u8 ? CP_UTF8 : CP_ACP, 0, t, tn, o + 1, tn) : 0;
+    }
+    ph_free(a);
+    if (o && (len || !tn)) {
+        ph_swprintf(tmp, PH_ARRAY(tmp), L"%s.new", ini);
+        f = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        if (f != INVALID_HANDLE_VALUE) {
+            n = (DWORD)(len + 1) * sizeof(wchar_t);
+            ok = WriteFile(f, o, n, &w, NULL) && w == n && FlushFileBuffers(f);
+            CloseHandle(f);
+            if (!ok || !MoveFileExW(tmp, ini, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) DeleteFileW(tmp);
+        }
+    }
+    ph_free(o);
+}
+
 /* Resolved on first use, so backends and plugins can read settings before cfg_load. */
 static void cfg_open(void)
 {
@@ -28,8 +66,11 @@ static void cfg_open(void)
             ph_swprintf(dir, MAX_PATH, L"%s\\PhawxON", app);
             CreateDirectoryW(dir, NULL);
             ph_swprintf(ini, MAX_PATH, L"%s\\phawx.ini", dir);
+            f = CreateFileW(ini, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+            if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
         }
     }
+    to_utf16();
 }
 
 const wchar_t *cfg_file(void)
@@ -258,6 +299,20 @@ static void dc_sec_for(const wchar_t *exe, wchar_t *out, int n)
     else ph_swprintf(out, n, L"dc:game:%s", exe);
 }
 
+/* ---------- whole sections ----------
+   A section is read and written in one call each. A save only writes when a value
+   differs from the file, and keeps the lines of rows that are not here now (a plugin
+   that is off, another monitor). */
+
+enum { SV_ALL, SV_GAME, SV_REST, SV_DC };   /* every row; the per-game ones; the others; battery values */
+
+static int saves(const ph_ctl *c, int what)
+{
+    if (what == SV_DC) return cfg_dc_able(c);
+    if (!c->key || (c->flags & CF_NOSAVE) || c->type == CT_ACTION || c->type == CT_INFO || c->type == CT_HEADER) return 0;
+    return what == SV_ALL || (what == SV_GAME) == !!(c->flags & CF_PROFILE);
+}
+
 static wchar_t *trim(wchar_t *s)
 {
     while (*s == L' ' || *s == L'\t') s++;
@@ -266,107 +321,320 @@ static wchar_t *trim(wchar_t *s)
     return s;
 }
 
-#define DC_BUF 16384
-
-/* the whole section in one read; called with the plugged-in set in force */
-static void dc_load(const wchar_t *exe)
+/* keys are plain ASCII, and the ini ignores case */
+static int key_eq(const char *a, const wchar_t *b)
 {
-    wchar_t ws[168];
-    for (int i = 0, n = ph_ctl_count(); i < n; i++) ph_ctl_at(i)->dc = 0;
-    dc_sec_for(exe, ws, PH_ARRAY(ws));
-    wchar_t *b = ph_alloc(DC_BUF * sizeof(wchar_t));
-    if (!b) return;
-    DWORD r = GetPrivateProfileSectionW(ws, b, DC_BUF, ini);
-    for (wchar_t *l = b; r && l < b + r && *l; l += lstrlenW(l) + 1) {
-        wchar_t *eq = l;
-        while (*eq && *eq != L'=') eq++;
-        if (!*eq || *l == L';') continue;
-        *eq = 0;
-        char k[128], v[32];
-        w2a(trim(l), k, sizeof k);
-        w2a(trim(eq + 1), v, sizeof v);
-        *eq = L'=';
-        ph_ctl *c = ph_ctl_find(k);
-        if (!cfg_dc_able(c) || !v[0] || v[0] == 'd') continue;
-        c->dc_val = PH_CLAMP(parse_int(v, c->def), c->min, c->max);
-        c->dc = 1;
+    for (; *a && *b; a++, b++)
+        if ((wchar_t)*a != *b && (*b > 127 || (*a | 32) != (*b | 32))) return 0;
+    return !*a && !*b;
+}
+
+char cfg_monitor[17];
+
+/* the key a row is saved under */
+static const char *save_key(const ph_ctl *c)
+{
+    static char k[64];
+    if (!c->by_text) return c->key;
+    ph_snprintf(k, sizeof k, "%s@%s", c->key, cfg_monitor);
+    return k;
+}
+
+/* the row a line belongs to; *old: it is a list position saved by 1.5 or before */
+static int row_of(const wchar_t *k, int what, int *old)
+{
+    for (int i = 0, n = ph_ctl_count(); i < n; i++) {
+        const ph_ctl *c = ph_ctl_at(i);
+        if (!saves(c, what)) continue;
+        *old = c->by_text && key_eq(c->key, k);
+        if (*old || key_eq(save_key(c), k)) return i;
     }
+    return -1;
+}
+
+/* the section as "key=value" strings; the caller frees it */
+static wchar_t *read_sec(const wchar_t *ws, DWORD *len)
+{
+    for (DWORD n = 8192;; n *= 4) {
+        wchar_t *b = ph_alloc(n * sizeof(wchar_t));
+        if (!b) return NULL;
+        *len = GetPrivateProfileSectionW(ws, b, n, ini);
+        if (*len < n - 2 || n > 1u << 20) return b;
+        ph_free(b);
+    }
+}
+
+/* splits a line in place; its value, or NULL when there is none */
+static wchar_t *split(wchar_t *l, wchar_t **eq)
+{
+    for (*eq = l; **eq && **eq != L'='; ++*eq) {}
+    if (!**eq || *l == L';') return NULL;
+    **eq = 0;
+    return *eq + 1;
+}
+
+static void load_sec(const wchar_t *ws, int what, const ph_ctl *only)
+{
+    DWORD r;
+    wchar_t *b = read_sec(ws, &r), *eq, *v;
+    uint8_t *seen = ph_alloc((size_t)ph_ctl_count() + 1);
+    for (wchar_t *l = b; b && seen && l < b + r && *l; l = eq + lstrlenW(eq) + 1) {
+        int old, i;
+        if (!(v = split(l, &eq))) { eq = l; continue; }
+        eq = v;
+        if ((i = row_of(trim(l), what, &old)) < 0) continue;
+        ph_ctl *c = ph_ctl_at(i);
+        /* a line under the row's own key counts before an old one, in any order */
+        if ((only && c != only) || (old && (seen[i] || !c->old_index))) continue;
+        if (!old) seen[i] = 1;
+        char a[32];
+        int32_t x = c->def;
+        w2a(trim(v), a, sizeof a);
+        int on = a[0] && a[0] != 'd';
+        if (on && c->by_text && !old) {
+            for (x = c->max; x >= 0 && lstrcmpiW(c->choices[x], trim(v)); x--) {}
+            on = x >= 0;        /* a mode this monitor does not offer changes nothing, and stays saved */
+            if (!on) c->held = 1;
+        } else if (on) {
+            x = parse_int(a, c->def);
+            if (old && x > c->max) on = 0;
+            x = PH_CLAMP(x, c->min, c->max);
+        }
+        if (what == SV_DC) {
+            c->dc = on != 0;
+            if (on) c->dc_val = x;
+        } else {
+            c->active = on != 0;
+            c->val = on ? x : c->def;
+        }
+    }
+    ph_free(seen);
     ph_free(b);
 }
 
-/* one write for the whole section, none when there is nothing to keep or remove */
-static void dc_save(const wchar_t *exe)
+/* what a row's line should hold: 1 = b, -1 = no line, 0 = leave the file as it is */
+static int line_for(const ph_ctl *c, int what, wchar_t *b, int n)
 {
-    wchar_t ws[168];
-    int cnt = 0, n = ph_ctl_count();
-    for (int i = 0; i < n; i++) if (cfg_dc_able(ph_ctl_at(i)) && ph_ctl_at(i)->dc) cnt++;
-    dc_sec_for(exe, ws, PH_ARRAY(ws));
-    if (!cnt) {
-        wchar_t t[4];
-        if (GetPrivateProfileSectionW(ws, t, PH_ARRAY(t), ini) > 0) WritePrivateProfileStringW(ws, NULL, NULL, ini);
-        return;
-    }
-    int cap = cnt * 112 + 2, k = 0;
-    wchar_t *b = ph_alloc((size_t)cap * sizeof(wchar_t));
+    int32_t v;
+    int on = (what != SV_DC || c->dc) && cfg_dc_get(c, what == SV_DC, &v);
+    if (!on && c->held && !c->dirty) return 0;
+    if (!on && what == SV_DC) return -1;
+    if (!on) lstrcpynW(b, L"d", n);
+    else if (c->by_text) lstrcpynW(b, c->choices[v], n);
+    else ph_swprintf(b, n, L"%d", (int)v);
+    return 1;
+}
+
+static int app(wchar_t *o, int k, const wchar_t *s)
+{
+    lstrcpyW(o + k, s);
+    return k + lstrlenW(s);
+}
+
+static int forget;      /* cfg_save_fresh: the choices kept for other monitors go too */
+
+static void save_sec(const wchar_t *ws, int what)
+{
+    DWORD r = 0;
+    int n = ph_ctl_count(), changed = 0, k = 0, old, i;
+    wchar_t *b = read_sec(ws, &r), *eq, *v, t[64], key[96], one[64];
     if (!b) return;
-    for (int i = 0; i < n; i++) {
-        ph_ctl *c = ph_ctl_at(i);
-        int32_t v;
-        if (!cfg_dc_able(c) || !c->dc) continue;
-        cfg_dc_get(c, 1, &v);
-        int w = MultiByteToWideChar(CP_UTF8, 0, c->key, -1, b + k, cap - k - 16);
-        if (w <= 0) continue;
-        k += w - 1;
-        ph_swprintf(b + k, cap - k, L"=%d", (int)v);
-        k += lstrlenW(b + k) + 1;
+    wchar_t *o = ph_alloc((r + 2 + (size_t)n * (PH_ARRAY(key) + PH_ARRAY(t))) * sizeof(wchar_t));
+    uint8_t *done = ph_alloc((size_t)n + 1);
+    int one_set = 0;
+    if (!o || !done) goto out;
+    for (wchar_t *l = b; l < b + r && *l; l = eq + lstrlenW(eq) + 1) {
+        int w = 0;
+        if (!(v = split(l, &eq))) { k = app(o, k, l) + 1; eq = l; continue; }
+        eq = v;
+        i = row_of(trim(l), what, &old);
+        if (forget && i < 0 && wcschr(l, L'@')) { changed += 2; continue; }
+        if (i >= 0 && !(old && !ph_ctl_at(i)->old_index)) {
+            w = line_for(ph_ctl_at(i), what, t, PH_ARRAY(t));
+            if (old && w) { changed += 2; continue; }       /* written again below, by value */
+            if (done[i]) { changed += 2; continue; }        /* a second line for the same key */
+            done[i] = !old;
+            if (w > 0 && !lstrcmpW(t, trim(v))) w = 0;
+        }
+        if (w) {
+            changed++;
+            lstrcpynW(key, trim(l), PH_ARRAY(key));
+            if ((one_set = w > 0)) lstrcpyW(one, t);
+        }
+        if (w < 0) continue;
+        k = app(o, k, l);
+        k = app(o, k, L"=");
+        k = app(o, k, w ? t : v) + 1;
     }
-    b[k] = 0;
-    WritePrivateProfileSectionW(ws, b, ini);
+    for (i = 0; i < n; i++) {
+        const ph_ctl *c = ph_ctl_at(i);
+        if (done[i] || !saves(c, what) || line_for(c, what, t, PH_ARRAY(t)) <= 0) continue;
+        if (what != SV_GAME && t[0] == L'd') continue;      /* no line means Default, except in a profile */
+        if (!MultiByteToWideChar(CP_UTF8, 0, save_key(c), -1, key, PH_ARRAY(key))) continue;
+        changed++;
+        one_set = 1;
+        lstrcpyW(one, t);
+        k = app(o, k, key);
+        k = app(o, k, L"=");
+        k = app(o, k, t) + 1;
+    }
+    o[k] = 0;
+    /* one value alone keeps the comments of a hand-edited file */
+    if (changed && !k) WritePrivateProfileStringW(ws, NULL, NULL, ini);
+    else if (changed == 1) WritePrivateProfileStringW(ws, key, one_set ? one : NULL, ini);
+    else if (changed) WritePrivateProfileSectionW(ws, o, ini);
+out:
+    ph_free(done);
+    ph_free(o);
     ph_free(b);
 }
 
 /* loads into the plugged-in set and its battery values, then puts back whichever
    set was in force */
-void cfg_load_profile(const wchar_t *exe)
+static void load_from(const wchar_t *exe, const ph_ctl *only)
 {
-    wchar_t ws[160];
-    char s[200];
+    wchar_t ws[168];
     int was = dc_in;
+    cfg_open();
     cfg_dc_use(0);
-    sec_for(exe, ws, 160);
-    w2a(ws, s, sizeof s);
+    if (!exe) for (int i = 0, n = ph_ctl_count(); i < n; i++) if (!only || ph_ctl_at(i) == only) ph_ctl_at(i)->held = 0;
+    sec_for(exe, ws, PH_ARRAY(ws));
+    load_sec(ws, exe ? SV_GAME : SV_ALL, only);
     for (int i = 0, n = ph_ctl_count(); i < n; i++) {
         ph_ctl *c = ph_ctl_at(i);
-        if (!c->key || (c->flags & CF_NOSAVE)) continue;
-        if (exe && !(c->flags & CF_PROFILE)) continue;
-        char v[32];
-        if (!cfg_get_str(s, c->key, v, sizeof v)) continue;
-        if (!v[0] || v[0] == 'd') { c->active = 0; c->val = c->def; continue; }
-        c->val = PH_CLAMP(parse_int(v, c->def), c->min, c->max);
-        c->active = 1;
-        c->dirty = 1;
+        if (only && c != only) continue;
+        c->dc = 0;
+        c->dirty = 0;
     }
-    dc_load(exe);
+    dc_sec_for(exe, ws, PH_ARRAY(ws));
+    load_sec(ws, SV_DC, only);
     cfg_dc_use(was);
 }
 
-void cfg_save_profile(const wchar_t *exe)
+void cfg_load_profile(const wchar_t *exe) { load_from(exe, NULL); }
+
+void cfg_load_row(ph_ctl *c, const wchar_t *exe)
 {
-    wchar_t ws[160];
-    char s[200];
-    sec_for(exe, ws, 160);
-    w2a(ws, s, sizeof s);
+    c->active = c->dc = 0;
+    c->val = c->def;
+    load_from(NULL, c);
+    if (exe && exe[0]) load_from(exe, c);
+}
+
+static void save_to(const wchar_t *exe, int what)
+{
+    wchar_t ws[168];
+    cfg_open();
+    sec_for(exe, ws, PH_ARRAY(ws));
+    save_sec(ws, what);
+    if (what != SV_REST) {
+        dc_sec_for(exe, ws, PH_ARRAY(ws));
+        save_sec(ws, SV_DC);
+    }
     for (int i = 0, n = ph_ctl_count(); i < n; i++) {
         ph_ctl *c = ph_ctl_at(i);
-        if (!c->key || (c->flags & CF_NOSAVE)) continue;
-        if (c->type == CT_ACTION || c->type == CT_INFO || c->type == CT_HEADER) continue;
-        if (exe && !(c->flags & CF_PROFILE)) continue;
-        int32_t v;
-        if (cfg_dc_get(c, 0, &v)) cfg_set_int(s, c->key, v);
-        else cfg_set_str(s, c->key, "d");
+        if (!saves(c, what)) continue;
+        if (c->dirty || c->active) c->held = 0;     /* its line was written over */
         c->dirty = 0;
     }
-    dc_save(exe);
+}
+
+void cfg_save_profile(const wchar_t *exe) { save_to(exe, exe && exe[0] ? SV_GAME : SV_ALL); }
+
+/* with a game's profile in force its rows go into the profile and only the others
+   into the global section, so a game profile never leaks into global */
+void cfg_save_all(const wchar_t *exe)
+{
+    cfg_save_profile(exe);
+    if (exe && exe[0]) save_to(NULL, SV_REST);
+}
+
+void cfg_save_fresh(void)
+{
+    for (int i = 0, n = ph_ctl_count(); i < n; i++) ph_ctl_at(i)->held = 0;
+    forget = 1;
+    cfg_save();
+    forget = 0;
+}
+
+/* ---------- the per-game rows as they were ---------- */
+
+struct ph_kept {
+    int n;
+    struct { int32_t val, dc_val; uint8_t active, dc; } v[];
+};
+
+/* k: an earlier one to overwrite, or NULL */
+ph_kept *cfg_keep(ph_kept *k)
+{
+    int was = dc_in, n = ph_ctl_count();
+    if (!k && !(k = ph_alloc(sizeof *k + (size_t)n * sizeof k->v[0]))) return NULL;
+    if (!k->n) k->n = n;
+    cfg_dc_use(0);
+    for (int i = 0; i < k->n; i++) {
+        const ph_ctl *c = ph_ctl_at(i);
+        k->v[i].val = c->val; k->v[i].dc_val = c->dc_val;
+        k->v[i].active = c->active; k->v[i].dc = c->dc;
+    }
+    cfg_dc_use(was);
+    return k;
+}
+
+static void swap_kept(ph_kept *k)
+{
+    for (int i = 0; i < k->n; i++) {
+        ph_ctl *c = ph_ctl_at(i);
+        if (!cfg_dc_able(c)) continue;
+        int32_t v = c->val, d = c->dc_val;
+        uint8_t a = c->active, h = c->dc;
+        c->val = k->v[i].val; c->dc_val = k->v[i].dc_val;
+        c->active = k->v[i].active; c->dc = k->v[i].dc;
+        c->dirty = 0;
+        k->v[i].val = v; k->v[i].dc_val = d;
+        k->v[i].active = a; k->v[i].dc = h;
+    }
+}
+
+/* saves the global values, with the per-game rows as they were kept; the rows
+   themselves stay as they are */
+void cfg_save_kept(ph_kept *k)
+{
+    int was = dc_in;
+    cfg_dc_use(0);
+    swap_kept(k);
+    save_to(NULL, SV_ALL);
+    swap_kept(k);
+    cfg_dc_use(was);
+}
+
+/* ---------- high limits ask once ---------- */
+
+int32_t ph_ask_above(int32_t start, int32_t rated)
+{
+    int32_t p = start + (start / 4 > 5000 ? start / 4 : 5000);
+    if (p < rated) p = rated;
+    return (p + 999) / 1000 * 1000;
+}
+
+/* A value already past the point was the user's choice before. The answer is kept,
+   and read only when it matters. */
+int cfg_ask(ph_ctl *c, int32_t v)
+{
+    char k[96];
+    if (!c->ask || v <= c->ask || (c->active && c->val > c->ask)) return 0;
+    ph_snprintf(k, sizeof k, "ask.%s", c->key);
+    if (!cfg_get_int("global", k, 0)) return 1;
+    c->ask = 0;
+    return 0;
+}
+
+void cfg_ask_yes(ph_ctl *c)
+{
+    char k[96];
+    if (!c->ask) return;
+    ph_snprintf(k, sizeof k, "ask.%s", c->key);
+    cfg_set_int("global", k, 1);
+    c->ask = 0;
 }
 
 /* a game profile and its battery values */

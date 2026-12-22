@@ -1,9 +1,11 @@
 #include "phawx.h"
 #include <windowsx.h>
+#include <shellapi.h>
 #include <tpcshrd.h>
+#include <string.h>
 
 #define UI_W    380
-#define HDR_H   72
+#define HDR_H   86
 #define TAB_H   40
 #define FOOT_H  28
 #define PAD     16
@@ -12,9 +14,10 @@
 #define IND     20      /* label indent: the pin column */
 #define PIN_HIT 22      /* taps left of PAD + this hit the pin */
 
-enum { TM_ANIM = 1, TM_LIVE, TM_COMMIT, TM_TOAST, TM_HOLD, TM_EASE };
+enum { TM_ANIM = 1, TM_LIVE, TM_COMMIT, TM_TOAST, TM_HOLD, TM_EASE, TM_TRIAL };
 enum { WM_UI_SHOW = WM_APP + 40, WM_UI_TOAST, WM_UI_NAV, WM_UI_REFRESH, WM_UI_HOLD };
-enum { DR_NONE, DR_TAP, DR_SCROLL, DR_SLIDER, DR_CANCEL, DR_CURVE };   /* DR_CANCEL: slid off its tap */
+enum { DR_NONE, DR_TAP, DR_SCROLL, DR_SLIDER, DR_CANCEL, DR_CURVE,     /* DR_CANCEL: slid off its tap */
+       DR_KNOB };                       /* on a slider's track or a curve point, not yet clear what it becomes */
 
 #define C_BG     RGB(24, 24, 28)
 #define C_HDR    RGB(33, 33, 39)
@@ -66,6 +69,8 @@ static ph_ctl *hold_ctl;
 
 static ph_ctl *pend, *conf;
 static int32_t pend_v, conf_v;
+enum { CK_CHANGE, CK_HIGH, CK_MODE };   /* a risky change; above the row's ask point; keep the new screen mode? */
+static int conf_kind;
 static int conf_btn;
 static uint64_t last_live;
 static RECT rc_close, rc_yes, rc_no;
@@ -85,10 +90,16 @@ static uint64_t last_tick;
 
 static int ui_scale = 100;              /* Settings -> UI scale, % */
 
+/* a screen mode on trial: what it goes back to unless it is kept in time */
+#define TRIAL_MS 15000
+static struct { ph_ctl *c; int set, had; int32_t v; uint8_t dirty; uint64_t end; } trial;
+
 /* the fan curve being edited: its point under the cursor, and whether up / down
    change that point (A starts and ends editing) */
 static int cpt = 3;
 static ph_ctl *cedit;
+static uint8_t cstart[FAN_PTS];         /* the curve when the drag began, and where the point was grabbed */
+static int cgrab;
 
 /* Quick page: which set of values the rows show and change, plugged in or on
    battery; it follows the power source each time the menu opens */
@@ -206,11 +217,27 @@ static int ensure_bb(void)
 
 /* ---------- control helpers ---------- */
 
+static int vget(const ph_ctl *c, int32_t *v);
+
+/* a "..speed" slider whose "..mode" row (a fan, the GPD's or a plugin's) is not on Manual */
+static int idle_speed(const ph_ctl *c)
+{
+    int n = c->type == CT_SLIDER && c->key ? lstrlenA(c->key) - 5 : 0;
+    char k[96];
+    int32_t v;
+    if (n < 1 || n + 5 > (int)sizeof k || lstrcmpA(c->key + n, "speed")) return 0;
+    lstrcpynA(k, c->key, n + 1);
+    lstrcpyA(k + n, "mode");
+    const ph_ctl *m = ph_ctl_find(k);
+    if (!m || m->type != CT_CHOICE || !m->choices) return 0;
+    return !vget(m, &v) || lstrcmpiW(m->choices[v], L"Manual");
+}
+
 static int row_visible(const ph_ctl *c)
 {
     if (c->flags & CF_HIDDEN) return 0;
     if ((c->flags & CF_ADVANCED) && !ph_advanced()) return 0;
-    return 1;
+    return !idle_speed(c);
 }
 
 static int selectable(const ph_ctl *c) { return c->type != CT_HEADER && c->type != CT_INFO && c->type != CT_STATUS; }
@@ -230,7 +257,7 @@ static int has_default(const ph_ctl *c) { return c->key || c->type == CT_CURVE; 
 
 static int holdable(const ph_ctl *c)
 {
-    return c && has_default(c) && selectable(c) && c->type != CT_ACTION && !locked(c);
+    return c && has_default(c) && selectable(c) && (c->type != CT_ACTION || c->release) && !locked(c);
 }
 
 /* ... and it is away from Default */
@@ -269,7 +296,7 @@ static int page_rows(int pg, ph_ctl **out)
     int shown = 0;
     for (int i = 0; i < pin_count() && n < MAXROWS; i++) {
         ph_ctl *c = ph_ctl_find(pin_at(i));
-        if (!c || (c->flags & CF_HIDDEN) || !ph_ctl_pinnable(c)) continue;
+        if (!c || (c->flags & CF_HIDDEN) || !ph_ctl_pinnable(c) || idle_speed(c)) continue;
         out[n++] = c;
         shown++;
     }
@@ -298,9 +325,19 @@ static int32_t base_val(int i)
     return vget(c, &v) ? v : hwok[i] && in_force(c) ? hwv[i] : c->def;
 }
 
+/* the lowest clock of a zero_top row; its 0 means no limit, not a clock */
+static int32_t low_of(const ph_ctl *c)
+{
+    ph_clk *d = c->zero_top == 2 ? ph_gpu_clk() : ph_cpu_clk();
+    if (!c->zero_top) return c->min;
+    int32_t st = c->step > 0 ? c->step : 1, v = d ? (d->min_mhz + st - 1) / st * st : st;
+    return v < c->max ? v : st;
+}
+
 static void fmt_val(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 {
     b[0] = 0;
+    if (c->zero_top && v <= 0) { lstrcpynW(b, L"No limit", n); return; }
     if (c->fmt) { c->fmt(c, v, b, n); return; }
     if (c->type == CT_CHOICE && c->choices) {
         if (v >= 0 && v <= c->max && c->choices[v]) lstrcpynW(b, c->choices[v], n);
@@ -319,7 +356,7 @@ static void refresh_hw(int info_only)
         ph_ctl *c = rows[i];
         int live = c->type == CT_INFO || c->type == CT_STATUS;
         if (info_only && !live) continue;
-        if (!c->get || c->type == CT_HEADER || (!live && c->active)) {
+        if (!c->get || c->type == CT_HEADER || (!live && c->active && !c->failed)) {
             if (!info_only) hwok[i] = 0;
             continue;
         }
@@ -417,27 +454,72 @@ static void rebuild(void)
 
 /* ---------- applying ---------- */
 
+static void ask(ph_ctl *c, int32_t v, int kind)
+{
+    conf = c;
+    conf_v = v;
+    conf_kind = kind;
+    conf_btn = 0;
+    SetRectEmpty(&rc_yes);    /* the buttons move with the message: none until drawn */
+    SetRectEmpty(&rc_no);
+    inval();
+}
+
+/* A screen mode that cannot be seen must not need the screen to get rid of it: it
+   goes back by itself, and until it is kept nothing of it is saved. */
+static void trial_end(int keep)
+{
+    ph_ctl *c = trial.c;
+    if (!c) return;
+    trial.c = NULL;
+    KillTimer(hw, TM_TRIAL);
+    conf = NULL;
+    if (keep) cfg_mark_dirty();
+    else {
+        if (trial.had) cfg_dc_edit(c, trial.set, trial.v);
+        else cfg_dc_clear(c, trial.set);
+        c->dirty = trial.dirty;
+    }
+    if (vis) rebuild();
+    inval();
+}
+
+int ui_mode_trial(void) { return trial.c != NULL; }
+void ui_mode_revert(void) { trial_end(0); }
+
 static void apply_val(ph_ctl *c, int32_t v, int confirmed)
 {
     if (!c) return;
     /* switching a dangerous toggle off only undoes it, so it needs no confirmation */
     if ((c->flags & (CF_DANGER | CF_CONFIRM)) && !confirmed && !(c->type == CT_TOGGLE && v == 0)) {
-        conf = c;
-        conf_v = v;
-        conf_btn = 0;
-        SetRectEmpty(&rc_yes);    /* the buttons move with the message: none until drawn */
-        SetRectEmpty(&rc_no);
-        inval();
+        ask(c, v, CK_CHANGE);
         return;
     }
-    int seq = toast_seq;
-    int r = cfg_dc_edit(c, eset(), v);
+    if (cfg_ask(c, v)) {
+        if (!confirmed) { ask(c, v, CK_HIGH); return; }
+        cfg_ask_yes(c);
+    }
+    int seq = toast_seq, set = eset(), had = 0;
+    int32_t was = 0, hv;
+    uint8_t dirty = c->dirty;
+    int mode = (c->flags & CF_FLICKER) && !trial.c && !(c->get && !c->get(c, &hv) && hv == v);
+    if (mode) { had = vget(c, &was); if (bat_view(c)) had = c->dc; }
+    int r = cfg_dc_edit(c, set, v);
     if (r) {
         if (seq == toast_seq && c->type != CT_ACTION) {
             wchar_t m[96];
             ph_swprintf(m, PH_ARRAY(m), L"Could not apply %s", c->label ? c->label : L"setting");
             ui_toast(m);
         }
+    } else if (mode && in_force(c)) {
+        trial.c = c;
+        trial.set = set;
+        trial.had = had;
+        trial.v = was;
+        trial.dirty = dirty;
+        trial.end = ph_ms() + TRIAL_MS;
+        ask(c, v, CK_MODE);
+        SetTimer(hw, TM_TRIAL, 1000, NULL);
     } else if (!(c->flags & CF_NOSAVE) || c->type != CT_ACTION) {
         cfg_mark_dirty();
     }
@@ -470,7 +552,8 @@ static void set_pending(ph_ctl *c, int32_t v, int from_drag)
             if (cfg_dc_edit(c, eset(), v) == 0) cfg_mark_dirty();
         }
     }
-    if (!from_drag) SetTimer(hw, TM_COMMIT, 450, NULL);
+    /* a screen mode waits longer: stepping through the list must not switch at each one */
+    if (!from_drag) SetTimer(hw, TM_COMMIT, c->flags & CF_FLICKER ? 1000 : 450, NULL);
     inval();
 }
 
@@ -478,7 +561,7 @@ static void reset_sel(void)
 {
     if (sel < 0 || sel >= nrows) return;
     ph_ctl *c = rows[sel];
-    if (!has_default(c) || !selectable(c) || c->type == CT_ACTION || locked(c)) return;
+    if (!holdable(c)) return;
     if (pend == c) { pend = NULL; KillTimer(hw, TM_COMMIT); }
     int bat = bat_view(c);
     if (bat ? !c->dc : !vact(c)) return;
@@ -561,8 +644,7 @@ void ui_hold(int src, int down)
     if (!c) return;
     if (!resettable(c)) {
         if (locked(c)) ui_toast(L"Managed by AutoTDP");
-        else if (bat_view(c) && c->type != CT_ACTION) ui_toast(L"Already the same as plugged in");
-        else if (has_default(c) && c->type != CT_ACTION && !vact(c)) ui_toast(L"Already at Default");
+        else if (holdable(c)) ui_toast(bat_view(c) ? L"Already the same as plugged in" : L"Already at Default");
         return;
     }
     hold_start(src, HOLD_MS);
@@ -588,26 +670,10 @@ static void pin_sel(void)
     inval();
 }
 
-static void toggle_autotdp(void)
-{
-    ph_ctl *c = ph_ctl_find("auto.on");
-    int want = !autotdp_running();
-    if (c && !(c->flags & CF_HIDDEN) && c->type == CT_TOGGLE) {
-        /* the value in force, whichever set the menu shows */
-        if (ph_ctl_apply(c, want) == 0) cfg_mark_dirty();
-        app_tray_update();
-    } else {
-        if (want) autotdp_start(); else autotdp_stop();
-        app_tray_update();
-    }
-    ui_toast(autotdp_running() ? L"Phawx ON: AutoTDP running" : L"Phawx OFF: AutoTDP stopped");
-    if (vis) rebuild();
-    inval();
-}
-
 static void confirm_close(int yes)
 {
     ph_ctl *c = conf;
+    if (conf_kind == CK_MODE) { trial_end(yes); return; }
     conf = NULL;
     if (yes && c) apply_val(c, conf_v, 1);
     else if (vis) rebuild();
@@ -629,20 +695,6 @@ static void move_sel(int d)
     if (n >= 0) ensure_visible(sel);
 }
 
-static void switch_tab(int d)
-{
-    commit_pending();
-    cedit = NULL;
-    if (ntabs < 1) return;
-    int idx = 0;
-    for (int i = 0; i < ntabs; i++) if (tabs[i] == page) idx = i;
-    idx = (idx + d + ntabs) % ntabs;
-    page = tabs[idx];
-    sel = -1;
-    scroll = 0;
-    rebuild();
-}
-
 static void goto_tab(int idx)
 {
     if (idx < 0 || idx >= ntabs || tabs[idx] == page) return;
@@ -651,10 +703,26 @@ static void goto_tab(int idx)
     page = tabs[idx];
     sel = -1;
     scroll = 0;
+    if (page == PG_PLUGINS) plugins_page_opened();
     rebuild();
 }
 
+static void switch_tab(int d)
+{
+    if (ntabs < 1) return;
+    int idx = 0;
+    for (int i = 0; i < ntabs; i++) if (tabs[i] == page) idx = i;
+    goto_tab((idx + d + ntabs) % ntabs);
+}
+
 static ph_ctl *cur(void) { return (sel >= 0 && sel < nrows) ? rows[sel] : NULL; }
+
+static void step_choice(ph_ctl *c, int32_t v)
+{
+    if (v < c->min || v > c->max) return;
+    if (c->flags & CF_FLICKER) set_pending(c, v, 0);
+    else apply_val(c, v, 0);
+}
 
 static void adjust(int d)
 {
@@ -664,7 +732,13 @@ static void adjust(int d)
     int32_t b = pend == c ? pend_v : base_val(sel), v;
     switch (c->type) {
     case CT_SLIDER:
-        set_pending(c, b + d * c->step, 0);
+        v = b + d * c->step;
+        if (c->zero_top) {
+            /* "No limit" comes after the highest clock */
+            if (b <= 0) v = d < 0 ? c->max : 0;
+            else v = v > c->max ? 0 : v < low_of(c) ? low_of(c) : v;
+        }
+        set_pending(c, v, 0);
         break;
     case CT_TOGGLE:
         v = d > 0 ? 1 : 0;
@@ -672,11 +746,7 @@ static void adjust(int d)
         if (vget(c, &cv) && cv == v) return;
         apply_val(c, v, 0);
         break;
-    case CT_CHOICE:
-        v = b + d;
-        if (v < c->min || v > c->max) return;
-        apply_val(c, v, 0);
-        break;
+    case CT_CHOICE: step_choice(c, b + d); break;
     case CT_CURVE:
         cpt = PH_CLAMP(cpt + d, 0, FAN_PTS - 1);
         break;
@@ -696,15 +766,12 @@ static void activate(void)
     ph_ctl *c = cur();
     if (!c) return;
     if (locked(c)) { ui_toast(L"Managed by AutoTDP"); return; }
-    int32_t b = base_val(sel), v;
+    int32_t b = base_val(sel);
+    if (pend == c) { commit_pending(); return; }
     switch (c->type) {
-    case CT_SLIDER: commit_pending(); break;
     case CT_TOGGLE: apply_val(c, !b, 0); break;
-    case CT_CHOICE:
-        v = b + 1;
-        if (v > c->max) v = c->min;
-        apply_val(c, v, 0);
-        break;
+    /* no jump from the end of a list to its start, except between two */
+    case CT_CHOICE: step_choice(c, b == c->max && c->max - c->min == 1 ? c->min : b + 1); break;
     case CT_ACTION: apply_val(c, c->val, 0); break;
     case CT_CURVE: cedit = cedit == c ? NULL : c; break;
     }
@@ -743,8 +810,6 @@ void ui_nav(int a)
     case IN_BACK: ui_show(0); break;
     case IN_TAB_PREV: switch_tab(-1); break;
     case IN_TAB_NEXT: switch_tab(1); break;
-    case IN_AUX: toggle_autotdp(); break;
-    case IN_RESET: reset_sel(); break;
     case IN_PIN: pin_sel(); break;
     }
     inval();
@@ -803,7 +868,17 @@ static void update_live(void)
         ph_swprintf(t, PH_ARRAY(t), L"%d.%d W", st.power_mw / 1000, st.power_mw % 1000 / 100);
         join(live, PH_ARRAY(live), t);
     }
-    if (!live[0]) lstrcpynW(live, run ? L"AutoTDP waiting for a game" : L"No game detected", PH_ARRAY(live));
+    if (!live[0]) lstrcpynW(live, !fps_status() ? L"No frame rate without PresentMon" : run ? L"AutoTDP waiting for a game" :
+                            L"No game detected", PH_ARRAY(live));
+}
+
+/* whose settings every page shows and changes */
+static void set_line(wchar_t *b, int n)
+{
+    const wchar_t *p = app_profile();
+    int two = for_on && !(for_row.flags & CF_HIDDEN);
+    ph_swprintf(b, n, L"%s for %s", !two ? L"Settings" : eset() ? L"Battery settings" : L"Plugged-in settings",
+                p[0] ? p : L"all games");
 }
 
 /* ---------- drawing ---------- */
@@ -878,6 +953,13 @@ static COLORREF value_text(int i, wchar_t *b, int n)
         return C_DIM;
     }
     fmt_val(c, base_val(i), b, n);
+    if (c->failed && vact(c) && in_force(c)) {
+        wchar_t w[64], t[64];
+        lstrcpynW(w, b, PH_ARRAY(w));
+        if (hwok[i]) fmt_val(c, hwv[i], t, PH_ARRAY(t));
+        ph_swprintf(b, n, hwok[i] ? L"%s, not applied (%s)" : L"%s, not applied", w, t);
+        return C_DANGER;
+    }
     /* on battery with no value of its own: the plugged-in one */
     return bat_view(c) && !c->dc ? C_DIM : C_ACC;
 }
@@ -887,6 +969,21 @@ static void track_x(int *a, int *b)
 {
     *a = S(PAD) + S(IND) + S(8);
     *b = pw - S(PAD) - S(8);
+}
+
+/* "No limit" has a place of its own at the right end of a zero_top track */
+#define TOP_GAP 18
+
+static int knob_x(const ph_ctl *c, float v, int kx0, int kx1)
+{
+    int32_t lo = low_of(c);
+    if (c->zero_top) {
+        if (v <= 0) return kx1;
+        kx1 -= S(TOP_GAP);
+    }
+    if (c->max <= lo) return kx0;
+    int x = kx0 + (int)((v - (float)lo) * (float)(kx1 - kx0) / (float)(c->max - lo));
+    return PH_CLAMP(x, kx0, kx1);
 }
 
 static void draw_pin(HDC m, int cx, int cy, int filled, COLORREF col)
@@ -993,13 +1090,13 @@ static void draw_curve(HDC m, int i, int y, int h, int x0, int x1)
         int gy = curve_y(&g, p);
         fill(m, g.left, gy, g.right + 1, gy + 1, C_TRACK);
         ph_swprintf(t, PH_ARRAY(t), L"%d%%", p);
-        text(m, f_small, C_FAINT, t, x0, gy - S(8), g.left - S(6), gy + S(8), DT_RIGHT);
+        text(m, f_small, C_DIM, t, x0, gy - S(8), g.left - S(6), gy + S(8), DT_RIGHT);
     }
     for (int k = 0; k < FAN_PTS; k++) {
         int gx = curve_x(&g, k);
         fill(m, gx, g.top, gx + 1, g.bottom, C_ROW);
         ph_swprintf(t, PH_ARRAY(t), L"%d\x00B0", fan_point_temp(k));
-        text(m, f_small, on && k == cpt ? C_TEXT : C_FAINT, t, gx - S(20), g.bottom + S(4), gx + S(20), g.bottom + S(22), DT_CENTER);
+        text(m, f_small, on && k == cpt ? C_TEXT : C_DIM, t, gx - S(20), g.bottom + S(4), gx + S(20), g.bottom + S(22), DT_CENTER);
     }
     if (f->temp > 0) {
         int tx = temp_x(&g, f->temp);
@@ -1125,8 +1222,7 @@ static void draw_row(HDC m, int i, int y)
             ease_ok[i] = 0;
         }
         track_x(&kx0, &kx1);
-        int kx = range > 0 ? kx0 + (int)((fv - (float)c->min) * (float)(kx1 - kx0) / (float)range) : kx0;
-        kx = PH_CLAMP(kx, kx0, kx1);
+        int kx = knob_x(c, fv, kx0, kx1);
         int on = (vact(c) || pend == c) && !lk;
         COLORREF fillc = live == 2 ? C_TRY : live ? C_ACC : on ? C_ACC : C_FAINT;
         rrect(m, kx0, ty - S(2), kx1, ty + S(2), S(4), C_TRACK);
@@ -1139,10 +1235,11 @@ static void draw_row(HDC m, int i, int y)
         int optdef = (c->flags & CF_OPTIONAL) && !vact(c) && pend != c;
         int on = base_val(i) != 0;
         int lx = sx - S(8);
-        if (optdef || lk) {
-            const wchar_t *d = lk ? L"AutoTDP" : L"Default";
+        int bad = c->failed && vact(c) && in_force(c);
+        if (optdef || lk || bad) {
+            const wchar_t *d = lk ? L"AutoTDP" : bad ? L"Not applied" : L"Default";
             int dw = text_w(m, f_small, d);
-            text(m, f_small, lk ? C_ACC : C_DIM, d, lx - dw, y, lx, y + h, DT_RIGHT);
+            text(m, f_small, lk ? C_ACC : bad ? C_DANGER : C_DIM, d, lx - dw, y, lx, y + h, DT_RIGHT);
             lx -= dw + S(8);
         }
         row_vx[i] = sx;
@@ -1162,10 +1259,10 @@ static void draw_row(HDC m, int i, int y)
         row_vx[i] = vx;
         draw_label(m, f_body, lc, c, x0, lt, vx - S(8), lb);
         if (two) text(m, f_small, tone_color(tone), sub, x0, st, vx - S(8), sb, DT_LEFT);
-        COLORREF ac = lk ? C_FAINT : C_DIM;
-        text(m, f_body, ac, L"\x2039", vx, y, vx + aw, y + h, DT_LEFT);
+        int32_t cv = pend == c ? pend_v : base_val(i);
+        text(m, f_body, lk || cv <= c->min ? C_TRACK : C_DIM, L"\x2039", vx, y, vx + aw, y + h, DT_LEFT);
         text(m, f_body, vc, v, vx + aw, y, x1 - aw, y + h, DT_CENTER);
-        text(m, f_body, ac, L"\x203A", x1 - aw, y, x1, y + h, DT_RIGHT);
+        text(m, f_body, lk || cv >= c->max ? C_TRACK : C_DIM, L"\x203A", x1 - aw, y, x1, y + h, DT_RIGHT);
         break;
     }
     case CT_ACTION: {
@@ -1216,12 +1313,24 @@ static void draw_confirm(HDC m)
     int t = top_y(), vh = view_h();
     fill(m, 0, t, pw, t + vh, C_SHADE);
     int bx0 = S(20), bx1 = pw - S(20);
-    wchar_t v[64], msg[640];
+    wchar_t v[64], up[64], msg[640];
     v[0] = 0;
     if (conf->type == CT_SLIDER || conf->type == CT_CHOICE || conf->type == CT_TOGGLE)
         fmt_val(conf, conf_v, v, PH_ARRAY(v));
     const wchar_t *lbl = conf->label ? conf->label : L"Apply";
-    if (conf->desc) lstrcpynW(msg, conf->desc, PH_ARRAY(msg));
+    const wchar_t *head = NULL, *no = L"Cancel", *yes = conf->type == CT_TOGGLE ? L"Turn on" : L"Yes";
+    if (conf_kind == CK_MODE) {
+        uint64_t t0 = ph_ms();
+        head = L"Keep this mode?";
+        no = L"Go back";
+        yes = L"Keep";
+        ph_swprintf(msg, PH_ARRAY(msg), L"%s: %s. Without an answer the old one comes back in %d s.", lbl, v,
+                    trial.end > t0 ? (int)((trial.end - t0 + 999) / 1000) : 0);
+    } else if (conf_kind == CK_HIGH) {
+        fmt_val(conf, conf->ask, up, PH_ARRAY(up));
+        head = L"Go this high?";
+        ph_swprintf(msg, PH_ARRAY(msg), L"%s above %s means more heat and noise than this device is set up for. Asked only once.", lbl, up);
+    } else if (conf->desc) lstrcpynW(msg, conf->desc, PH_ARRAY(msg));
     else if (v[0]) ph_swprintf(msg, PH_ARRAY(msg), L"Set %s to %s? This can cause instability.", lbl, v);
     else ph_swprintf(msg, PH_ARRAY(msg), L"%s? This cannot be undone.", lbl);
     /* three lines fit; a longer message (plugin warnings) grows the box, up to the view */
@@ -1236,7 +1345,7 @@ static void draw_confirm(HDC m)
     if (by < t) by = t;
     rrect(m, bx0, by, bx1, by + bh, S(16), C_ROW);
     int danger = (conf->flags & CF_DANGER) != 0;
-    text(m, f_bold, danger ? C_DANGER : C_TEXT, danger ? L"Confirm change" : L"Are you sure?",
+    text(m, f_bold, danger ? C_DANGER : C_TEXT, head ? head : danger ? L"Confirm change" : L"Are you sure?",
          bx0 + S(16), by + S(12), bx1 - S(16), by + S(40), DT_LEFT);
     SetRect(&mr, bx0 + S(16), by + S(44), bx1 - S(16), by + S(112) + bh - S(176));
     SelectObject(m, f_body);
@@ -1250,8 +1359,8 @@ static void draw_confirm(HDC m)
     else rrect(m, rc_yes.left - S(2), rc_yes.top - S(2), rc_yes.right + S(2), rc_yes.bottom + S(2), S(12), yc);
     rrect(m, rc_no.left, rc_no.top, rc_no.right, rc_no.bottom, S(10), C_SEL);
     rrect(m, rc_yes.left, rc_yes.top, rc_yes.right, rc_yes.bottom, S(10), C_SEL);
-    text(m, f_bold, C_TEXT, L"Cancel", rc_no.left, rc_no.top, rc_no.right, rc_no.bottom, DT_CENTER);
-    text(m, f_bold, yc, danger ? L"Apply" : L"Turn on", rc_yes.left, rc_yes.top, rc_yes.right, rc_yes.bottom, DT_CENTER);
+    text(m, f_bold, C_TEXT, no, rc_no.left, rc_no.top, rc_no.right, rc_no.bottom, DT_CENTER);
+    text(m, f_bold, yc, danger ? L"Apply" : yes, rc_yes.left, rc_yes.top, rc_yes.right, rc_yes.bottom, DT_CENTER);
 }
 
 /* tab widths follow their labels, so eight names fit without ellipses */
@@ -1269,6 +1378,30 @@ static void layout_tabs(HDC m)
         tab_r[k] = k == ntabs - 1 ? pw : r;
         x = tab_r[k];
     }
+}
+
+/* what the selected row reacts to, and how to close the menu */
+static void foot_hint(wchar_t *b, int n)
+{
+    ph_ctl *c = cur();
+    int pad = input_has_pad(), pin = c && ph_ctl_pinnable(c), pinned = pin && pin_has(c->key), hold = c && resettable(c);
+    const wchar_t *t = L"LB / RB pages  \x00B7  B closes";
+    if (conf) t = pad ? L"A confirms  \x00B7  B cancels" : L"";
+    else if (hold_progress() >= 0) t = L"Keep holding to restore Default";
+    else if (c && locked(c)) t = L"Locked while AutoTDP runs";
+    else if (!pad) {
+        /* the panel never takes the keyboard from the game, so Esc cannot close it */
+        ph_swprintf(b, n, L"%sClose: \x00D7 above%s", hold ? L"Hold a row: Default  \x00B7  " : L"",
+                    app_menu_key() ? L" or Ctrl+Alt+P" : L"");
+        return;
+    }
+    else if (c && c->type == CT_CURVE && cedit == c) t = L"Up / Down: fan speed  \x00B7  A or B: done";
+    else if (c && c->type == CT_CURVE)
+        t = hold ? L"Left / Right: point  \x00B7  A: edit  \x00B7  Hold X: Default" : L"Left / Right: point  \x00B7  A: edit";
+    else if (hold && pin) t = pinned ? L"Hold X or R: Default  \x00B7  Y unpins" : L"Hold X or R: Default  \x00B7  Y pins";
+    else if (hold) t = L"Hold X or R to restore Default";
+    else if (pin) t = pinned ? L"Y removes from Quick  \x00B7  LB / RB pages" : L"Y pins to Quick  \x00B7  LB / RB pages";
+    lstrcpynW(b, t, n);
 }
 
 static void render(HDC m)
@@ -1290,9 +1423,17 @@ static void render(HDC m)
     }
 
     fill(m, 0, 0, pw, S(HDR_H), C_HDR);
-    int run = autotdp_running();
-    text(m, f_title, run ? C_ACC : C_TEXT, run ? L"Phawx ON" : L"Phawx OFF", S(PAD), S(8), pw - S(56), S(42), DT_LEFT);
-    text(m, f_small, C_DIM, live, S(PAD), S(42), pw - S(56), S(64), DT_LEFT);
+    /* green only while AutoTDP can do something; the words beside it say what is on or off */
+    int run = autotdp_running(), ps = run ? fps_status() : 0, on = run && ps != 0 && ps != 1;
+    const wchar_t *nm = on ? L"Phawx ON" : L"Phawx OFF";
+    wchar_t sl[128];
+    int tx = S(PAD) + text_w(m, f_title, nm) + S(10);
+    text(m, f_title, on ? C_ACC : C_TEXT, nm, S(PAD), S(6), pw - S(56), S(38), DT_LEFT);
+    text(m, f_small, run && !on ? C_TRY : C_DIM, on ? L"AutoTDP on" : run ? L"AutoTDP has no frame rate" : L"AutoTDP off",
+         tx, S(13), pw - S(56), S(35), DT_LEFT);
+    set_line(sl, PH_ARRAY(sl));
+    text(m, f_small, eset() != cfg_dc_in() ? C_TRY : C_TEXT, sl, S(PAD), S(39), pw - S(56), S(57), DT_LEFT);
+    text(m, f_small, C_DIM, live, S(PAD), S(57), pw - S(56), S(75), DT_LEFT);
     draw_close(m);
 
     fill(m, 0, S(HDR_H), pw, t, C_HDR);
@@ -1300,7 +1441,7 @@ static void render(HDC m)
     layout_tabs(m);
     for (int k = 0; k < ntabs; k++) {
         int l = tab_l[k], r = tab_r[k], cur_t = tabs[k] == page;
-        const wchar_t *nm = tab_names[tabs[k]];
+        nm = tab_names[tabs[k]];
         text(m, f_tab, cur_t ? C_TEXT : C_DIM, nm, l, S(HDR_H), r, t - S(4), DT_CENTER);
         if (cur_t) {
             int half = text_w(m, f_tab, nm) / 2 + S(4), mid = (l + r) / 2;
@@ -1311,19 +1452,8 @@ static void render(HDC m)
 
     int fy = ph_h - S(FOOT_H);
     fill(m, 0, fy, pw, ph_h, C_HDR);
-    const wchar_t *hint = L"LB / RB pages  \x00B7  B closes";
-    ph_ctl *c = cur();
-    int pin = c && ph_ctl_pinnable(c), pinned = pin && pin_has(c->key);
-    if (conf) hint = L"A confirms  \x00B7  B cancels";
-    else if (c && c->type == CT_CURVE && cedit == c) hint = L"Up / Down: fan speed  \x00B7  A or B: done";
-    else if (c && c->type == CT_CURVE && hold_progress() < 0)
-        hint = resettable(c) ? L"Left / Right: point  \x00B7  A: edit  \x00B7  Hold X: Default" : L"Left / Right: point  \x00B7  A: edit";
-    else if (c && locked(c)) hint = L"Locked while AutoTDP runs";
-    else if (hold_progress() >= 0) hint = L"Keep holding to restore Default";
-    else if (resettable(c) && pin) hint = pinned ? L"Hold X or R: Default  \x00B7  Y unpins" : L"Hold X or R: Default  \x00B7  Y pins";
-    else if (resettable(c)) hint = L"Hold X or R to restore Default";
-    else if (pin) hint = pinned ? L"Y removes from Quick  \x00B7  LB / RB pages" : L"Y pins to Quick  \x00B7  LB / RB pages";
-    text(m, f_small, C_FAINT, hint, S(PAD), fy, pw - S(PAD), ph_h, DT_CENTER);
+    foot_hint(sl, PH_ARRAY(sl));
+    text(m, f_small, C_DIM, sl, S(PAD), fy, pw - S(PAD), ph_h, DT_CENTER);
 
     if (conf) draw_confirm(m);
 
@@ -1407,6 +1537,18 @@ static void toast_hide(void)
     if (toast_hw) { KillTimer(toast_hw, TM_TOAST); ShowWindow(toast_hw, SW_HIDE); }
 }
 
+/* Over a game that has the screen to itself the menu can be open without being seen,
+   and takes the buttons all the same: a sound says so, once for each game. */
+static void full_screen_note(void)
+{
+    static HWND told;
+    HWND fg = GetForegroundWindow();
+    QUERY_USER_NOTIFICATION_STATE q;
+    if (fg == told || FAILED(SHQueryUserNotificationState(&q)) || q != QUNS_RUNNING_D3D_FULL_SCREEN) return;
+    told = fg;
+    MessageBeep(MB_ICONASTERISK);
+}
+
 void ui_show(int show)
 {
     if (!hw) return;
@@ -1424,6 +1566,7 @@ void ui_show(int show)
         InterlockedExchange(&vis, 1);
         fps_start();
         input_menu_open(1);
+        full_screen_note();
         update_live();
         last_tick = 0;
         live_ms = autotdp_running() ? 250 : 500;
@@ -1434,7 +1577,9 @@ void ui_show(int show)
         SetTimer(hw, TM_ANIM, 10, NULL);
     } else {
         if (!vis) return;
+        if (pend && (pend->flags & CF_FLICKER)) pend = NULL;    /* a mode nobody could keep */
         commit_pending();
+        trial_end(0);
         conf = NULL;
         cedit = NULL;
         drag = DR_NONE;
@@ -1455,16 +1600,10 @@ void ui_show_page(int pg)
 {
     if (!hw || !on_ui() || pg < 0 || pg >= PG_COUNT) return;
     ui_show(1);
-    if (!vis || page == pg) return;
-    for (int i = 0; i < ntabs; i++)
-        if (tabs[i] == pg) {
-            page = pg;
-            sel = -1;
-            scroll = 0;
-            rebuild();
-            if (sel >= 0) ensure_visible(sel);
-            inval();
-        }
+    if (!vis) return;
+    for (int i = 0; i < ntabs; i++) if (tabs[i] == pg) goto_tab(i);
+    if (sel >= 0) ensure_visible(sel);
+    inval();
 }
 
 void ui_toggle(void)
@@ -1541,7 +1680,7 @@ void ui_toast(const wchar_t *msg)
     toast_seq++;
     if (vis) {
         toast_on = 1;
-        SetTimer(hw, TM_TOAST, 2500, NULL);
+        SetTimer(hw, TM_TOAST, 1500 + 40 * (UINT)lstrlenW(toast_msg), NULL);
         inval();
     } else {
         show_toast_window();
@@ -1593,12 +1732,17 @@ static void slider_to(int i, int x)
     ph_ctl *c = rows[i];
     int kx0, kx1;
     track_x(&kx0, &kx1);
-    int range = c->max - c->min;
+    int32_t lo = low_of(c);
+    if (c->zero_top) {
+        kx1 -= S(TOP_GAP);
+        if (x > kx1 + S(TOP_GAP) / 2) { set_pending(c, 0, 1); return; }
+    }
+    int range = c->max - lo;
     if (range <= 0 || kx1 <= kx0) return;
     int px = PH_CLAMP(x, kx0, kx1) - kx0;
     int st = c->step > 0 ? c->step : 1;
     int64_t raw = (int64_t)px * range / (kx1 - kx0);
-    int32_t v = c->min + (int32_t)((raw + st / 2) / st) * st;
+    int32_t v = lo + (int32_t)((raw + st / 2) / st) * st;
     set_pending(c, v, 1);
 }
 
@@ -1619,25 +1763,35 @@ static int in_graph(int i, int y)
     return rows[i]->type == CT_CURVE && y >= top_y() + row_y[i] - scroll + S(40);
 }
 
-/* touch and mouse: the point nearest the press follows the finger up and down */
+/* Touch and mouse: the point pressed follows the finger up and down. Each move starts
+   from the curve as it was, so neighbours pushed aside come back with it. */
 static void curve_drag(int i, int y, int save)
 {
     RECT g;
     ph_fan *f = rows[i]->ctx;
     curve_box(top_y() + row_y[i] - scroll, row_h[i], &g);
     if (g.bottom <= g.top) return;
-    int pct = (g.bottom - y) * 100 / (g.bottom - g.top);
+    int pct = (g.bottom - y + cgrab) * 100 / (g.bottom - g.top);
     pct = (PH_CLAMP(pct, 0, 100) + 2) / 5 * 5;
+    memcpy(f->pt, cstart, sizeof cstart);
     fan_curve_point(f, cpt, pct, save);
     inval();
 }
 
-static void curve_pick(int i, int x)
+/* selects the point at x; 1 = the press is on it, so moving drags it */
+static int curve_pick(int i, int x, int y)
 {
     RECT g;
+    const ph_fan *f = rows[i]->ctx;
     curve_box(top_y() + row_y[i] - scroll, row_h[i], &g);
     int w = g.right - g.left;
-    if (w > 0) cpt = PH_CLAMP(((x - g.left) * (FAN_PTS - 1) + w / 2) / w, 0, FAN_PTS - 1);
+    if (w <= 0) return 0;
+    int k = PH_CLAMP(((x - g.left) * (FAN_PTS - 1) + w / 2) / w, 0, FAN_PTS - 1);
+    int dx = x - curve_x(&g, k), dy = y - curve_y(&g, f->pt[k]);
+    cpt = k;
+    cgrab = dy;
+    memcpy(cstart, f->pt, sizeof cstart);
+    return dx >= -S(20) && dx <= S(20) && dy >= -S(20) && dy <= S(20);
 }
 
 /* a press that moves further than this is no longer a tap or a hold */
@@ -1666,18 +1820,13 @@ static void press(int x, int y, int hold)
     if (conf) { down_row = -1; drag = DR_NONE; inval(); return; }
     sel = i;
     ph_ctl *c = rows[i];
-    if (in_graph(i, y)) {
-        drag = DR_CURVE;
-        cedit = NULL;
-        curve_pick(i, x);
-        curve_drag(i, y, 0);
-    } else if (on_pin(i, x, y)) {
-        /* the pin reacts to a tap; holding it does not reset anything */
-    } else if (c->type == CT_SLIDER && !locked(c) && in_track(i, y)) {
-        drag = DR_SLIDER;
-        KillTimer(hw, TM_COMMIT);
-        slider_to(i, x);
-    } else if (holdable(c)) {
+    if (c->type == CT_SLIDER && !locked(c) && in_track(i, y)) {
+        drag = DR_KNOB;
+    } else if (!on_pin(i, x, y) && holdable(c)) {      /* the pin reacts to a tap only */
+        if (in_graph(i, y)) {
+            cedit = NULL;
+            if (curve_pick(i, x, y)) drag = DR_KNOB;
+        }
         hold_start(HOLD_PTR, hold);
     }
     inval();
@@ -1687,6 +1836,16 @@ static void move(int x, int y)
 {
     if (drag == DR_SLIDER && sel >= 0 && sel < nrows) { slider_to(sel, x); return; }
     if (drag == DR_CURVE && sel >= 0 && sel < nrows) { curve_drag(sel, y, 0); return; }
+    /* a swipe that only happens to start on a slider or beside a point scrolls */
+    if (drag == DR_KNOB && moved(x, y) && sel >= 0 && sel < nrows) {
+        int side = x > down_x ? x - down_x : down_x - x, up = y > down_y ? y - down_y : down_y - y;
+        hold_stop(HOLD_PTR);
+        if (rows[sel]->type == CT_CURVE) drag = up >= side ? DR_CURVE : DR_CANCEL;
+        else if (side > up) { drag = DR_SLIDER; KillTimer(hw, TM_COMMIT); }
+        else drag = DR_SCROLL;
+        move(x, y);
+        return;
+    }
     /* sliding sideways cancels the tap and the hold; up or down scrolls the list */
     if ((drag == DR_TAP || drag == DR_CANCEL) && moved(x, y)) {
         hold_stop(HOLD_PTR);
@@ -1722,16 +1881,14 @@ static void tap(int x, int y)
     if (i < 0 || i != down_row || i != sel) return;
     ph_ctl *c = rows[i];
     if (on_pin(i, x, y)) { pin_sel(); return; }
+    if (c->type == CT_SLIDER && !locked(c) && in_track(i, y)) { slider_to(i, x); commit_pending(); return; }
     if (locked(c)) { ui_toast(L"Managed by AutoTDP"); return; }
     if (c->type == CT_CHOICE) {
         int aw = S(24);
-        if (x >= row_vx[i] - S(8) && x < row_vx[i] + aw) {
-            int32_t v = base_val(i) - 1;
-            if (v < c->min) v = c->max;
-            apply_val(c, v, 0);
-        } else {
-            activate();
-        }
+        int32_t v = pend == c ? pend_v : base_val(i);
+        if (x >= row_vx[i] - S(8) && x < row_vx[i] + aw) step_choice(c, v - 1);
+        else if (x >= pw - S(PAD) - aw) step_choice(c, v + 1);
+        else activate();
     } else if (c->type == CT_TOGGLE || c->type == CT_ACTION) {
         activate();
     }
@@ -1739,8 +1896,9 @@ static void tap(int x, int y)
 
 static void release(int x, int y)
 {
+    if (drag == DR_KNOB) move(x, y);        /* a quick swipe can end without a move of its own */
     hold_stop(HOLD_PTR);
-    int d = drag;
+    int d = drag == DR_KNOB ? DR_TAP : drag;
     drag = DR_NONE;
     if (d == DR_SLIDER) commit_pending();
     else if (d == DR_CURVE && sel >= 0 && sel < nrows) curve_drag(sel, y, 1);
@@ -1764,25 +1922,6 @@ static void pt_client(LPARAM l, int *x, int *y)
     ScreenToClient(hw, &p);
     *x = p.x;
     *y = p.y;
-}
-
-static void key(WPARAM vk, LPARAM l)
-{
-    int shift = GetKeyState(VK_SHIFT) < 0;
-    switch (vk) {
-    case 'R': if (!(l & (1 << 30))) ui_hold(HOLD_KEY, 1); break;   /* bit 30: autorepeat */
-    case VK_UP: ui_nav(IN_UP); break;
-    case VK_DOWN: ui_nav(IN_DOWN); break;
-    case VK_LEFT: ui_nav(IN_LEFT); break;
-    case VK_RIGHT: ui_nav(IN_RIGHT); break;
-    case VK_RETURN: case VK_SPACE: ui_nav(IN_OK); break;
-    case VK_ESCAPE: ui_nav(IN_BACK); break;
-    case VK_TAB: ui_nav(shift ? IN_TAB_PREV : IN_TAB_NEXT); break;
-    case VK_PRIOR: ui_nav(IN_TAB_PREV); break;
-    case VK_NEXT: ui_nav(IN_TAB_NEXT); break;
-    case VK_DELETE: case VK_BACK: ui_nav(IN_RESET); break;
-    case VK_F2: ui_nav(IN_AUX); break;
-    }
 }
 
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -1851,17 +1990,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
             inval();
         }
         return 0;
-    case WM_KEYDOWN:
-    case WM_SYSKEYDOWN:
-        if (m == WM_KEYDOWN || w == VK_F10) { key(w, l); return 0; }
-        break;
-    case WM_KEYUP:
-        if (w == 'R') ui_hold(HOLD_KEY, 0);
-        break;
     case WM_TIMER:
         switch (w) {
         case TM_ANIM: anim_step(); break;
         case TM_COMMIT: commit_pending(); break;
+        case TM_TRIAL: if (!trial.c || ph_ms() >= trial.end) trial_end(0); inval(); break;
         case TM_TOAST: KillTimer(h, TM_TOAST); toast_on = 0; inval(); break;
         case TM_HOLD: hold_tick(); break;
         case TM_LIVE: {
@@ -1894,7 +2027,6 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_UI_TOAST:
         if (l) { ui_toast((const wchar_t *)l); ph_free((void *)l); }
         return 0;
-    case WM_DISPLAYCHANGE: ui_refresh(); return 0;
     case WM_CLOSE: ui_show(0); return 0;
     case WM_DESTROY:
         KillTimer(h, TM_ANIM);
@@ -1911,6 +2043,31 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         return 0;
     }
     return DefWindowProcW(h, m, w, l);
+}
+
+static int sub_cap(const ph_ctl *c, wchar_t *b, int n)
+{
+    (void)c;
+    lstrcpynW(b, L"CPU max clock on the Quick page sets it too", n);
+    return TONE_DIM;
+}
+
+/* The rows whose 0 lifts a clock limit. Without a clock control of its own the CPU's
+   is Windows' limit, which has a row on the CPU page as well: that one says so. */
+static void clock_limits(void)
+{
+    static const struct { const char *key; uint8_t gpu, win; } k[] = {
+        { "auto.cpumax", 0, 0 }, { "auto.cpuceil", 0, 0 }, { "auto.gpumax", 1, 0 }, { "auto.gpuceil", 1, 0 },
+        { "cpu.freqcap", 0, 1 }, { "cpu.freqcap_p", 0, 1 },
+    };
+    const ph_clk *d = ph_cpu_clk();
+    int win = d && d->name && !lstrcmpW(d->name, L"Windows frequency cap");
+    for (int i = 0; i < PH_ARRAY(k); i++) {
+        ph_ctl *c = ph_ctl_find(k[i].key);
+        if (!c) continue;
+        c->zero_top = 1 + (k[i].gpu & 1);
+        if (k[i].win && win) c->sub = sub_cap;
+    }
 }
 
 void ui_init(HINSTANCE hi)
@@ -1939,6 +2096,7 @@ void ui_init(HINSTANCE hi)
     }
     toast_hw = CreateWindowExW(ex, L"PhawxON.toast", PH_APPNAME_W, WS_POPUP, 0, 0, 1, 1, NULL, NULL, hi, NULL);
     lstrcpynW(live, L"", PH_ARRAY(live));
+    clock_limits();
     /* the plugged in / on battery switch, on machines with a battery */
     SYSTEM_POWER_STATUS ps;
     if (!GetSystemPowerStatus(&ps) || ps.BatteryFlag != 128) {

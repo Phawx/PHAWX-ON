@@ -59,6 +59,18 @@ int drv_open(void)
     return rc;
 }
 
+/* opens and closes it again: the rows that need it are only made at start */
+int drv_came_back(void)
+{
+    int ok = 0;
+    if (!cs_ready) return 0;
+    EnterCriticalSection(&cs);
+    for (int i = 0; !g_drv && !ok && i < PH_ARRAY(providers); i++)
+        if ((ok = providers[i]->open() == 0) != 0) providers[i]->close();
+    LeaveCriticalSection(&cs);
+    return ok;
+}
+
 int drv_ok(void)
 {
     return g_drv != NULL;
