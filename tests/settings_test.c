@@ -218,6 +218,22 @@ static void test_profile_list(void)
     CHECK(n == before && !cfg_get_int("dc:game:a.exe", "cpu.tdp", 0));
 }
 
+/* the notes about modes that were added to a screen: all of one screen go at once */
+static void test_notes(void)
+{
+    ini_reset(); fresh();
+    CHECK(!cfg_any("intel.modes"));
+    cfg_set_str("intel.modes", "a1.1600x900", "1");
+    cfg_set_str("intel.modes", "a1.1280x720", "1");
+    cfg_set_str("intel.modes", "a12.1280x720", "1");
+    CHECK(cfg_any("intel.modes"));
+    cfg_del_like("intel.modes", "a1.");
+    CHECK(!wcscmp(ini_get(L"intel.modes", L"a1.1600x900"), L"<none>") && !wcscmp(ini_get(L"intel.modes", L"a1.1280x720"), L"<none>"));
+    CHECK(!wcscmp(ini_get(L"intel.modes", L"a12.1280x720"), L"1") && cfg_any("intel.modes"));
+    cfg_set_str("intel.modes", "a12.1280x720", NULL);
+    CHECK(!cfg_any("intel.modes"));
+}
+
 int main(void)
 {
     ph_register_ctls(t_ctls, PH_ARRAY(t_ctls));
@@ -228,6 +244,7 @@ int main(void)
     test_front();
     test_ask();
     test_profile_list();
+    test_notes();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

@@ -790,9 +790,10 @@ static int ig_init(void)
     if (igcl.enumdev(api, &n, devs) != CTL_OK) { unload(); return 0; }
 
     int have_i = 0, have_d = 0;
+    ph_igcl all[MAX_GPU];
     for (uint32_t i = 0; i < n && i < 8 && ngpu < MAX_GPU; i++) {
         ctl_device_adapter_properties_t p;
-        LUID luid;
+        LUID luid = { 0 };
         memset(&p, 0, sizeof p);
         p.Size = sizeof p;
         p.pDeviceID = &luid;
@@ -814,13 +815,12 @@ static int ig_init(void)
         if (jr_get(JR_BOOT, jname(g), &g->left, sizeof g->left) != sizeof g->left) memset(&g->left, 0, sizeof g->left);
         left_offset(g);
         find_freq(g);
+        all[ngpu] = (ph_igcl){ devs[i], luid, p.pci_device_id };
         gpus[ngpu++] = g;
         if (integ) have_i = 1; else have_d = 1;
     }
     if (!ngpu) { unload(); return 0; }
     for (int i = 0; i < ngpu; i++) setup(gpus[i], i);
-    void *all[MAX_GPU];
-    for (int i = 0; i < ngpu; i++) all[i] = gpus[i]->dev;
     intel_display_init(lib, all, ngpu);
     return 0;
 }

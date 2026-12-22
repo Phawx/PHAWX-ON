@@ -110,13 +110,21 @@ $(DPT): tests/display_test.c src/gpu/amd_display.c src/gpu/intel_display.c src/p
 	$(CC) -O1 -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type \
 		-DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc -o $@ $< src/gpu/amd_display.c build/dpt.o -luser32 -lgdi32
 
+# the screen's own rows and the modes that are added to it (tests/screen_test.c)
+SCT = build/screen_test.exe
+$(SCT): tests/screen_test.c src/sys/display.c src/phawx.h
+	@mkdir -p build
+	$(CC) -O1 -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type \
+		-DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc -o $@ $< -luser32 -lgdi32
+
 WINERUN = $(if $(filter Windows_NT,$(OS)),,WINEDEBUG=-all wine )
-sim: $(SIM) $(GPT) $(TCT) $(LDT) $(DPT)
+sim: $(SIM) $(GPT) $(TCT) $(LDT) $(DPT) $(SCT)
 	$(WINERUN)$(SIM) $(SIM_ARGS)
 	$(WINERUN)$(GPT)
 	$(WINERUN)$(TCT)
 	$(WINERUN)$(LDT)
 	$(WINERUN)$(DPT)
+	$(WINERUN)$(SCT)
 
 # the overlay's logic and the HID gamepads, with the real code on Windows' own functions
 UITEST = build/test/ui_test.exe build/test/hotkeys_test.exe build/test/input_test.exe

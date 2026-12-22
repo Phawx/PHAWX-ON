@@ -3,8 +3,9 @@
 
 extern ph_backend bk_display;
 
-#define MAX_RATES 16
-#define MAX_RES   24
+#define MAX_RATES 24
+#define MAX_RES   40
+#define MAX_NEW   16
 
 typedef struct { int w, h; } res_t;
 
@@ -12,6 +13,8 @@ typedef struct { int w, h; } res_t;
 typedef struct lists {
     wchar_t dev[CCHDEVICENAME];
     char    mon[17];            /* its maker and model, "BOE0A1B" */
+    int     ven;                /* PCI vendor of the graphics card it is on */
+    int     w, h;               /* its own size */
     int     nrates, nmodes, rates[MAX_RATES];
     res_t   modes[MAX_RES];
 } lists;
@@ -20,6 +23,9 @@ static lists now, next;
 static wchar_t rate_txt[MAX_RATES][12], res_txt[MAX_RES][16];
 static const wchar_t *rate_ch[MAX_RATES + 1];
 static const wchar_t *res_ch[MAX_RES + 1];
+static res_t new_res[MAX_NEW];
+static wchar_t new_txt[MAX_NEW][16];
+static const wchar_t *new_ch[MAX_NEW + 1];
 static int applied_rate, applied_res;
 
 static int row_rate(void);      /* the Refresh rate row's choice in Hz, 0 = Default */
@@ -152,7 +158,74 @@ static void fmt_cur(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 static void rel_rate(ph_ctl *c);
 static void rel_res(ph_ctl *c);
 
-enum { K_RATE, K_HDR, K_RES, K_CUR, K_N };
+/* ---------- modes that the screen does not list ----------
+   A smaller picture or a slower screen needs less power. The graphics driver of the screen
+   that the rows above are about adds them; Windows then lists them like any other, and
+   choosing one asks whether to keep it. No data of the screen itself is changed. */
+
+static int gpu_modes(int op, const ph_screen *s, int w, int h, int hz)
+{
+    return now.ven == 0x1002 ? radeon_modes(op, s, w, h, hz) : now.ven == 0x8086 ? intel_modes(op, s, w, h, hz) : op == MD_CAN ? 0 : MD_REFUSED;
+}
+
+/* the first target of the primary screen; all of its fields may be missing but the mode */
+#define PATHS 16
+static int paths(DISPLAYCONFIG_PATH_INFO p[PATHS])
+{
+    DISPLAYCONFIG_MODE_INFO m[2 * PATHS];
+    UINT32 np = PATHS, nm = PH_ARRAY(m);
+    return QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, p, &nm, m, NULL) ? 0 : (int)np;
+}
+
+static void screen(ph_screen *s)
+{
+    DISPLAYCONFIG_PATH_INFO p[PATHS];
+    DEVMODEW cur;
+    ZeroMemory(s, sizeof *s);
+    lstrcpyA(s->mon, now.mon);
+    if (!cur_mode(&cur)) { s->w = (int)cur.dmPelsWidth; s->h = (int)cur.dmPelsHeight; s->hz = (int)cur.dmDisplayFrequency; }
+    int n = paths(p);
+    s->only = n == 1;
+    for (int i = 0; i < n; i++) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME d = { .header = { DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof d, p[i].sourceInfo.adapterId, p[i].sourceInfo.id } };
+        if (DisplayConfigGetDeviceInfo(&d.header) || lstrcmpiW(d.viewGdiDeviceName, now.dev)) continue;
+        s->adapter = p[i].targetInfo.adapterId;
+        s->target = p[i].targetInfo.id;
+        return;
+    }
+}
+
+uint64_t display_uid(const LUID *a, uint32_t target)
+{
+    DISPLAYCONFIG_TARGET_DEVICE_NAME d = { .header = { DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, sizeof d, *a, target } };
+    if (DisplayConfigGetDeviceInfo(&d.header) || !d.monitorDevicePath[0]) return 0;
+    uint64_t h = 14695981039346656037ull;           /* the path names the model, the socket and the instance */
+    for (const wchar_t *c = d.monitorDevicePath; *c; c++) h = (h ^ (*c >= L'A' && *c <= L'Z' ? *c | 32 : *c)) * 1099511628211ull;
+    return h;
+}
+
+int display_plugged(void)
+{
+    static uint32_t last;
+    DISPLAYCONFIG_PATH_INFO p[PATHS];
+    uint32_t h = 2166136261u, was = last;
+    int n = paths(p);
+    if (!n) return 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t k[] = { p[i].targetInfo.adapterId.LowPart, (uint32_t)p[i].targetInfo.adapterId.HighPart, p[i].targetInfo.id };
+        for (int j = 0; j < PH_ARRAY(k); j++) h = (h ^ k[j]) * 16777619u;
+    }
+    last = h;
+    return was && was != h;
+}
+
+static int add_mode(ph_ctl *c, int32_t v);
+static int del_modes(ph_ctl *c, int32_t v);
+static void rel_modes(ph_ctl *c) { del_modes(c, 0); }
+static int store(ph_ctl *c, int32_t v) { (void)c; (void)v; return 0; }
+static int sub_new(const ph_ctl *c, wchar_t *b, int n);
+
+enum { K_RATE, K_HDR, K_RES, K_CUR, K_NEWHDR, K_NEWRES, K_NEWHZ, K_ADD, K_DEL, K_N };
 
 static ph_ctl ctls[K_N] = {
     [K_RATE] = { .key = "display.refresh", .label = L"Refresh rate", .type = CT_CHOICE, .page = PG_QUICK, .order = 60,
@@ -163,9 +236,96 @@ static ph_ctl ctls[K_N] = {
                 .flags = CF_OPTIONAL | CF_PROFILE | CF_REAPPLY | CF_FLICKER, .choices = res_ch, .get = get_res, .set = set_res,
                 .release = rel_res, .by_text = 1 },
     [K_CUR] = { .key = NULL, .label = L"Current mode", .type = CT_INFO, .page = PG_DISPLAY, .order = 20, .fmt = fmt_cur },
+    [K_NEWHDR] = { .label = L"More modes", .type = CT_HEADER, .page = PG_DISPLAY, .order = 21, .flags = CF_HIDDEN },
+    [K_NEWRES] = { .key = "display.newres", .label = L"New resolution", .type = CT_CHOICE, .page = PG_DISPLAY, .order = 22,
+                   .flags = CF_NOSAVE | CF_NOPIN | CF_HIDDEN, .choices = new_ch, .set = store, .sub = sub_new },
+    [K_NEWHZ] = { .key = "display.newrate", .label = L"New refresh rate", .type = CT_SLIDER, .page = PG_DISPLAY, .order = 23, .min = 30, .max = 200,
+                  .step = 1, .def = 40, .unit = L"Hz", .flags = CF_NOSAVE | CF_NOPIN | CF_HIDDEN, .set = store },
+    [K_ADD] = { .key = "display.addmode", .label = L"Add it", .type = CT_ACTION, .page = PG_DISPLAY, .order = 24, .set = add_mode, .release = rel_modes,
+                .flags = CF_OPTIONAL | CF_NOSAVE | CF_NOPIN | CF_CONFIRM | CF_HIDDEN,
+                .desc = L"The graphics driver then offers this mode too. It stays after Phawx ON exits, until you remove it here. "
+                        L"Not every screen can show it: when you choose it, the old one comes back by itself unless you keep it." },
+    [K_DEL] = { .key = "display.delmodes", .label = L"Remove the added ones", .type = CT_ACTION, .page = PG_DISPLAY, .order = 25,
+                .set = del_modes, .flags = CF_NOSAVE | CF_NOPIN | CF_HIDDEN },
 };
 
 static int row_rate(void) { const ph_ctl *r = &ctls[K_RATE]; return r->active ? now.rates[r->val] : 0; }
+
+static int added(void) { return cfg_any("radeon.rates") || cfg_any("intel.modes"); }
+
+static int sub_new(const ph_ctl *c, wchar_t *b, int n)
+{
+    (void)c;
+    lstrcpynW(b, ctls[K_NEWHZ].flags & CF_HIDDEN ? L"This driver takes no new refresh rates" : L"The GPU fits it to the screen", n);
+    return TONE_DIM;
+}
+
+/* The list of new sizes: those of the screen's shape that Windows does not list. The
+   screen's own is there where a refresh rate can be added to it. */
+static void new_modes(void)
+{
+    static const uint16_t side[] = { 1440, 1200, 1080, 1050, 1000, 900, 864, 800, 720, 648, 640, 600, 576, 540, 480 };
+    ph_screen s;
+    screen(&s);
+    int can = now.nmodes && now.w && now.h ? gpu_modes(MD_CAN, &s, 0, 0, 0) : 0, n = 0;
+    int lo = now.w < now.h ? now.w : now.h, hi = now.w + now.h - lo;
+    if (can & MD_RATES) new_res[n++] = (res_t){ now.w, now.h };
+    for (int i = 0; can && i < PH_ARRAY(side) && n < MAX_NEW; i++) {
+        int a = side[i], b = a * hi / lo, k = 0;
+        if (a >= lo || a * hi % lo || b % 8 || b < 640) continue;
+        res_t m = now.w < now.h ? (res_t){ a, b } : (res_t){ b, a };
+        while (k < now.nmodes && (now.modes[k].w != m.w || now.modes[k].h != m.h)) k++;
+        if (k == now.nmodes || can & MD_RATES) new_res[n++] = m;
+    }
+    for (int i = 0; i < n; i++) ph_swprintf(new_txt[i], PH_ARRAY(new_txt[i]), L"%dx%d", new_res[i].w, new_res[i].h), new_ch[i] = new_txt[i];
+    new_ch[n] = NULL;
+    ctls[K_NEWRES].max = n ? n - 1 : 0;
+    if (ctls[K_NEWRES].val >= n) ctls[K_NEWRES].val = 0;
+    int have = added();
+    for (int k = K_NEWHDR; k <= K_DEL; k++) {
+        int there = k == K_NEWHZ ? n && can & MD_RATES : k == K_DEL || k == K_NEWHDR ? n || have : n;
+        ctls[k].flags = (uint16_t)(there ? ctls[k].flags & ~CF_HIDDEN : ctls[k].flags | CF_HIDDEN);
+    }
+    ctls[K_ADD].active = have != 0;                 /* "Revert everything" removes them */
+}
+
+/* Windows may not say that the list has changed */
+static void look_again(void) { ctls[K_ADD].active = added() != 0; PostMessageW(g_main, WM_DISPLAYCHANGE, 0, 0); }
+
+static int add_mode(ph_ctl *c, int32_t v)
+{
+    ph_screen s;
+    (void)c; (void)v;
+    int i = ctls[K_NEWRES].val, hz = ctls[K_NEWHZ].flags & CF_HIDDEN ? 0 : ctls[K_NEWHZ].val;
+    if (!new_ch[0] || i < 0 || !new_res[i].w) return -1;
+    res_t m = new_res[i];
+    if (hz && has_mode(m.w, m.h, hz)) { ui_toast(L"The screen has this mode already"); return -1; }
+    screen(&s);
+    int r = gpu_modes(MD_ADD, &s, m.w, m.h, hz);
+    int own = m.w == now.w && m.h == now.h, k = 0;
+    /* the Refresh rate row lists the rates of the screen's own size: there it is needed too, to be picked for another */
+    while (k < now.nrates && now.rates[k] != hz) k++;
+    if (!r && hz && !own && k == now.nrates) gpu_modes(MD_ADD, &s, now.w, now.h, hz);
+    ui_toast(r == MD_WHICH ? L"Cannot tell which screen this is. Unplug the other one first" : r ? L"The driver does not take this mode" :
+             own ? L"Added. Pick it under Refresh rate" : hz ? L"Added. Pick the resolution, then the refresh rate" : L"Added. Pick it under Resolution");
+    if (r) return -1;
+    cfg_mark_dirty();
+    look_again();
+    return 0;
+}
+
+static int del_modes(ph_ctl *c, int32_t v)
+{
+    ph_screen s;
+    (void)c; (void)v;
+    if (!added()) { ui_toast(L"There is none"); return 0; }
+    screen(&s);
+    int r = radeon_modes(MD_DEL, &s, 0, 0, 0), q = intel_modes(MD_DEL, &s, 0, 0, 0);
+    ui_toast(r == MD_IN_USE || q == MD_IN_USE ? L"In use now. Choose another mode first" : added() ? L"The others go when their screen is connected" : L"Removed");
+    cfg_mark_dirty();
+    look_again();
+    return 0;
+}
 
 /* back at Default: the monitor's own mode, then the other choice again */
 static void rel_rate(ph_ctl *c)
@@ -190,6 +350,9 @@ static int find_primary(lists *l)
     for (DWORD i = 0; EnumDisplayDevicesW(NULL, i, &dd, 0); i++) {
         if ((dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) && (dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) {
             lstrcpynW(l->dev, dd.DeviceName, PH_ARRAY(l->dev));
+            const wchar_t *ven = wcsstr(dd.DeviceID, L"VEN_");      /* PCI\VEN_1002&DEV_... */
+            for (int i = 4; ven && i < 8 && ven[i]; i++)
+                l->ven = l->ven << 4 | (ven[i] <= L'9' ? ven[i] - L'0' : (ven[i] | 32) - L'a' + 10);
             /* DeviceID: MONITOR\BOE0A1B\{4d36e96e-...}\0001 */
             const wchar_t *s = EnumDisplayDevicesW(l->dev, 0, &dd, 0) ? wcschr(dd.DeviceID, L'\\') : NULL;
             int k = 0;
@@ -210,6 +373,8 @@ static void collect(lists *l)
         EnumDisplaySettingsExW(l->dev, ENUM_CURRENT_SETTINGS, &base, 0);
     int bw = (int)base.dmPelsWidth, bh = (int)base.dmPelsHeight;
     int land = bw >= bh, nr = 0, nm = 0;
+    l->w = bw;
+    l->h = bh;
     DEVMODEW dm = { .dmSize = sizeof dm };
     for (DWORD i = 0; EnumDisplaySettingsExW(l->dev, i, &dm, 0); i++) {
         if (dm.dmBitsPerPel < 24) continue;
@@ -220,7 +385,11 @@ static void collect(lists *l)
         }
         if (w < 640 || h < 480 || (w >= h) != land) continue;
         for (k = 0; k < nm && (l->modes[k].w != w || l->modes[k].h != h); k++) {}
-        if (k == nm && nm < MAX_RES) l->modes[nm++] = (res_t){ w, h };
+        if (k < nm) continue;
+        if (nm < MAX_RES) nm++;
+        else for (int i2 = k = 0; i2 < nm; i2++)    /* full: the smallest gives way */
+            if ((int64_t)l->modes[i2].w * l->modes[i2].h < (int64_t)l->modes[k].w * l->modes[k].h) k = i2;
+        if (l->modes[k].w * l->modes[k].h < w * h) l->modes[k] = (res_t){ w, h };
     }
     for (int i = 1; i < nr; i++)
         for (int j = i; j > 0 && l->rates[j - 1] > l->rates[j]; j--) {
@@ -270,6 +439,7 @@ static void use_lists(void)
         c->max = n - 1;
         c->flags = (uint16_t)(n < 2 ? c->flags | CF_HIDDEN : c->flags & ~CF_HIDDEN);
     }
+    new_modes();
 }
 
 int display_changed(void)
@@ -323,6 +493,7 @@ static int d_init(void)
         forget();
     }
     collect(&next);
+    display_plugged();
     use_lists();
     ph_register_ctls(ctls, K_N);
     return 0;

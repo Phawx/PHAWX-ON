@@ -47,6 +47,7 @@ int input_combo_ok(uint32_t m) { return (m & 0x430) && (m & (m - 1)); }
 void combo_to_text(uint32_t m, wchar_t *b, int n) { ph_swprintf(b, n, L"%x", m); }
 void cfg_mark_dirty(void) {}
 void wp_commit(void) {}
+void wp_sources(ph_ctl *c) { if (c->set) c->set(c, c->val); }
 void fmt_onoff(const ph_ctl *c, int32_t v, wchar_t *b, int n) { (void)c; lstrcpynW(b, v ? L"On" : L"Off", n); }
 void fmt_watts_mw(const ph_ctl *c, int32_t v, wchar_t *b, int n) { (void)c; ph_swprintf(b, n, L"%d W", v / 1000); }
 void ph_log(const char *f, ...) { (void)f; }

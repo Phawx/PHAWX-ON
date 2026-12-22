@@ -144,6 +144,13 @@ void cfg_clear(const char *sec)
     if (MultiByteToWideChar(CP_UTF8, 0, sec, -1, ws, 128)) WritePrivateProfileStringW(ws, NULL, NULL, ini);
 }
 
+int cfg_any(const char *sec)
+{
+    wchar_t ws[128], b[8];
+    cfg_open();
+    return MultiByteToWideChar(CP_UTF8, 0, sec, -1, ws, 128) && GetPrivateProfileSectionW(ws, b, 8, ini) > 0;
+}
+
 static int parse_int(const char *b, int def)
 {
     int neg = b[0] == '-', v = 0;
@@ -390,6 +397,24 @@ static wchar_t *read_sec(const wchar_t *ws, DWORD *len)
         if (*len < n - 2 || n > 1u << 20) return b;
         ph_free(b);
     }
+}
+
+void cfg_del_like(const char *sec, const char *head)
+{
+    wchar_t ws[128], h[64], *b;
+    DWORD r;
+    cfg_open();
+    if (!MultiByteToWideChar(CP_UTF8, 0, sec, -1, ws, 128) || !MultiByteToWideChar(CP_UTF8, 0, head, -1, h, 64)) return;
+    int n = lstrlenW(h);
+    b = read_sec(ws, &r);
+    for (wchar_t *l = b, *next; b && l < b + r && *l; l = next) {
+        wchar_t *e = wcschr(l, L'=');
+        next = l + lstrlenW(l) + 1;
+        if (!e || _wcsnicmp(l, h, n)) continue;
+        *e = 0;
+        WritePrivateProfileStringW(ws, l, NULL, ini);
+    }
+    ph_free(b);
 }
 
 /* splits a line in place; its value, or NULL when there is none */

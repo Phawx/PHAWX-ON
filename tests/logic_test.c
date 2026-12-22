@@ -176,7 +176,12 @@ DWORD GetPrivateProfileSectionW(const wchar_t *sec, wchar_t *out, DWORD n, const
         wchar_t line[260];
         swprintf(line, 260, L"%ls=%ls", x->k[i], x->v[i]);
         DWORD l = (DWORD)lstrlenW(line) + 1;
-        if (k + l + 1 > n) break;
+        if (k + l + 1 > n) {                    /* Windows cuts it to fit, with two zeros at the end */
+            if (n < 2) return 0;
+            memcpy(out + k, line, (n - 2 - k) * sizeof(wchar_t));
+            out[n - 2] = out[n - 1] = 0;
+            return n - 2;
+        }
         memcpy(out + k, line, l * sizeof(wchar_t));
         k += l;
     }
