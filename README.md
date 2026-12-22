@@ -9,7 +9,7 @@ It is built to be a good citizen:
 - The overlay appears only when you ask for it.
 - It never turns off security features: no HVCI, driver blocklist, VBS or Defender changes.
 - Undervolting is off until you set it. If Windows goes down while one is in use, none is applied again until you say so.
-- Changes are put back when the app exits or crashes, and reapplied after sleep. If it is ended in Task Manager, the next start puts them back, the screen mode too. Exceptions: what a plugin changed stays after that, GPU hardware scheduling, Disable Modern Standby and One thread per core stay, refresh rates you added stay, and on some AMD chips the power limits and a fixed iGPU clock stay until Windows restarts.
+- Changes are put back when the app exits or crashes, and reapplied after sleep. If it is ended in Task Manager, the next start puts them back, the screen mode too. Exceptions: what a plugin changed stays after that, GPU hardware scheduling, Disable Modern Standby and One thread per core stay, screen modes you added stay until you remove them, and on some AMD chips the power limits and a fixed iGPU clock stay until Windows restarts.
 
 See [docs/FEATURES.md](docs/FEATURES.md) in the repository for the full feature matrix, including what is not supported and why.
 
@@ -53,7 +53,7 @@ See [docs/FEATURES.md](docs/FEATURES.md) in the repository for the full feature 
 - **Plugged in and on battery.** A setting can have its own value on battery. The switch at the top of the Quick page picks which set you are editing, and Phawx ON swaps them when you plug in or unplug.
 - **Hotkeys.** Ctrl+Alt+Up/Down step the TDP and Ctrl+Alt+Shift+Up/Down the GPU max clock, with a toast showing the new value. Ten more actions can get keys of your own in Settings.
 - **Session log** for testers (off by default): one CSV line per second while AutoTDP runs a game.
-- **Display.** Refresh rate and resolution, how lower resolutions fill the screen (Radeon and Intel), integer scaling, Virtual Super Resolution, Vari-Bright, and extra refresh rates (Radeon).
+- **Display.** Resolution (the refresh rate is on the Quick page), how lower resolutions fill the screen (Radeon and Intel), integer scaling, Virtual Super Resolution, the Vari-Bright level, and the range of the variable refresh rate (Intel). *More modes* adds resolutions that the screen does not list (Radeon and Intel) and refresh rates (Radeon only: Intel's driver has no call for them). A slower screen and a smaller picture save power before any clock goes down.
 - **Sleep.** When a sleeping PC hibernates, whether the network, timers and devices may wake it, and hibernating again after it woke in a bag.
 - **System.** Game Mode, Game Bar capture, GPU hardware scheduling, touch keyboard, Modern Standby override, and GPD Win Mini fan control. Game Mode, Game Bar capture and the touch keyboard go back when Phawx ON exits. GPU hardware scheduling and Disable Modern Standby need a Windows restart, so they stay; Default puts the old value back, also later.
 
