@@ -1,15 +1,15 @@
 # Phawx ON
 
-Phawx ON is a small, open-source performance tuning app for Windows handhelds and laptops. It is a native C tray app of about 330 KB (PawnIO modules included) with no runtime dependencies. It adds a Steam Deck–style quick-access overlay where you set TDP, EPP, CPU and GPU clocks, and hybrid P/E core behaviour. It also has an **AutoTDP** mode that holds a target frame rate with as little power as it can: the lowest CPU and GPU clocks, the fewest unparked cores and the laziest EPP that still reach it, checked against what the machine actually draws.
+Phawx ON is a small, open-source performance tuning app for Windows handhelds and laptops. It is a native C tray app of about 390 KB (PawnIO modules included) with no runtime dependencies. It adds a Steam Deck–style quick-access overlay where you set TDP, EPP, CPU and GPU clocks, and hybrid P/E core behaviour. It also has an **AutoTDP** mode that holds a target frame rate with as little power as it can: the lowest CPU and GPU clocks, the fewest unparked cores and the laziest EPP that still reach it, checked against what the machine actually draws.
 
 It is built to be a good citizen:
 
-- Hardware access goes only through the **signed PawnIO driver and its signed modules**. The one exception is the optional RyzenAdj plugin, which is off unless you turn it on (see [Plugins](#plugins)).
+- Hardware access goes only through the **signed PawnIO driver and its signed modules**, the graphics drivers' own interfaces and, for the ROG Ally and Legion Go plugins, the maker's own driver or Windows interface. The one exception is the optional RyzenAdj plugin, which is off unless you turn it on (see [Plugins](#plugins)).
 - Frame data comes only from **Intel PresentMon**. It does not inject into or hook games.
 - The overlay appears only when you ask for it.
 - It never turns off security features: no HVCI, driver blocklist, VBS or Defender changes.
 - No undervolting.
-- Changes are reverted when the app exits or crashes, and reapplied after sleep.
+- Changes are put back when the app exits or crashes, and reapplied after sleep. If it is ended in Task Manager, the next start puts them back. Exceptions: GPU hardware scheduling and Disable Modern Standby stay, and on some AMD chips the power limits stay until Windows restarts.
 
 See [docs/FEATURES.md](docs/FEATURES.md) in the repository for the full feature matrix, including what is not supported and why.
 
@@ -17,10 +17,10 @@ See [docs/FEATURES.md](docs/FEATURES.md) in the repository for the full feature 
 
 ## Features
 
-- **Overlay.** Slides in from the right edge, and gamepad, touch and mouse all work in it. The header reads **Phawx ON** (green) while AutoTDP runs and **Phawx OFF** otherwise, with live FPS and clocks below it. Pages: Quick, CPU, GPU, Display, System, Plugins, Settings. System has the sections Power, Fan control, Lighting, Windows and Hardware info.
+- **Overlay.** Slides in from the right edge, and gamepad, touch and mouse all work in it. The header reads **Phawx ON** (green) while AutoTDP runs and **Phawx OFF** otherwise; the words beside it say whether AutoTDP is on. Below it: whose settings you are changing (all games or one, plugged in or battery), and live FPS and clocks. Pages: Quick, CPU, GPU, Display, System, Plugins, Settings. System has the sections Power, Fan control, Lighting, Windows and Hardware info.
 - **Pins.** Every setting and action has a pin, except those on the Quick page itself and the Plugins page's own switches and links. Pinned ones appear on the Quick page, below its own rows.
 - **Hold to reset.** Hold X or R on a setting for half a second (or touch and hold it for 2 seconds) to put it back to Default.
-- **Fan control.** Auto, Manual, Full speed or **Curve** for the built-in GPD Win Mini fan and for plugin fans. In Curve mode you draw the fan speed against the CPU temperature on a graph.
+- **Fan control.** Auto, Manual, Full speed or **Curve** for the built-in GPD Win Mini fan and for plugin fans. In Curve mode you draw the fan speed against the CPU temperature on a graph. The GPD Win Mini fan shows only with *Show advanced options* on. Its first use runs the fan up for a few seconds to check that it follows.
 - **Lighting.** RGB lights from plugins: off, solid colour or the plugin's effects, colour and brightness.
 - **Hardware info.** A table of everything Phawx ON can read: system, BIOS and Windows version, CPU, load, power and temperature, memory, GPU clocks, load, power and temperature, display mode, fan speeds, battery and its discharge rate, and the state of PawnIO and PresentMon.
 - **Plugins.** DLLs in a `plugins` folder add controls, clock domains, fans and RGB lights. The Plugins page also shows whether PawnIO and PresentMon are installed and running. A RyzenAdj plugin is included. The plugin guide is [docs/PLUGINS.md](docs/PLUGINS.md) in the repository and `sdk\PLUGINS.md` in the release zip.
@@ -34,7 +34,7 @@ See [docs/FEATURES.md](docs/FEATURES.md) in the repository for the full feature 
   - Both vendors: the Windows maximum-frequency cap.
 - **GPU clocks.**
   - AMD dGPU: ADLX / ADL.
-  - AMD iGPU: SMU gfxclk.
+  - AMD iGPU: SMU gfxclk, only on Raven, Picasso, Dali and Lucienne (Ryzen 2000 to 5000U). Newer AMD handheld chips (Van Gogh, Rembrandt, Phoenix, Hawk Point, Strix, Krackan) take no GPU clock command.
   - NVIDIA: NVML locked clocks and power limit.
   - Intel iGPU / Arc: IGCL frequency and power limits.
   - Radeon Chill, frame rate target, Anti-Lag, Boost, RSR and sharpening.
@@ -49,7 +49,7 @@ See [docs/FEATURES.md](docs/FEATURES.md) in the repository for the full feature 
 - **Hotkeys.** Ctrl+Alt+Up/Down step the TDP and Ctrl+Alt+Shift+Up/Down the GPU max clock, with a toast showing the new value.
 - **Session log** for testers (off by default): one CSV line per second while AutoTDP runs a game.
 - **Display.** Refresh rate and resolution.
-- **System.** Game Mode, Game Bar capture, GPU hardware scheduling, touch keyboard, Modern Standby override, and GPD Win Mini fan control.
+- **System.** Game Mode, Game Bar capture, GPU hardware scheduling, touch keyboard, Modern Standby override, and GPD Win Mini fan control. Game Mode, Game Bar capture and the touch keyboard go back when Phawx ON exits. GPU hardware scheduling and Disable Modern Standby need a Windows restart, so they stay; Default puts the old value back, also later.
 
 ## Requirements
 
@@ -69,17 +69,21 @@ See [docs/FEATURES.md](docs/FEATURES.md) in the repository for the full feature 
 ## Install
 
 1. Download the latest `PhawxON-<version>.zip` from [Releases](https://github.com/Phawx/PHAWX-ON/releases).
-2. Extract it to **`C:\Program Files\`**. The zip contains a `PhawxON` folder, so the app ends up in `C:\Program Files\PhawxON\PhawxON.exe`. "Start with Windows" and plugins only work under Program Files, because an app that runs elevated must never load anything from a folder that normal users can write to.
+2. Extract it to **`C:\Program Files\`**. The zip contains a `PhawxON` folder, so the app ends up in `C:\Program Files\PhawxON\PhawxON.exe`. "Start with Windows" and plugins only work there, and only if nobody but administrators can change the folder, because Phawx ON runs as administrator. A folder that was *moved* there from Downloads still belongs to your user account: Phawx ON then says *Unsafe folder*, and **Settings → Make this folder safe** fixes that.
+
+   To check the download, compare `Get-FileHash PhawxON-<version>.zip` in PowerShell with `SHA256SUMS.txt` in the release. The files are not code-signed.
 3. Install PawnIO, and PresentMon if you want AutoTDP (see above).
 4. Run `PhawxON.exe`.
-5. Optional: turn on **Settings → Start with Windows**. This creates a logon task that starts Phawx ON hidden in the tray (`/tray`).
+5. Optional: turn on **Settings → Start with Windows**. This creates a logon task that starts Phawx ON hidden in the tray (`/tray`), on battery too.
 
-Settings are stored in `phawx.ini` next to the exe, or in `%APPDATA%\PhawxON\` if that folder cannot be written. To get a debug log (`phawx.log` in the same folder), set the environment variable `PHAWX_LOG=1`.
+If you install PawnIO while Phawx ON runs, open the Plugins page: it notices and offers the restart.
+
+Settings are stored in `phawx.ini` next to the exe, or in `%APPDATA%\PhawxON\` if that folder cannot be written. Resolution and refresh rate are saved per monitor. To get a debug log (`phawx.log` in the same folder), set the environment variable `PHAWX_LOG=1`.
 
 To uninstall:
-1. Turn off Start with Windows.
-2. Exit Phawx ON from the tray. It restores every setting it changed.
-3. Delete the folder.
+1. Press Win+R and run `"C:\Program Files\PhawxON\PhawxON.exe" /uninstall`. It closes Phawx ON, puts back what it had changed (GPU hardware scheduling and Modern Standby too), and removes the startup task and its registry keys. AMD limits that cannot be read (see FEATURES) last until Windows restarts.
+2. Delete the folder. If `%APPDATA%\PhawxON` or `%LOCALAPPDATA%\PhawxON` exists, delete it too.
+3. On Windows 10, if you used *Power mode* both plugged in and on battery: exit Phawx ON once on each before you uninstall. Windows 10 lets a program set only the mode of the source in use.
 4. Only if you turned on the RyzenAdj plugin's *Read power table*: remove the InpOut driver it installed (`sc delete inpoutx64` as administrator, restart, then delete `C:\Windows\System32\drivers\inpoutx64.sys`).
 
 ## Using it
@@ -88,38 +92,38 @@ To uninstall:
 
 | Input | Action |
 |---|---|
-| Gamepad | Press **Guide** (Xbox button, or PS on a DualSense or DualShock 4). If Guide isn't available, press **Back + Start**. On a ROG Ally the Armoury Crate and Command Center keys work too. To use your own combo, go to Settings → *Open menu combo*, then hold the buttons you want. |
-| Touch | Swipe left from the top-right edge of the screen. |
+| Gamepad | Press **Guide** (Xbox button, or PS on a DualSense or DualShock 4). **Back + Start** works too. On a ROG Ally the Armoury Crate and Command Center keys work too. To use your own combo, go to Settings → *Open menu combo*, then hold the buttons you want. Hold X on that row to go back to the default. |
+| Touch | Swipe left from the top-right edge of the screen. On Windows 11 the same swipe can open the notification centre. Group Policy *Allow edge swipe* (Computer Configuration → Administrative Templates → Windows Components → Edge UI) turns that off. |
 | Tray icon | Click to toggle. Right-click for AutoTDP, Start with Windows and Exit. |
-| Keyboard | **Ctrl + Alt + P** (and Ctrl + Alt + arrows to step TDP and GPU clock without opening it) |
+| Keyboard | **Ctrl + Alt + P** (and Ctrl + Alt + arrows to step TDP and GPU clock without opening it). If another program already uses Ctrl+Alt+P, Settings → *Open menu combo* says so. Turn off Settings → *TDP and GPU hotkeys* if you need Ctrl+Alt+Up/Down elsewhere, for example in VS Code. |
 
-The overlay never takes focus from the game.
+The overlay never takes focus from the game. **The game still sees the controller while the overlay is open**, so pause it first. In exclusive full screen the overlay can be open but hidden behind the game (Phawx ON plays a sound): use borderless or windowed full screen.
 
 ### Inside the overlay
 
 | Gamepad | Touch / mouse | Action |
 |---|---|---|
-| D-pad / left stick up/down | Tap, or drag to scroll | Select a row |
-| D-pad left/right | Drag the slider | Change the value |
+| D-pad / left stick up/down | Tap, or swipe up and down anywhere to scroll | Select a row |
+| D-pad left/right | Drag the slider sideways, or tap its line | Change the value |
 | A | Tap | Toggle or run the selected item |
 | LB / RB | Tap a tab | Switch page |
-| Hold X (the left face button) or R on the keyboard, about half a second | Touch and hold for 2 seconds (mouse: half a second) | Reset the setting to **Default** (Phawx ON stops managing it). A bar under the row shows the progress. |
+| Hold X (the left face button) or R on the keyboard, about half a second | Touch and hold for 2 seconds (mouse: half a second) | Reset the setting to **Default** (Phawx ON stops managing it). A bar under the row shows the progress. On *Open menu combo* it restores the default combo. |
 | Y (the top face button) | Tap the pin at the left of the row (on a slider, on its label line) | Pin the setting to the Quick page, or unpin it |
-| On a fan curve: left/right picks a point, A starts editing it, up/down change it by 5 %, A or B ends | Drag a point up or down | Edit the fan curve |
-| B | - | Close the menu |
+| On a fan curve: left/right picks a point, A starts editing it, up/down change it by 5 %, A or B ends | Drag a point up or down; hold the graph to reset it | Edit the fan curve |
+| B | × at the top | Close the menu |
 
-Holding only resets saved settings. On a setting that is already at Default it just says *Already at Default*, and on a row locked by AutoTDP *Managed by AutoTDP*. On actions, links and the plugin switches a long press is an ordinary tap. A touch or click that moves more than about 10 pixels is not a tap or a hold: moving up or down scrolls, moving sideways cancels. Windows' own press-and-hold ring, pen feedback and flicks are turned off in the overlay.
+Holding only resets saved settings. On a setting that is already at Default it just says *Already at Default*, and on a row locked by AutoTDP *Managed by AutoTDP*. On actions, links and the plugin switches a long press is an ordinary tap. A touch or click that moves more than about 10 pixels is not a tap or a hold: moving up or down scrolls, also when it starts on a slider or beside a curve's points; moving sideways on a slider's line moves the slider, elsewhere it cancels. Windows' own press-and-hold ring, pen feedback and flicks are turned off in the overlay.
 
-Changes take effect about half a second after you stop adjusting. Settings marked dangerous ask for confirmation first. Advanced options are hidden until you turn on **Settings → Show advanced options**. **Settings → UI scale** makes the overlay smaller or larger (75–200 % of the monitor's own scaling).
+Sliders take effect about half a second after you stop, switches and lists at once. A new resolution or refresh rate asks *Keep this mode?* and goes back after 15 seconds without an answer. Settings marked in red ask first, and a TDP or temperature limit well above the one your device started with asks once. Advanced options are hidden until you turn on **Settings → Show advanced options**. **Settings → UI scale** makes the overlay smaller or larger (75–200 % of the monitor's own scaling).
 
-The overlay never takes keyboard focus from the game, so while it is open Phawx ON watches the R key without taking it: the game sees R too. AutoTDP is turned on and off with the **Phawx ON** switch at the top of the Quick page, or from the tray icon.
+The overlay never takes keyboard focus from the game, so while it is open Phawx ON watches the R key without taking it: the game sees R too. AutoTDP is turned on and off with the **AutoTDP** switch at the top of the Quick page, or from the tray icon.
 
 ### System page
 
 - **Power:** Windows' minimum and maximum processor state, plus (advanced) autonomous mode, duty cycling, boost policy and latency hints. This used to be the Power tab.
-- **Fan control:** every fan Phawx ON or a plugin can drive. **Fan mode** is Default (the firmware decides), Auto, Manual (the **Manual fan speed** slider), Full speed or **Curve**.
+- **Fan control:** every fan Phawx ON or a plugin can drive. **Fan mode** is Default (the firmware decides), Auto, Manual (the **Manual fan speed** slider, shown only then), Full speed or **Curve**.
   - In **Curve** a graph appears with 7 points, the fan speed at 30, 40 ... 90 °C. Drag a point, or use the gamepad as in the table above. Moving a point drags its neighbours along so the curve always rises. The current temperature and speed are marked on the graph.
-  - About once a second Phawx ON sets the fan from the CPU temperature (Intel package temperature, AMD Tctl, read through PawnIO). Between points it interpolates; at 95 °C or more the fan always runs at 100 %. It speeds up at once and slows down by at most 5 % a second, so it does not hunt.
+  - About once a second Phawx ON sets the fan from the CPU temperature (Intel package temperature, AMD Tctl, read through PawnIO). Between points it interpolates; at 95 °C or more the fan always runs at 100 %. A manual speed also gives way to 100 % at 95 °C, until the CPU is below 88 °C. It speeds up at once and slows down by at most 5 % a second, so it does not hunt.
   - Without a temperature for 5 seconds the fan goes back to the firmware until readings return. At exit, and after a crash, the firmware gets the fan back as with the other modes.
   - Hold X on the graph to go back to the default curve. The curve is saved in `phawx.ini` and is the same for every game.
 - **Lighting:** RGB lights from plugins. Shown only when a plugin adds some.
@@ -132,21 +136,26 @@ Pinned settings are listed on the Quick page under **Pinned**, in the order you 
 
 ### AutoTDP
 
-1. On the **Quick** page, turn on **Phawx ON**.
+1. On the **Quick** page, turn on **AutoTDP**. It needs PresentMon.
 2. Choose a target: refresh rate, half refresh, or custom FPS.
 3. Start a game.
 
-The status line shows current and target FPS, the CPU and GPU clocks, and which one is the bottleneck. **Power use** below it shows what the machine draws (*system* on battery, *CPU+GPU* otherwise), how many cores are unparked, the EPP, and what AutoTDP is trying at the moment. While AutoTDP runs, the clock, EPP and core controls it manages are locked, and their sliders follow it live: they show the value AutoTDP has set right now ("AutoTDP · 2400 MHz", "AutoTDP · 4 of 6") and the knob glides as it changes. The one it is trying at the moment turns amber and reads "Trying …". Controls AutoTDP is not managing stay yours: the cores when **Find the fewest cores** is off, EPP when it is left to Windows.
+The status line shows current and target FPS and the CPU and GPU clock limits AutoTDP has set, not the clocks they run at. **Power use** below it shows what the machine draws (*system* on battery, *CPU+GPU* otherwise), how many cores are unparked, the EPP, and what AutoTDP is trying at the moment, or else whether the CPU or the GPU is the limit. While AutoTDP runs, the clock, EPP and core controls it manages are locked, and their sliders follow it live: they show the value AutoTDP has set right now ("AutoTDP · 2400 MHz", "AutoTDP · 4 of 6") and the knob glides as it changes. The one it is trying at the moment turns amber and reads "Trying …". Controls AutoTDP is not managing stay yours: the cores when **Find the fewest cores** is off, EPP when it is left to Windows.
+
+**What counts as a game.** A program that covers the whole screen, or one with a saved profile. For a game in a window, save a profile for it once.
+
+**No GPU clock control.** On newer AMD handhelds (ROG Ally, Legion Go and similar) AutoTDP can slow only the CPU, and the Quick page says so. Set a frame limit in the game, or *Frame rate target* on the GPU page, to save GPU power.
 
 How it works:
 
 - **Clocks first.** When FPS falls short it raises the CPU or GPU clock cap at once (both when it is far off). While FPS holds it lowers them a step at a time. Far from the limit these are quick steps watched for dropped frames. Near it, each step is kept unless the power reading goes up, which happens below the voltage floor, where a lower clock only makes the chip busy for longer.
 - **Then cores and EPP**, one trial at a time, while the frame rate is steady. A trial parks one or more cores (**CPMAXCORES**, per core type on hybrid CPUs) or raises EPP by 20 (up to 60). The clocks may rise a little to make up for it. After it settles, AutoTDP compares the power with what it drew before. It keeps the change only if the machine now draws clearly less at the same frame rate and the 1% lows held, and otherwise puts back the setting and the clocks. A trial that saved nothing is tried again later with a bigger step, after 30 s, 1, 2 and then 4 minutes. A value that cost frames is left alone for 20 s, longer if it keeps failing.
 - **When frames fall short** with cores parked or EPP raised (and the GPU is not the limit), it goes back toward all cores and EPP 0 at once, all the way if it is far off.
-- **Floors.** At least two cores stay unparked, and on a hybrid CPU at least two P-cores and one E-core. It never allows more cores than your own **P-cores** / **E-cores** / **Cores** settings (or the power plan) already do. Phawx ON reads which cores Windows has really parked, so it skips limits that change nothing and adjusts to how Windows rounds the percentage.
+- **Stutters.** One slow frame changes nothing. After a longer stutter or a loading screen the clocks go up at once and straight back to where they were when the frames are back.
+- **Floors.** At least two cores stay unparked, and on a hybrid CPU at least two P-cores and one E-core. It never allows more cores than your own **P-cores** / **E-cores** / **Cores** settings (or the power plan) already do, also when a profile changes them while AutoTDP runs. Phawx ON reads which cores Windows has really parked, so it skips limits that change nothing and adjusts to how Windows rounds the percentage.
 - **Timing.** A package reading settles in a second. A battery that only updates every few seconds makes each trial wait for a few updates. Without any power reading AutoTDP only parks cores where the GPU is clearly the limit and the CPU mostly idles, and leaves EPP at 0.
-- **Out of reach.** If the target cannot be reached even at full speed, AutoTDP holds what the machine does reach, a little under it, with the least power. Now and then it checks whether the target has become reachable again.
-- **No game.** The clock caps come off, and core parking and a tuned EPP go back to Windows' settings. If the same game shows frames again within a minute (a pause, alt-tab), the cores and EPP go back to where the search was. Everything is restored when AutoTDP stops, when Phawx ON exits, and after a crash.
+- **Out of reach.** If the target cannot be reached, AutoTDP holds what the machine does reach. The part that limits it stays at full speed and only the other one is slowed, which under a TDP limit can even raise the frame rate. Every few minutes it checks for 3 seconds whether full speed gives more. A game that limits itself (30 fps, a frame limiter) is held there without such checks.
+- **No game.** The clock caps come off, and core parking and a tuned EPP go back to your or Windows' settings. If the game is back within a minute (a pause, alt-tab), clocks, cores and EPP go straight back to where the search was. Everything is restored when AutoTDP stops, when Phawx ON exits, and after a crash.
 
 Under **CPU → AutoTDP tuning** (advanced):
 
@@ -156,7 +165,7 @@ Under **CPU → AutoTDP tuning** (advanced):
 
 AutoTDP works on clocks, not power limits. Set a TDP ceiling on the Quick page if you also want a hard power cap.
 
-`make sim` runs AutoTDP against a simulated handheld (`tests/autotdp_sim.c`, under wine off Windows). The scenarios include a GPU-bound game, a CPU-bound game, a scene change, a target out of reach, battery-only power and no power reading. It checks that the frame rate holds, that the power ends close to the best any setting could reach, and that every setting is restored.
+`make sim` runs AutoTDP and the frame rate code against a simulated handheld (`tests/autotdp_sim.c`, under wine off Windows), frame by frame: GPU-bound and CPU-bound games, stutters, loading, a power limit, no GPU clock, other programs in front, frame limiters and more. It does not show how a real chip shares its power limit, heat, or generated frames. It checks that the frame rate holds, that the power ends close to the best any setting could reach, and that every setting is restored.
 
 ### Per-game profiles
 
@@ -164,11 +173,11 @@ Per-game profiles are off until you turn on **Settings → Per-game profiles**, 
 
 1. With the game in front, open the overlay.
 2. Set it up as you like.
-3. Go to **Settings → Save profile for current game**. This also turns per-game profiles on.
+3. Go to **Settings → Save profile for current game**. This also turns per-game profiles on. What you set up with the game in front then belongs to its profile; your global settings go back to what they were before.
 
 A profile also remembers whether AutoTDP is on, and its target. Settings with an on-battery value keep it per profile too.
 
-Phawx ON switches profiles when the game gains focus and switches back to your global settings when it loses focus. If you saved profiles with Phawx ON 1.0, profiles stay on after the update.
+Phawx ON switches to a profile when its game comes to the front and back to your global settings when another program does, or when the game has closed. A look at the desktop or File Explorer does not switch while the game runs. *Delete current game profile* shows whose it is and asks first. *Revert everything to defaults* keeps saved profiles but turns per-game profiles off. Profiles work without PresentMon. If you saved profiles with Phawx ON 1.0, profiles stay on after the update.
 
 ### Plugins
 
@@ -178,7 +187,7 @@ The **Plugins** page starts with the status of the two components Phawx ON relie
 
 Each shows *… is loaded and running* in green, or a red ✗ with what is wrong (*PawnIO driver is not running*, *PawnIO modules are missing*, *PresentMon service is not running*, *… is not installed*) and a **Download** link to the official site. *Checking PresentMon…* shows for a moment after Phawx ON starts.
 
-Below that is every plugin found in the `plugins` folder next to `PhawxON.exe`, with an on/off switch and a status line: *Running*, *Not running*, or *Not running · …* with the reason. Plugins are off until you turn them on; turning one on asks first, because plugins run with administrator rights and full hardware access. Changes apply at the next start: use **Restart Phawx ON to apply**. Plugins only run when Phawx ON is under Program Files; anywhere else they show *install Phawx ON in Program Files*. A plugin that crashes or hangs Phawx ON is turned off automatically at the next start, and Phawx ON still restores the hardware. To write one, see the plugin guide: [docs/PLUGINS.md](docs/PLUGINS.md) in the repository, `sdk\PLUGINS.md` in the zip, next to the SDK header and an example plugin.
+Below that is every plugin found in the `plugins` folder next to `PhawxON.exe`, with an on/off switch and a status line: *Running*, *Not running*, or *Not running · …* with the reason. Plugins are off until you turn them on; turning one on asks first, because plugins run with administrator rights and full hardware access. Changes apply at the next start: use **Restart Phawx ON to apply**. Plugins only run when Phawx ON is under Program Files; anywhere else they show *extract the zip into Program Files*, and in a folder that others can change *unsafe folder, see Settings*. A plugin that crashes or hangs Phawx ON is turned off automatically at the next start, and Phawx ON still restores the hardware. To write one, see the plugin guide: [docs/PLUGINS.md](docs/PLUGINS.md) in the repository, `sdk\PLUGINS.md` in the zip, next to the SDK header and an example plugin.
 
 The zip includes the **RyzenAdj** plugin (`plugins\ryzenadj\`), off by default. It sets AMD APU power limits through RyzenAdj's `libryzenadj.dll` on machines where Phawx ON's own SMU control through PawnIO does not work, and stands down where it does. It needs RyzenAdj's Windows release files copied next to it. Be aware of what it brings:
 - It uses the WinRing0 driver instead of PawnIO. While the plugin runs, **any program on this PC can use that driver to take full control of it.** Windows may block the driver.
@@ -203,7 +212,9 @@ make dist       # dist/PhawxON-<version>.zip: PhawxON\ with plugins\ryzenadj and
 make clean
 ```
 
-The build uses `-Wall -Wextra` and should produce no warnings. The version is set in `src/version.h`; `res/phawx.manifest` repeats it, and `make dist` fails if the two differ. `.github/workflows/release.yml` builds the zip and publishes the GitHub release `v<version>` with `RELEASE_NOTES.md` when you run it manually on `main`. It refuses to publish if that tag already exists on a different commit.
+`make test` checks the logic, `make sim` AutoTDP and `make exetest` the finished exe on made-up hardware ([tests/exe](tests/exe/README.md)); off Windows they need wine.
+
+The build uses `-Wall -Wextra` and should produce no warnings. The version is set in `src/version.h`; `res/phawx.manifest` repeats it, and `make dist` fails if the two differ. `.github/workflows/release.yml` builds the zip and publishes the GitHub release `v<version>`, the zip and its `SHA256SUMS.txt`, with `RELEASE_NOTES.md`, when you run it manually on `main`. It runs the tests first and refuses a version that is already out.
 
 ## Adding a hardware backend
 
@@ -220,12 +231,13 @@ static int orig_mhz = -1, wrote;
 
 static int get_clk(ph_ctl *c, int32_t *out) { /* read hardware */ *out = 1200; return 0; }
 static int set_clk(ph_ctl *c, int32_t mhz)  { /* write hardware */ wrote = 1; return 0; }
+static void rel_clk(ph_ctl *c)              { if (wrote) set_clk(c, orig_mhz); }     /* back at Default */
 
 static ph_ctl ctls[] = {
     { .key = "mygpu.maxclk", .label = L"Max GPU clock", .type = CT_SLIDER, .page = PG_GPU,
       .flags = CF_OPTIONAL | CF_REAPPLY | CF_PROFILE | CF_AUTOTDP,
       .min = 300, .max = 2000, .step = 50, .unit = L"MHz",
-      .get = get_clk, .set = set_clk, .fmt = fmt_mhz, .order = 10 },
+      .get = get_clk, .set = set_clk, .release = rel_clk, .fmt = fmt_mhz, .order = 10 },
 };
 
 static int clk_max(ph_clk *d, int mhz) { return set_clk(NULL, mhz); }
@@ -249,6 +261,7 @@ ph_backend bk_mygpu = { "mygpu", L"My GPU", BK_GPU, probe, init, shutdown, NULL,
   - Set `CF_HIDDEN` on anything you can't read.
   - Register your controls and clock domains.
 - **`shutdown`**: undo every change you made. It runs on exit, on logoff and from the crash handler.
+- **Default**: give every `CF_OPTIONAL` row a `.release` that writes the old value back, and set `CF_KEPT` if it cannot. Note originals with `jr_put` before the first write, and use `ph_lock` for a lock that `shutdown` needs.
 - **`resume`** (optional): runs after sleep. Every control away from Default is then applied again automatically (also on AC/DC changes and profile switches), so `set` must be idempotent.
 - **`tick`** (optional): runs about once a second while the menu is open, and after every such re-apply. Keep it cheap.
 - **Hardware access**: go only through `drv_*` (PawnIO) or an official vendor API. Load vendor DLLs with `LOAD_LIBRARY_SEARCH_SYSTEM32`, or from Program Files only.
@@ -256,4 +269,4 @@ ph_backend bk_mygpu = { "mygpu", L"My GPU", BK_GPU, probe, init, shutdown, NULL,
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). The PawnIO modules are by namazso, LGPL-2.1; LICENSE has the details.

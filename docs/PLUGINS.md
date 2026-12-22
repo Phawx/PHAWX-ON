@@ -98,9 +98,9 @@ The row and the toast only appear for changes that actually wait for a restart: 
 
 ### Program Files only
 
-Plugins only run when `PhawxON.exe` is under `C:\Program Files` or `C:\Program Files (x86)` (the real Program Files folders, not `%ProgramFiles%`), where only administrators can write. Phawx ON runs as administrator, so from any other folder a normal program could drop a DLL into `plugins\` and have it run with those rights.
+Plugins only run when `PhawxON.exe` is under `C:\Program Files` or `C:\Program Files (x86)` (the real Program Files folders, not `%ProgramFiles%`), and only when nobody but administrators can change the Phawx ON folder and the plugin's files. Phawx ON runs as administrator, so from any other folder a normal program could drop a DLL into `plugins\` and have it run with those rights.
 
-Outside Program Files, plugins are still listed, but every one of them, on or off, shows **Not running · install Phawx ON in Program Files**, and switching one on shows no restart prompt. *Start with Windows* has the same rule.
+Outside Program Files, plugins are still listed, but every one of them, on or off, shows **Not running · extract the zip into Program Files** (or **unsafe folder, see Settings** when the folder still belongs to your user account), and switching one on shows no restart prompt. *Start with Windows* has the same rule.
 
 ### Loading, step by step
 
@@ -109,7 +109,7 @@ At startup, after Phawx ON's own hardware backends, for each plugin that is turn
 1. The start marker `[plugins] ~loading=<id>` is written to `phawx.ini`.
 2. The DLL is loaded with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`: DLLs it links to are found in its own folder or in System32, never in `PATH` or the current directory. Its `DllMain` runs.
 3. `phx_plugin_init` is called. Everything the plugin registers is held back until it returns.
-4. If it returns `PHX_OK`, its `phx_info` is copied and its rows, clock domains, fans and lights are registered. Otherwise they are dropped and the DLL is unloaded.
+4. If it returns `PHX_OK`, its `phx_info` is copied and its rows, clock domains, fans and lights are registered. Otherwise they are dropped. The DLL stays loaded but is not called again.
 5. The marker is removed.
 
 Then Phawx ON registers AutoTDP's and the Settings page's rows, loads the saved settings and applies them (`set()` for every saved value, then `tick`). The marker names each plugin again while it is being called during this first apply.
@@ -122,7 +122,7 @@ Plugins run inside Phawx ON's process, so a crash in a plugin still ends Phawx O
 
 ### During startup
 
-From step 1 above until the first apply of saved settings has finished, the start marker names the plugin Phawx ON is inside: while its DLL loads, during `phx_plugin_init`, while a failed plugin is unloaded, and during every call into it in the first apply. If Phawx ON crashes or hangs there (or is killed while it hangs), the marker stays in `phawx.ini`. The next start logs *plugins: mydevice crashed or hung Phawx ON last time, turning it off*, turns the plugin off and shows **Not running · turned off after it crashed Phawx ON**. Turning it back on clears that.
+From step 1 above until the first apply of saved settings has finished, the start marker names the plugin Phawx ON is inside: while its DLL loads, during `phx_plugin_init`, and during every call into it in the first apply. If Phawx ON crashes or hangs there (or is killed while it hangs), the marker stays in `phawx.ini`. The next start logs *plugins: mydevice crashed or hung Phawx ON last time, turning it off*, turns the plugin off and shows **Not running · turned off after it crashed Phawx ON**. Turning it back on clears that.
 
 A crash during startup that is not the plugin's fault (see below) clears the marker instead, so only the plugin that crashed is turned off.
 
@@ -133,15 +133,16 @@ When an unhandled exception happens, Phawx ON blames a plugin if:
 - the fault is in the plugin's DLL;
 - the fault is in any DLL loaded from the plugin's own folder `plugins\<name>\`, such as a library it ships with (this does not apply to plugins directly in `plugins\`);
 - the faulting thread was inside a call from Phawx ON into that plugin, wherever the fault is: in the C runtime, in Windows, or a C++ exception;
+- the fault is on a thread the plugin started, even at an address with no code;
 - the plugin's code (or a DLL from its folder) is found further up the faulting thread's stack, as on the plugin's own worker threads when they fault inside the C runtime.
 
 After a stack overflow only the first and third rules are checked.
 
 A plugin that is blamed is marked as crashed: Phawx ON never calls it again, not even its `shutdown`, `set_auto`, `restore` or clock `reset`, because that code may be what failed. The marker names it (several plugins are listed as `a,b`), so the next start turns it off.
 
-Then the crash handler starts a thread that restores the hardware, and waits up to 4 seconds for it:
+Then the crash handler starts a thread that restores the hardware, and leaves a step behind that hangs for more than a second:
 
-1. AutoTDP stops driving Phawx ON's own clock domains and puts back EPP and core parking.
+1. AutoTDP stops.
 2. Phawx ON's own backends restore their settings.
 3. Every plugin that did not crash, in reverse id order: clock domains it had capped are reset, fans are handed back to the firmware (`set_auto`), lights too (`restore`), then its `shutdown` runs.
 4. The PawnIO driver is closed.
@@ -234,7 +235,7 @@ Compare `host->version` with the oldest version you need, not with `PHX_API_VERS
 
 If you called `host->set_status` before returning, your text replaces the host's reason, so say what is wrong: *needs an AMD Ryzen APU*, *libryzenadj.dll is missing from plugins\ryzenadj*.
 
-On any return other than `PHX_OK`, undo whatever you did before returning, and stop any threads you started: Phawx ON drops your registrations and unloads the DLL.
+On any return other than `PHX_OK`, undo whatever you did before returning, and stop any threads you started: Phawx ON drops your registrations and does not call the DLL again (1.5 and older unload it).
 
 ## Building
 
@@ -330,7 +331,7 @@ A control is one row in the overlay. Register it with `host->add_control` during
 `host->add_clock` registers a CPU (`PHX_CLOCK_CPU`) or GPU (`PHX_CLOCK_GPU`) clock that AutoTDP can raise and lower between `min_mhz` and `max_mhz`.
 
 - **Which domain is used.** For the CPU, AutoTDP uses the domain with the highest `prio` (clamped to 0..100; Phawx ON's own domains use 10–30). For the GPU, the user picks one under **Quick → GPU clock control**, which is listed only when there are two or more GPU domains; the highest `prio` is the default. The choice is saved by `name`.
-- **Callbacks.** `set_max` (required) caps the clock. `reset` removes the cap. It is optional: without it the host calls `set_max(max_mhz)` instead, whenever the cap comes off (AutoTDP stops, **CPU max clock** or **GPU max clock** goes back to *Auto*, exit). `cur` (current MHz) feeds the overlay's live line while AutoTDP is off. `util` (busy %) improves AutoTDP's bottleneck detection. `set_min` is reserved and never called.
+- **Callbacks.** `set_max` (required) caps the clock; one that fails is tried again once a second. `reset` removes the cap. It is optional: without it the host calls `set_max(max_mhz)` instead, whenever the cap comes off (no game in front, AutoTDP stops, **CPU max clock** or **GPU max clock** goes back to *Auto*, exit). `cur` (current MHz) feeds the overlay's live line while AutoTDP is off. `util` (busy %) improves AutoTDP's bottleneck detection. `set_min` is reserved and never called.
 - **Range.** `0 <= min_mhz < max_mhz <= 20000`; `step_mhz` 0 means 50.
 - **Threads.** `set_max` and `reset` run on AutoTDP's worker while AutoTDP runs, on the UI thread for the max clock rows, a GPU domain switch and when AutoTDP stops, and on the exit thread. The worker has a 64 KiB stack, so keep large buffers off the stack.
 - **At exit and after a crash elsewhere**, the host resets every domain of yours that was capped (`reset`, or `set_max(max_mhz)` if `reset` is missing or fails) before your `shutdown`.
@@ -344,7 +345,7 @@ Give the host three functions and it provides the rows in the Fan control sectio
 - **Fan curve:** a graph shown while the mode is Curve (see below).
 - **Fan speed** in RPM, if you provide `get_rpm`.
 
-`set_duty` receives `min_pct`..100 (Full speed is 100). The host calls `set_auto` when the user picks Auto, at once when the user picks Default (retried on every tick until it succeeds), and at exit and after a crash elsewhere, in both cases only if it had set a duty.
+`set_duty` receives `min_pct`..100 (Full speed is 100). The host calls `set_auto` when the user picks Auto, at once when the user picks Default (retried every second until it succeeds), and at exit and after a crash elsewhere, in both cases only if it had set a duty. In Manual the host also calls `set_duty(100)` at 95 °C or more, and the user's speed again below 88 °C.
 
 **Curve** needs nothing more from you. The user draws a curve of 7 points (fan % at 30, 40 ... 90 °C) and the host calls `set_duty` about once a second, on the UI thread, from the CPU temperature (Intel package temperature, AMD Tctl, both through PawnIO):
 
@@ -462,7 +463,7 @@ Every struct starts with its size. Set it to `sizeof` of the struct as your head
 Phawx ON runs as administrator, so it restricts where Windows looks for DLLs, for the whole process, plugins included:
 
 - A plugin's DLL is loaded with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`, so the DLLs it **links to** are found in its own folder and in System32, and their own dependencies in their folders.
-- A DLL loaded **by bare name** at run time (`LoadLibrary("foo.dll")`), by you or by a library you use, is looked for only in the Phawx ON folder, in System32 and in folders added with `AddDllDirectory`, never in `PATH`, the current directory or your plugin's folder.
+- A DLL loaded **by bare name** at run time (`LoadLibrary("foo.dll")`), by you or by a library you use, is looked for only in the Phawx ON folder, in System32 and in folders added with `AddDllDirectory`, never in `PATH`, the current directory or your plugin's folder. The Phawx ON folder is searched only when administrators alone can change it.
 
 So:
 
@@ -503,7 +504,7 @@ The question asked before turning the plugin on says so too: *Uses the WinRing0 
 
 ### Setup
 
-1. Copy `libryzenadj.dll`, `WinRing0x64.dll` and `WinRing0x64.sys` from RyzenAdj's Windows release into `plugins\ryzenadj\`. Copy `inpoutx64.dll` as well only if you want *Read power table*; it is never loaded unless that option is on, and never on CPUs without a readable power table.
+1. Copy (do not move) `libryzenadj.dll`, `WinRing0x64.dll` and `WinRing0x64.sys` from RyzenAdj's Windows release into `plugins\ryzenadj\`. Copy `inpoutx64.dll` as well only if you want *Read power table*; it is never loaded unless that option is on, and never on CPUs without a readable power table.
 2. Turn the plugin on and restart Phawx ON.
 
 It does not start when it is not needed or cannot work:
@@ -605,7 +606,9 @@ The vendor's own app (Armoury Crate, Legion Space) may set the mode again while 
 |---|---|
 | *Not running* | It is off. Turn it on and restart. |
 | *Not running · starts after a restart* | Use **Restart Phawx ON to apply**. |
-| *Not running · install Phawx ON in Program Files* | Move the Phawx ON folder to `C:\Program Files\`. |
+| *Not running · extract the zip into Program Files* | Extract the zip again into `C:\Program Files\`. |
+| *Not running · unsafe folder, see Settings* | The folder still belongs to your user account, usually because it was moved there. Use **Settings → Make this folder safe**. |
+| *Not running · others can change x.dll* | The file belongs to your user account, usually because it was moved there. Delete it and copy it in again (copy, not move). |
 | *Not running · built for 32-bit Windows, needs a 64-bit build* | Build for x64. |
 | *Not running · not built for x64 Windows, needs an x64 build* | It is a 64-bit DLL for another CPU (such as ARM64). Build for x64. |
 | *Not running · its file name is reserved, rename it* | See the reserved ids under [The plugin id](#the-plugin-id). |
