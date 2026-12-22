@@ -253,7 +253,7 @@ int  display_refresh(void);                    /* current refresh of the foregro
 typedef struct ph_fps {
     DWORD  pid;
     float  fps;          /* over ~0.5 s */
-    float  fps_fast;     /* over ~150 ms */
+    float  fps_fast;     /* over ~150 ms, without a single stutter in it */
     float  low1;         /* 1% low over ~3 s */
     float  frametime_ms; /* latest */
     float  ft_p99_ms;
@@ -261,6 +261,7 @@ typedef struct ph_fps {
     float  cpu_busy_ms;  /* PresentMon only, else 0 */
     uint32_t frames;     /* monotonically increasing */
     int    source;       /* 0 none, 1 PresentMon, 2 ETW */
+    int    game;         /* AutoTDP may tune for it: it covers its screen, or it has a saved profile */
     wchar_t exe[64];
 } ph_fps;
 int  fps_start(void);                  /* 0 ok, -1 PresentMon unavailable */
@@ -268,7 +269,8 @@ int  fps_status(void);                 /* 0 missing, 1 service unreachable, 2 ok
 const wchar_t *fps_version(void);      /* version of the loaded PresentMon, L"" if unknown */
 void fps_stop(void);
 int  fps_sample(ph_fps *out);          /* foreground presenting process */
-HANDLE fps_event(void);                /* signalled on new frames (throttled) */
+HANDLE fps_event(void);                /* signalled while a game shows new frames */
+void fps_profile_saved(void);          /* a profile was saved: its program counts as a game */
 
 /* ---------- AutoTDP (autotdp.c) ---------- */
 enum { EPP_LEAVE, EPP_ZERO, EPP_TUNE };   /* what AutoTDP does with EPP */
@@ -286,7 +288,8 @@ typedef struct ph_auto_cfg {
 } ph_auto_cfg;
 typedef struct ph_auto_state {
     int   running;
-    int   cpu_mhz, gpu_mhz;
+    int   cpu_mhz, gpu_mhz;   /* the caps in force, not what the parts run at; 0 = none or not known */
+    int   clk_fail;           /* 1 the CPU's, 2 the GPU's could not be set */
     int   target;
     float fps;
     int   cpu_util, gpu_util;
@@ -463,7 +466,8 @@ void  ph_free(void *p);
 typedef struct ph_power { int sys_mw, pkg_mw, gpu_mw, parts_mw; } ph_power;
 enum { PWR_PKG, PWR_GPU, PWR_KINDS };          /* CPU package or APU; a discrete GPU */
 enum { PSRC_NONE, PSRC_PARTS, PSRC_SYSTEM };    /* where a total came from */
-void ph_set_power_reader(int kind, int (*fn)(int *mw));   /* the first one per kind; NULL removes it */
+void ph_set_power_reader(int kind, int (*fn)(int *mw));   /* the first one per kind stays */
+void ph_drop_power_reader(int kind, int (*fn)(int *mw));  /* if it is this one */
 int  ph_power_read(ph_power *p);                /* 0 if anything was read */
 int  ph_battery_mw(void);                       /* the battery's discharge rate alone, -1 on AC */
 int  ph_power_total(const ph_power *p, int *src);   /* battery, else package + GPU; -1 */

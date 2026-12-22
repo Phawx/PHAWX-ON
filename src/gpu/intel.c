@@ -269,6 +269,21 @@ static int get_mw(ph_ctl *c, int32_t *o)
     return *o < 0 ? -1 : 0;
 }
 
+/* for AutoTDP: an Arc card's power adds to the package's (an integrated GPU is in it) */
+static int read_power(int *mw)
+{
+    int v = -1;
+    lk();
+    for (int i = 0; i < ngpu; i++)
+        if (!gpus[i]->integrated) {
+            tsample_update(gpus[i], &gpus[i]->at, 200);
+            v = gpus[i]->at.mw;
+        }
+    ulk();
+    *mw = v;
+    return v < 0 ? -1 : 0;
+}
+
 static int get_temp(ph_ctl *c, int32_t *o)
 {
     if (!igcl.telemetry) return -1;
@@ -599,6 +614,7 @@ static void setup(igpu *g)
     if (!g->freq || !igcl.freqstate) g->ctls[C_MHZ].flags |= CF_HIDDEN;
     if (!g->ui.sup_load) g->ctls[C_LOAD].flags |= CF_HIDDEN;
     if (!g->ui.sup_mw) g->ctls[C_PWR].flags |= CF_HIDDEN;
+    else if (!g->integrated) ph_set_power_reader(PWR_GPU, read_power);
     if (g->ui.temp < 0) g->ctls[C_TEMP].flags |= CF_HIDDEN;
     ph_register_ctls(g->ctls, C_N);
     int32_t v;
@@ -673,6 +689,7 @@ static int ig_init(void)
 static void ig_shutdown(void)
 {
     if (!api) { unload(); return; }
+    ph_drop_power_reader(PWR_GPU, read_power);
     lk();
     for (int i = 0; i < ngpu; i++) {
         igpu *g = gpus[i];

@@ -4,18 +4,28 @@
    core parking and EPP. The game has a main thread, worker threads and GPU work
    per frame, all wobbling a little like a real scene. Power comes from a battery
    that updates every few seconds and from a package reading, both noisy.
-   autotdp.c is compiled in unchanged; only the operating system around it is fake
-   and runs on its own clock, so ten minutes of play take a moment.
+   autotdp.c and fps.c (sim_fps.c) are compiled in unchanged: every frame has its own
+   start, length and busy times, and the frame rate AutoTDP sees comes from fps.c's own
+   windows over them. Only the operating system and PresentMon around them are fake, on
+   their own clock, so ten minutes of play take a moment.
 
-   Each scenario checks that the frame rate holds, that the power ends close to the
+   What it does not show: how a real chip shares a power limit or rates its clocks, heat,
+   real thread timing, generated frames.
+
+   The first 13 scenarios check that the frame rate holds, that the power ends close to the
    best the machine could do (found by trying every setting), that the core floor
    holds, that it settles instead of churning, and that every setting is back to
-   Windows' own once the game quits and once AutoTDP stops.
+   Windows' own once the game quits and once AutoTDP stops. The others are what games and
+   desktops do to it: stutters, loading, a package power limit, no GPU clock control,
+   another program in front, a busy thread, frame limiters, a plan switch and so on, each
+   with its own bounds (struct scen).
 
    make sim     (runs it under wine off Windows)
    autotdp_sim.exe [-v] [scenario number] */
 
 #include "phawx.h"
+#include "sim.h"
+#include <powrprof.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
@@ -25,16 +35,26 @@ static uint64_t T = 1000000, T_end, T0;
 uint64_t ph_ms(void) { return T; }
 
 static DWORD sim_wait(HANDLE h, DWORD ms);
+static DWORD sim_waits(DWORD n, const HANDLE *h, BOOL all, DWORD ms);
 static FARPROC sim_gpa(HMODULE m, LPCSTR name);
 static HANDLE sim_thread(LPSECURITY_ATTRIBUTES a, SIZE_T s, LPTHREAD_START_ROUTINE f, LPVOID p, DWORD fl, LPDWORD id);
 static BOOL sim_close(HANDLE h);
 
+static DWORD sim_get_plan(HKEY r, GUID **g);
+static DWORD sim_plan_ac(HKEY r, const GUID *p, const GUID *sub, const GUID *g, DWORD v);
+static DWORD sim_plan_dc(HKEY r, const GUID *p, const GUID *sub, const GUID *g, DWORD v);
+
+#define PowerGetActiveScheme sim_get_plan
+#define PowerWriteACValueIndex sim_plan_ac
+#define PowerWriteDCValueIndex sim_plan_dc
 #define WaitForSingleObject sim_wait
+#define WaitForMultipleObjects sim_waits
 #define GetProcAddress sim_gpa
 #define CreateThread sim_thread
 #define CloseHandle sim_close
-#include "../src/autotdp.c"
+#include "autotdp.c"               /* from -I: src, or an older version to compare with */
 #undef WaitForSingleObject
+#undef WaitForMultipleObjects
 #undef GetProcAddress
 #undef CreateThread
 #undef CloseHandle
@@ -74,9 +94,6 @@ void fmt_onoff(const ph_ctl *c, int32_t v, wchar_t *b, int n) { (void)c; lstrcpy
 void fmt_pct(const ph_ctl *c, int32_t v, wchar_t *b, int n) { (void)c; ph_swprintf(b, n, L"%d%%", v); }
 void fmt_mhz(const ph_ctl *c, int32_t v, wchar_t *b, int n) { (void)c; ph_swprintf(b, n, L"%d MHz", v); }
 void ph_register_ctls(ph_ctl *c, int n) { for (int i = 0; i < n; i++) c[i].val = c[i].def; }
-int ph_ctl_count(void) { return 0; }
-ph_ctl *ph_ctl_at(int i) { (void)i; return NULL; }
-int ph_ctl_apply(ph_ctl *c, int32_t v) { (void)c; (void)v; return 0; }
 int ui_visible(void) { return 0; }
 void cfg_set_int(const char *s, const char *k, int v) { (void)s; (void)k; (void)v; }
 void cfg_mark_dirty(void) {}
@@ -97,16 +114,20 @@ void slog_row(uint64_t now, const ph_slog_row *r)
 void slog_close(void) { slog_closed++; }
 int cfg_get_str(const char *s, const char *k, char *o, int n) { (void)s; (void)k; (void)o; (void)n; return 0; }
 int cfg_set_str(const char *s, const char *k, const char *v) { (void)s; (void)k; (void)v; return 0; }
-int fps_start(void) { return 0; }
-void fps_stop(void) {}
-int fps_status(void) { return 2; }
 int display_refresh(void) { return 60; }
-void wp_commit(void) {}
 void wp_park_rounds_up(void) {}
+static int has_profile;
+int cfg_has_profile(const wchar_t *exe) { return has_profile && !lstrcmpiW(exe, L"game.exe"); }
 
-static int cap_cpu, cap_gpu;
+static int cap_cpu, cap_gpu, no_gpu, clk_broken, broken_tries;
 
-static int cpu_set_max(ph_clk *d, int mhz) { (void)d; cap_cpu = mhz; return 0; }
+static int cpu_set_max(ph_clk *d, int mhz)
+{
+    (void)d;
+    if (clk_broken) { broken_tries++; return -1; }
+    cap_cpu = mhz;
+    return 0;
+}
 static int cpu_reset(ph_clk *d) { cap_cpu = d->max_mhz; return 0; }
 static int gpu_set_max(ph_clk *d, int mhz) { (void)d; cap_gpu = mhz; return 0; }
 static int gpu_reset(ph_clk *d) { cap_gpu = d->max_mhz; return 0; }
@@ -117,49 +138,90 @@ static ph_clk gpu_clk = { .name = L"GPU", .min_mhz = 300, .max_mhz = 2000, .step
                           .reset = gpu_reset };
 
 ph_clk *ph_cpu_clk(void) { return &cpu_clk; }
-ph_clk *ph_gpu_clk(void) { return &gpu_clk; }
-int ph_gpu_clk_count(void) { return 1; }
+ph_clk *ph_gpu_clk(void) { return no_gpu ? NULL : &gpu_clk; }
+int ph_gpu_clk_count(void) { return !no_gpu; }
 ph_clk *ph_gpu_clk_at(int i) { (void)i; return &gpu_clk; }
 void ph_select_gpu_clk(int i) { (void)i; }
 
 /* ---------- Windows power settings ---------- */
 
-typedef struct { GUID g; DWORD ac, dc; } wset;
-static wset ws[16];
-static int nws, ws_writes;
-
-static wset *ws_find(const GUID *g, int add)
-{
-    for (int i = 0; i < nws; i++)
-        if (!memcmp(&ws[i].g, g, sizeof *g)) return &ws[i];
-    if (!add || nws >= 16) return NULL;
-    ws[nws].g = *g;
-    return &ws[nws++];
-}
+/* two plans, each with its own values, and winpower.c's way of putting back: the value
+   from before its first write, once the row that owns the write is at Default */
+typedef struct { GUID g; DWORD ac, dc, oac, odc; int mod; ph_ctl *owner; } wset;
+static wset ws[2][16];
+static int nws[2], ws_writes, plan;
+static uint64_t commit_t;           /* winpower.c makes a change active a moment later */
 
 static int is(const GUID *a, const GUID *b) { return !memcmp(a, b, sizeof *a); }
+
+static wset *ws_find(int p, const GUID *g)
+{
+    for (int i = 0; i < nws[p]; i++)
+        if (is(&ws[p][i].g, g)) return &ws[p][i];
+    if (nws[p] >= 16) return NULL;
+    /* Windows' own: balanced EPP, parking allowed, a few cores kept */
+    DWORD v = is(g, &G_EPP0) || is(g, &G_EPP1) ? (p ? 60 : 33) : is(g, &G_CPMAX0) || is(g, &G_CPMAX1) ? 100 : p ? 10 : 5;
+    ws[p][nws[p]] = (wset){ *g, v, v, v, v, 0, NULL };
+    return &ws[p][nws[p]++];
+}
 
 int wp_read(const GUID *sub, const GUID *set, int dc, DWORD *v)
 {
     (void)sub;
-    wset *w = ws_find(set, 0);
-    if (w) { *v = dc ? w->dc : w->ac; return 0; }
-    /* Windows' own: balanced EPP, parking allowed, a few cores kept */
-    if (is(set, &G_EPP0) || is(set, &G_EPP1)) *v = 33;
-    else if (is(set, &G_CPMAX0) || is(set, &G_CPMAX1)) *v = 100;
-    else if (is(set, &G_CPMIN0) || is(set, &G_CPMIN1)) *v = 5;
-    else return -1;
+    wset *w = ws_find(plan, set);
+    if (!w) return -1;
+    *v = dc ? w->dc : w->ac;
     return 0;
 }
 
-int wp_write(const GUID *sub, const GUID *set, DWORD ac, DWORD dc)
+int wp_write_owned(const GUID *sub, const GUID *set, DWORD ac, DWORD dc, ph_ctl *owner)
 {
     (void)sub;
-    wset *w = ws_find(set, 1);
+    wset *w = ws_find(plan, set);
     if (!w) return -1;
-    if (w->ac != ac || w->dc != dc) ws_writes++;
+    if (w->ac != ac || w->dc != dc) {
+        ws_writes++;
+        if (!w->mod) { w->oac = w->ac; w->odc = w->dc; w->mod = 1; }
+        if (!commit_t) commit_t = T + 100;
+    }
     w->ac = ac;
     w->dc = dc;
+    w->owner = owner;
+    return 0;
+}
+int wp_write(const GUID *sub, const GUID *set, DWORD ac, DWORD dc) { return wp_write_owned(sub, set, ac, dc, NULL); }
+
+void wp_commit(void)
+{
+    for (int p = 0; p < 2; p++)
+        for (int i = 0; i < nws[p]; i++) {
+            wset *w = &ws[p][i];
+            if (!w->mod || !w->owner || w->owner->active) continue;
+            w->ac = w->oac;
+            w->dc = w->odc;
+            w->mod = 0;
+            w->owner = NULL;
+        }
+}
+
+static const GUID plans[2] = { { 0x381b4222 }, { 0xa1841308 } };
+static DWORD sim_get_plan(HKEY r, GUID **g)
+{
+    (void)r;
+    *g = LocalAlloc(LMEM_FIXED, sizeof **g);
+    **g = plans[plan];
+    return 0;
+}
+static DWORD sim_plan_ac(HKEY r, const GUID *p, const GUID *sub, const GUID *g, DWORD v)
+{
+    (void)r; (void)sub;
+    ws_find(is(p, &plans[1]), g)->ac = v;
+    return 0;
+}
+static DWORD sim_plan_dc(HKEY r, const GUID *p, const GUID *sub, const GUID *g, DWORD v)
+{
+    (void)r; (void)sub;
+    ws_find(is(p, &plans[1]), g)->dc = v;
     return 0;
 }
 
@@ -208,13 +270,39 @@ typedef struct {
     int   crash;                /* end with the crash handler's release instead of a stop */
     int   user_pmax;            /* the user's own "P-core max unparked" %, 0 = Windows' 100 */
     int   pause_s;              /* no frames for 5 s from this second (alt-tab), 0 = never */
+
+    /* what games and desktops do to it, scenario 13 and up */
+    int   hitch_ms, hitch_s;    /* one frame this much longer, about every so many seconds */
+    int   load_s, load_len;     /* about every load_s seconds: 8 fps for load_len seconds, on the CPU */
+    float tdp;                  /* the package power limit in W, 0 = none */
+    int   tdp_even;             /* the firmware slows both parts alike; else the CPU takes its share first */
+    int   no_gpu;               /* no GPU clock control */
+    int   other_s, other_len, other_fps, other_kind;    /* another program in front, SIM_* */
+    int   stops;                /* its profile stops AutoTDP meanwhile */
+    int   spin;                 /* a thread that never sleeps, in some program */
+    int   wait_in_cpu;          /* the limiter waits inside the frame's CPU time */
+    int   limit2_s, limit2;     /* the frame limiter changes */
+    int   plan_s;               /* Windows' power plan changes */
+    int   user_s, user_p;       /* a profile with "P-cores: user_p" is loaded */
+    int   user_epp;             /* the user has set EPP to this and "Min unparked cores" to 20 % */
+    int   clobber;              /* Windows rewrites the CPU cap when a power setting changes (CPPC) */
+    int   broken_s, broken_len; /* the CPU clock cannot be set */
+    int   profile;              /* the game has a saved profile */
+    int   windowed;             /* the game runs in a window */
+    int   uneven;               /* every so many frames one takes twice the GPU work */
+
+    /* its bounds over seconds from..to: power against the best setting for `like` fps (the target, or
+       what a limiter allows), the average frame rate against AutoTDP off, the time short of 95 %
+       of the target in all and in one go. 0 = not checked. */
+    int   from, to, like;
+    float over, off, sht, fmin; /* fmin: frames a second, counted */
+    int   gap_s;
+    int   no_game;              /* nothing in front is a game: nothing is tuned, and it hardly wakes */
 } scen;
 
 static const scen *S;
 static int NP, NE;              /* cores per type */
-static double gscale = 1.0, wob_c, wob_g, fps_avg, fps_fast, low1_avg, frame_acc, e_acc;
-static double m_tc, m_tg, m_ft;
-static uint32_t frames;
+static double gscale = 1.0, wob_c, wob_g, fps_avg, e_acc, limit_now;
 static int bat_val = -1, game_on;
 static uint64_t bat_t, rng = 88172645463325252ull;
 static uint64_t stat_t0;
@@ -222,6 +310,22 @@ static double stat_p, stat_n, stat_short, stat_all;
 static int min_p = 99, min_e = 99, min_total = 99;
 static int churn, last_np, last_ne, last_epp, max_p;
 static int pause_restored = -1, pre_cores = -1, post_cores = -1, pre_trial;
+
+/* what is in front and drawing: the frames themselves, for sim_fps.c */
+sim_frame sim_frames[SIM_FRAMES];
+uint32_t sim_nframes;
+int sim_front;
+sim_app sim_apps[SIM_APPS] = {
+    { 1234, L"game.exe", SIM_FULL }, { 4321, L"browser.exe", SIM_WINDOW }, { 5678, L"other.exe", SIM_FULL }
+};
+static double next_f, next_hitch, next_load, load_end;
+static int hitched, untold;
+
+/* over from..to, and the first ten seconds after a change */
+static int w_on;
+static double w_frames, w_p, w_f, w_n, w_short, w_gap, w_run, ch_short, w_cap, w_cores;
+static uint64_t back_t;             /* the game came back or appeared, and AutoTDP saw it */
+static int seen_ms = -1, was_game;
 
 static double urand(void)
 {
@@ -254,7 +358,7 @@ static double core_w(int p, double fg, double v, double b)
     return p ? 0.97 * fg * v * v * b + 0.5 * b + 0.15 * (1 - b) : 0.30 * fg * v * v * b + 0.15 * b + 0.05 * (1 - b);
 }
 
-static void eval(int ccap, int gcap, int np, int ne, int epp, double wc, double wg, pv *o)
+static void eval_at(int ccap, int gcap, int np, int ne, int epp, double wc, double wg, pv *o)
 {
     const double sp = 1.0, se = NE ? 0.6 : 1.0;
     int main_p = np > 0;
@@ -264,7 +368,7 @@ static void eval(int ccap, int gcap, int np, int ne, int epp, double wc, double 
     int wp_ = IMIN(fp, S->threads), we = IMIN(fe, S->threads - wp_);
     double capw = wp_ * sp + we * se;
     double wm = S->w_main * wc, wpar = S->w_par * wc, g = S->w_gpu * wg * gscale;
-    double ftmin = S->limit ? 1000.0 / S->limit : 0.0, f = ccap;
+    double ftmin = limit_now > 0 ? 1000.0 / limit_now : 0.0, f = ccap;
     for (int pass = 0; pass < 2; pass++) {
         double tm = wm * 1000.0 / (f * s_main), tp = capw > 0 ? wpar * 1000.0 / (f * capw) : 0.0;
         if (capw <= 0) tm += wpar * 1000.0 / (f * s_main);
@@ -293,18 +397,128 @@ static void eval(int ccap, int gcap, int np, int ne, int epp, double wc, double 
     o->p_sys = (pc + o->p_gpu) * 1.1 + 3.5;
 }
 
+/* the same under the package's power limit: the firmware slows the parts until they fit.
+   How chips share it differs, so there are two ways: both alike, or the CPU keeps its
+   clock and the GPU gets the rest, until there is none. */
+static void eval(int ccap, int gcap, int np, int ne, int epp, double wc, double wg, pv *o)
+{
+    eval_at(ccap, gcap, np, ne, epp, wc, wg, o);
+    if (S->tdp <= 0 || o->p_cpu + o->p_gpu <= S->tdp) return;
+    double lo = 0, hi = 1;
+    int c = ccap, g = 300;
+    if (!S->tdp_even) {
+        for (; c > 800; c -= 100) {
+            eval_at(c, 300, np, ne, epp, wc, wg, o);
+            if (o->p_cpu + o->p_gpu <= S->tdp) break;
+        }
+    }
+    for (int i = 0; i < 9; i++) {
+        double m = (lo + hi) / 2;
+        if (S->tdp_even) {
+            c = IMIN(ccap, 400 + (int)(4400 * m));
+            g = IMIN(gcap, 300 + (int)(1700 * m));
+        } else g = 300 + (int)((gcap - 300) * m);
+        eval_at(c, g, np, ne, epp, wc, wg, o);
+        if (o->p_cpu + o->p_gpu <= S->tdp) lo = m;
+        else hi = m;
+    }
+}
+
 static int cur_np(void) { return NE ? allowed(1, NP) : allowed(0, NP); }
 static int cur_ne(void) { return NE ? allowed(0, NE) : 0; }
 
 static pv now_pv;
 
+/* the user's rows, as winpower.c has them */
+static int row_cores_set(ph_ctl *c, int32_t v)
+{
+    int n = c->arg ? NP : NE ? NE : NP;
+    DWORD pct = (DWORD)((v * 100 + n - 1) / n);
+    return wp_write_owned(NULL, c->arg ? &G_CPMAX1 : &G_CPMAX0, pct, pct, c);
+}
+static int row_epp_set(ph_ctl *c, int32_t v)
+{
+    wp_write_owned(NULL, &G_EPP0, (DWORD)v, (DWORD)v, c);
+    return wp_write_owned(NULL, &G_EPP1, (DWORD)v, (DWORD)v, c);
+}
+static int row_min_set(ph_ctl *c, int32_t v) { return wp_write_owned(NULL, &G_CPMIN0, (DWORD)v, (DWORD)v, c); }
+static ph_ctl rows[] = {
+    { .key = "cpu.cores_p", .flags = CF_AUTOTDP, .set = row_cores_set, .arg = 1 },
+    { .key = "cpu.cores_e", .flags = CF_AUTOTDP, .set = row_cores_set },
+    { .key = "cpu.cores", .flags = CF_AUTOTDP, .set = row_cores_set },
+    { .key = "power.epp", .flags = CF_AUTOTDP, .set = row_epp_set },
+    { .key = "cpu.parkmin", .flags = CF_AUTOTDP, .set = row_min_set },
+};
+int ph_ctl_count(void) { return PH_ARRAY(rows); }
+ph_ctl *ph_ctl_at(int i) { return &rows[i]; }
+ph_ctl *ph_ctl_find(const char *key)
+{
+    for (int i = 0; i < PH_ARRAY(rows); i++) if (key && !strcmp(rows[i].key, key)) return &rows[i];
+    return NULL;
+}
+int ph_ctl_apply(ph_ctl *c, int32_t v) { c->val = v; c->active = 1; return c->set(c, v); }
+
+/* the frames that start before now */
+static void draw_frames(double now)
+{
+    static int slow;
+    const pv *o = &now_pv;
+    int other = sim_front != APP_GAME;
+    if (!game_on && !other) { next_f = now; return; }
+    if (next_f < now - 1000) next_f = now;
+    while (next_f <= now) {
+        sim_frame *f = &sim_frames[sim_nframes % SIM_FRAMES];
+        *f = (sim_frame){ sim_apps[sim_front].pid, next_f, o->ft * (1.0 + nrand() * 0.01), o->t_cpu, o->t_gpu };
+        if (other) {
+            f->ft = 1000.0 / S->other_fps;
+            f->cpu = f->gpu = 2.0;
+        } else {
+            /* one frame in 40 is slower, by what the CPU's settings do to the 1% lows */
+            if (++slow % 40 == 0) f->ft *= o->fps / o->low1;
+            if (S->load_s && next_f >= next_load) {
+                next_load = next_f + S->load_s * 1000.0 * (0.7 + 0.6 * urand());
+                load_end = next_f + S->load_len * 1000.0;
+            }
+            if (next_f < load_end) { f->ft = 125; f->cpu = 120; f->gpu = 8; }
+            if (S->hitch_s && next_f >= next_hitch) {
+                f->ft += S->hitch_ms;
+                f->cpu += S->hitch_ms;
+                next_hitch = next_f + S->hitch_s * 1000.0 * (0.7 + 0.6 * urand());
+                hitched++;
+            }
+            if (S->wait_in_cpu) f->cpu = f->ft - 0.3;
+            if (S->uneven && sim_nframes % (uint32_t)S->uneven == 0) { f->gpu *= 2; f->ft = fmax(f->ft, f->gpu); }
+        }
+        next_f += f->ft;
+        sim_nframes++;
+        w_frames += w_on;
+    }
+}
+
 static void plant(double dt)
 {
     T += (uint64_t)dt;
     double tsec = (double)(T - T0) / 1000.0;
-    if (S->change_s && tsec >= S->change_s) gscale = S->change_gpu;
+    int changed = S->change_s && tsec >= S->change_s;
+    if (changed) gscale = S->change_gpu;
+    limit_now = S->limit2_s && tsec >= S->limit2_s ? S->limit2 : S->limit;
     int paused = S->pause_s && tsec >= S->pause_s && tsec < S->pause_s + 5;
-    game_on = (!S->quit_s || tsec < S->quit_s) && !paused;
+    sim_front = S->other_s && tsec >= S->other_s && tsec < S->other_s + S->other_len ? APP_OTHER : APP_GAME;
+    game_on = (!S->quit_s || tsec < S->quit_s) && !paused && sim_front == APP_GAME;
+    if (S->plan_s && tsec >= S->plan_s) plan = 1;
+    clk_broken = S->broken_s && tsec >= S->broken_s && tsec < S->broken_s + S->broken_len;
+    if (S->user_s && tsec >= S->user_s && !rows[0].active) {
+        /* as main.c loads a profile: a row AutoTDP holds is left alone */
+        rows[0].val = S->user_p;
+        rows[0].active = 1;
+        if (!autotdp_owns(&rows[0])) rows[0].set(&rows[0], S->user_p);
+        wp_commit();
+    }
+    if (commit_t && T >= commit_t) {
+        commit_t = 0;
+        wp_commit();
+        if (S->clobber && cap_cpu != cpu_clk.max_mhz) cap_cpu = cpu_clk.max_mhz;
+    }
     /* the scene wobbles: about 3% either way, over a couple of seconds */
     double a = dt / 2000.0;
     wob_c += -wob_c * a + nrand() * sqrt(a) * 0.05;
@@ -312,15 +526,10 @@ static void plant(double dt)
     int np = cur_np(), ne = cur_ne();
     eval(cap_cpu, cap_gpu, np, ne, epp_now(), 1.0 + wob_c, 1.0 + wob_g, &now_pv);
     pv *o = &now_pv;
-    double fps = game_on ? o->fps * (1.0 + nrand() * 0.01) : 0.0;
+    draw_frames((double)T);
+    simfps_run();
+    double fps = game_on ? o->fps : 0.0;
     fps_avg += (fps - fps_avg) * (1.0 - exp(-dt / 500.0));
-    fps_fast += (fps - fps_fast) * (1.0 - exp(-dt / 150.0));
-    low1_avg += (o->low1 - low1_avg) * (1.0 - exp(-dt / 1500.0));
-    m_tc = o->t_cpu;
-    m_tg = o->t_gpu;
-    m_ft = o->ft;
-    frame_acc += fps * dt / 1000.0;
-    while (frame_acc >= 1.0) { frames++; frame_acc -= 1.0; }
     double p = game_on ? o->p_sys : 5.0;
     /* the battery reports the average since its last update */
     e_acc += p * dt;
@@ -329,22 +538,44 @@ static void plant(double dt)
         e_acc = 0;
         bat_t = T;
     }
-    if (tsec > 60 && game_on && (!S->change_s || tsec < S->change_s || tsec > S->change_s + 30)) {
-        stat_all += dt;
-        if (o->fps < S->target * 0.95) stat_short += dt;
+    if (clk_broken && tsec > S->broken_s + 16) {     /* by then it has written it again */
+        wchar_t t[128];
+        fmt_status(NULL, 0, t, 128);
+        if (!wcsstr(t, L"cannot be set") || st.cpu_mhz) untold++;
     }
+    int is_short = game_on && o->fps < S->target * 0.95;
+    if (tsec > 60 && game_on && (!changed || tsec > S->change_s + 30)) {
+        stat_all += dt;
+        if (is_short) stat_short += dt;
+    }
+    if (changed && tsec < S->change_s + 10 && is_short) ch_short += dt;
     if (T >= stat_t0 && game_on) { stat_p += o->p_sys * dt; stat_n += dt; }
     int total = np + ne;
+    w_on = game_on && tsec >= S->from && (!S->to || tsec < S->to);
+    if (w_on) {
+        w_n += dt;
+        w_p += o->p_sys * dt;
+        w_f += o->fps * dt;
+        w_cap += cap_cpu * dt;
+        w_cores += total * dt;
+        if (is_short) { w_short += dt; w_run += dt; w_gap = fmax(w_gap, w_run); }
+        else w_run = 0;
+    }
+    /* how long until AutoTDP works on a game that has just come to the front */
+    if (game_on && !was_game) { back_t = T; seen_ms = -1; }
+    was_game = game_on;
+    if (game_on && seen_ms < 0 && st.fps > 0.0f) seen_ms = (int)(T - back_t);
     if (S->pause_s) {
         /* just before the pause, near its end (everything back to Windows'), and a
            few seconds after it (where the search was) */
         if (tsec < S->pause_s) { pre_cores = total; pre_trial = tr.kind; }
         if (paused && tsec >= S->pause_s + 4 && pause_restored < 0)
-            pause_restored = ws_get(&G_EPP1) == 33 && ws_get(&G_CPMAX0) == 100 && ws_get(&G_CPMAX1) == 100;
+            pause_restored = ws_get(&G_EPP1) == (S->user_epp ? (DWORD)S->user_epp : 33) &&
+                             ws_get(&G_CPMIN0) == (S->user_epp ? 20 : 5) && ws_get(&G_CPMAX0) == 100 && ws_get(&G_CPMAX1) == 100;
         if (tsec >= S->pause_s + 8 && post_cores < 0) post_cores = total;
     }
     if (game_on) {
-        max_p = IMAX(max_p, np);
+        if (!S->user_s || tsec > S->user_s + 2) max_p = IMAX(max_p, np);
         min_p = IMIN(min_p, np);
         min_e = IMIN(min_e, ne);
         min_total = IMIN(min_total, total);
@@ -364,6 +595,18 @@ static DWORD sim_wait(HANDLE h, DWORD ms)
     return T >= T_end ? WAIT_OBJECT_0 : WAIT_TIMEOUT;
 }
 
+/* the stop event and fps.c's "frames are coming" */
+static DWORD sim_waits(DWORD n, const HANDLE *h, BOOL all, DWORD ms)
+{
+    (void)n; (void)all;
+    for (DWORD t = 0; t < ms; t += 50) {
+        plant(50);
+        if (T >= T_end) return WAIT_OBJECT_0;
+        if (simfps_take(h[1])) return WAIT_OBJECT_0 + 1;
+    }
+    return WAIT_TIMEOUT;
+}
+
 static HANDLE sim_thread(LPSECURITY_ATTRIBUTES a, SIZE_T s, LPTHREAD_START_ROUTINE f, LPVOID p, DWORD fl, LPDWORD id)
 {
     (void)a; (void)s; (void)f; (void)p; (void)fl; (void)id;
@@ -371,23 +614,6 @@ static HANDLE sim_thread(LPSECURITY_ATTRIBUTES a, SIZE_T s, LPTHREAD_START_ROUTI
 }
 
 static BOOL sim_close(HANDLE h) { return h == fake_thr ? TRUE : CloseHandle(h); }
-
-int fps_sample(ph_fps *o)
-{
-    if (!game_on) return 0;
-    memset(o, 0, sizeof *o);
-    o->pid = 1234;
-    o->fps = (float)fps_avg;
-    o->fps_fast = (float)fps_fast;
-    o->low1 = (float)low1_avg;
-    o->frametime_ms = (float)m_ft;
-    o->cpu_busy_ms = (float)m_tc;
-    o->gpu_busy_ms = (float)m_tg;
-    o->frames = frames;
-    o->source = 1;
-    lstrcpynW(o->exe, L"game.exe", 64);
-    return 1;
-}
 
 int ph_power_read(ph_power *p)
 {
@@ -422,6 +648,7 @@ static LONG NTAPI sim_nqsi(ULONG cls, PVOID buf, ULONG len, PULONG ret)
             else if (pcore && idx - 1 < wp_) b = now_pv.bw;
             else if (!pcore && idx - (main_p ? 0 : 1) < we) b = now_pv.bw;
         }
+        if (S->spin && lp == 1) b = 1.0;        /* beside the main thread: core 0 is never parked */
         b = PH_CLAMP(b, 0.0, 1.0);
         uint64_t busy = (uint64_t)((double)dt * b);
         acc[lp].idle.QuadPart += (LONGLONG)(dt - busy);
@@ -468,29 +695,29 @@ static FARPROC sim_gpa(HMODULE m, LPCSTR name)
 
 typedef struct { double p; int c, g, np, ne, epp; } best;
 
-static best oracle(void)
+static best oracle(int target)
 {
     best b = { 1e9, 0, 0, 0, 0, 0 };
     int pmin = NE ? 2 : 2, emin = NE ? 1 : 0;
     for (int c = 1500; c <= 4800; c += 100)
-        for (int g = 750; g <= 2000; g += 50)
+        for (int g = S->no_gpu ? 2000 : 750; g <= 2000; g += 50)
             for (int np = pmin; np <= NP; np++)
                 for (int ne = emin; ne <= NE; ne++)
                     for (int e = 0; e <= 60; e += 20) {
                         pv o;
                         eval(c, g, np, ne, e, 1.0, 1.0, &o);
-                        if (o.fps < S->target * 0.975 || o.p_sys >= b.p) continue;
+                        if (o.fps < target * 0.975 || o.p_sys >= b.p) continue;
                         b = (best){ o.p_sys, c, g, np, ne, e };
                     }
     return b;
 }
 
 /* the same scene with every limit off: what the machine draws without AutoTDP */
-static double stock(void)
+static pv stock(void)
 {
     pv o;
     eval(4800, 2000, NP, NE, 33, 1.0, 1.0, &o);
-    return o.p_sys;
+    return o;
 }
 
 /* ---------- scenarios ---------- */
@@ -509,6 +736,51 @@ static const scen scens[] = {
     { "crash while running, 8 cores", 0, 6, 12, 18, 4, 60, 60, 2000, 1, 1, 0, 1, 0, 200, 1, 1 },
     { "user limits P-cores to 50%, hybrid", 1, 6, 12, 18, 4, 60, 60, 2000, 1, 1, 0, 1, 0, 500, 1, 0, 50 },
     { "no frames for 5 s at 400 s (alt-tab), hybrid", 1, 6, 12, 18, 4, 60, 60, 2000, 1, 1, 0, 1, 0, 600, 1, 0, 0, 400 },
+
+#define GAME45 0, 9, 16, 24, 4, 45, 45, 2000, 1, 1, 0, 1, 0      /* 8 cores, GPU-bound, limits itself to 45 */
+    { "45 ms stutter about once a minute", GAME45, 900, 1, .hitch_ms = 45, .hitch_s = 60, .from = 240, .over = 0.12f },
+    { "100 ms stutter about once a minute, hybrid", 1, 6, 12, 18, 4, 60, 60, 2000, 1, 1, 0, 1, 0, 900, 1,
+      .hitch_ms = 100, .hitch_s = 60, .from = 240, .over = 0.12f },
+    { "250 ms stutter about every 30 s", GAME45, 900, 1, .hitch_ms = 250, .hitch_s = 30, .from = 240, .over = 0.12f },
+    { "3 s of loading at 8 fps about every 2 minutes", GAME45, 900, 1, .load_s = 120, .load_len = 3, .from = 240, .over = 0.16f },
+    { "8 W package limit, target 40 just out of reach", 0, 9, 16, 24, 4, 0, 40, 2000, 1, 1, 0, 1, 0, 700, 0, .tdp = 8, .from = 240, .off = 1.05f },
+    { "11 W package limit, target 75 out of reach", 0, 9, 16, 24, 4, 0, 75, 2000, 1, 1, 0, 1, 0, 700, 0, .tdp = 11, .from = 240, .off = 1.03f },
+    { "same, firmware slows both parts alike", 0, 9, 16, 24, 4, 0, 75, 2000, 1, 1, 0, 1, 0, 700, 0, .tdp = 11, .tdp_even = 1, .from = 240, .off = 1.0f },
+    { "10 W package limit, target 60, hybrid", 1, 6, 12, 18, 4, 0, 60, 2000, 1, 1, 0, 1, 0, 700, 0, .tdp = 10, .from = 240, .over = 0.12f },
+    { "14 W package limit, target 50 in reach", 0, 9, 16, 24, 4, 0, 50, 2000, 1, 1, 0, 1, 0, 700, 1, .tdp = 14, .from = 240, .over = 0.12f },
+    { "11 W package limit, CPU-bound, target 60 out of reach", 0, 40, 120, 12, 6, 0, 60, 2000, 1, 1, 0, 1, 0, 700, 0, .tdp = 11, .from = 240, .off = 1.1f },
+    { "no GPU clock, uncapped game far above the target", 0, 9, 16, 20, 4, 0, 45, 2000, 1, 1, 0, 1, 0, 600, 1, .no_gpu = 1, .from = 240, .over = 0.05f },
+    { "no GPU clock, the GPU cannot reach the target", 0, 9, 16, 40, 4, 0, 60, 2000, 1, 1, 0, 1, 0, 600, 0, .no_gpu = 1, .from = 60, .off = 0.98f },
+    { "no GPU clock, game limits 45", GAME45, 600, 1, .no_gpu = 1, .from = 240, .over = 0.05f },
+    { "a browser in front for 25 s", GAME45, 700, 1, .other_s = 450, .other_len = 25, .other_fps = 12, .other_kind = SIM_WINDOW,
+      .from = 480, .to = 640, .over = 0.12f },
+    { "a full-screen program in front for 25 s", GAME45, 700, 1, .other_s = 450, .other_len = 25, .other_fps = 60,
+      .from = 480, .to = 640, .over = 0.12f },
+    { "a browser for 25 s, AutoTDP is on for the game only", GAME45, 700, 1, .other_s = 450, .other_len = 25, .other_fps = 12,
+      .other_kind = SIM_WINDOW, .stops = 1, .from = 480, .to = 640, .over = 0.12f },
+    { "the user's own EPP and core minimum, alt-tab at 100 s", GAME45, 200, 1, .user_epp = 50, .pause_s = 100, .from = 60 },
+    { "a browser in front from the start", GAME45, 60, 1, .other_s = 1, .other_len = 59, .other_fps = 60, .other_kind = SIM_WINDOW, .no_game = 1 },
+    { "a thread that never sleeps", GAME45, 700, 1, .spin = 1, .from = 300, .over = 0.06f },
+    { "the limiter waits inside the CPU time", GAME45, 700, 1, .wait_in_cpu = 1, .from = 300, .over = 0.06f },
+    { "30 fps menu for 500 s, then 60 fps play, heavy GPU", 1, 6, 12, 32, 4, 30, 60, 2000, 1, 1, 0, 1, 0, 700, 1,
+      .limit2_s = 500, .limit2 = 60, .from = 500, .gap_s = 3 },
+    { "30 fps menu for 900 s, then 60 fps play, very heavy GPU", 0, 6, 12, 33, 4, 30, 60, 2000, 1, 1, 0, 1, 0, 1100, 1,
+      .limit2_s = 900, .limit2 = 60, .from = 900, .gap_s = 3 },
+    { "game locked to 40, target 60", 0, 9, 16, 24, 4, 40, 60, 2000, 1, 1, 0, 1, 0, 900, 0, .from = 240, .like = 40, .over = 0.12f },
+    { "game locked to 138, target 144, hybrid", 1, 4, 8, 8, 4, 138, 144, 2000, 1, 1, 0, 1, 0, 900, 0, .from = 240, .like = 138, .over = 0.12f },
+    { "power plan switched at 300 s, hybrid", 1, 6, 12, 18, 4, 60, 60, 2000, 1, 1, 0, 1, 0, 500, 1, .plan_s = 300, .from = 360, .over = 0.12f },
+    { "a profile allows 2 P-cores from 100 s on, hybrid", 1, 8, 160, 14, 11, 0, 60, 2000, 1, 1, 0, 1, 0, 400, 1,
+      .user_s = 100, .user_p = 2, .from = 240, .over = 0.12f },
+    { "Windows rewrites the CPU cap with every power setting", 0, 26, 70, 20, 6, 0, 60, 2000, 1, 1, 0, 1, 0, 700, 1,
+      .clobber = 1, .from = 240, .over = 0.11f },
+    { "the CPU clock cannot be set for 60 s", GAME45, 500, 1, .broken_s = 200, .broken_len = 60, .from = 380, .over = 0.12f },
+    { "windowed game with a saved profile", GAME45, 500, 1, .windowed = 1, .profile = 1, .from = 300, .over = 0.12f },
+    { "a real change: GPU work x1.4 at 300 s, hybrid", 1, 6, 12, 18, 4, 0, 60, 2000, 1, 1, 300, 1.4f, 0, 600, 1, .from = 400, .over = 0.12f },
+    { "a real change: CPU and GPU, x1.6, game limits 45", 0, 12, 40, 24, 4, 45, 45, 2000, 1, 1, 300, 1.6f, 0, 600, 1, .from = 400, .over = 0.12f },
+    { "out of reach for the GPU, then the CPU is the limit", 0, 30, 40, 42, 6, 0, 60, 2000, 1, 1, 250, 0.45f, 0, 500, 1,
+      .from = 270, .sht = 0.03f, .over = 0.12f },
+    { "every 6th frame takes twice the GPU's time", 0, 9, 16, 14, 4, 60, 60, 2000, 1, 1, 0, 1, 0, 500, 1, .uneven = 6, .from = 60,
+      .fmin = 58 },
 };
 
 static void machine(int hybrid)
@@ -534,27 +806,79 @@ static void machine(int hybrid)
 
 static int restored(const char *when, int epp)
 {
-    DWORD pmax = S->user_pmax ? (DWORD)S->user_pmax : 100;
+    DWORD pmax = S->user_pmax ? (DWORD)S->user_pmax : S->user_s ? (DWORD)(S->user_p * 100 / NP) : 100;
+    if (S->user_epp) epp = S->user_epp;
     int ok = ws_get(&G_EPP0) == (DWORD)epp && ws_get(&G_EPP1) == (DWORD)epp && ws_get(&G_CPMAX0) == 100 && ws_get(&G_CPMAX1) == pmax &&
-             ws_get(&G_CPMIN0) == 5 && ws_get(&G_CPMIN1) == 5;
+             ws_get(&G_CPMIN0) == (S->user_epp ? 20 : 5) && ws_get(&G_CPMIN1) == 5;
     if (!ok)
         printf("    FAIL settings not restored %s: EPP %lu/%lu CPMAX %lu/%lu CPMIN %lu/%lu\n", when, ws_get(&G_EPP0),
                ws_get(&G_EPP1), ws_get(&G_CPMAX0), ws_get(&G_CPMAX1), ws_get(&G_CPMIN0), ws_get(&G_CPMIN1));
     return ok;
 }
 
-/* mode: 0 print and check, 1 the clocks-only baseline (no checks), 2 check quietly */
+/* ---------- what the scenarios from 13 up check ---------- */
+
 enum { RUN_SHOW, RUN_BASE, RUN_QUIET };
+#define N_BASIC 13
+
+static int in_table;
+
+static int judge(const scen *s, int ok, int mode)
+{
+    pv off = stock();
+    best b = oracle(s->like ? s->like : s->target);
+    double n = w_n > 0 ? w_n : 1, p = w_p / n, f = w_f / n, fc = w_frames / n * 1000, sh = w_short / n;
+    double over = b.c ? p / b.p - 1 : 0, rel = f / off.fps;
+    int f_over = s->over > 0 && over > s->over, f_off = s->off > 0 && rel < s->off, f_sht = s->sht > 0 && sh > s->sht,
+        f_gap = s->gap_s && w_gap > s->gap_s * 1000.0, f_seen = s->other_s && !s->no_game && !s->stops && (seen_ms < 0 || seen_ms > 1200),
+        f_min = s->fmin > 0 && fc < s->fmin, f_user = s->user_s && max_p > s->user_p, f_tries = s->broken_s && (untold || broken_tries > s->broken_len * 3 / 2);
+    ok &= !f_over && !f_off && !f_sht && !f_gap && !f_seen && !f_min && !(s->pause_s && pause_restored != 1) && !f_user && !f_tries;
+    if (mode == RUN_SHOW || in_table)
+        printf("  %.2f W (off %.2f, best %.2f), %.1f fps (off %.1f), short %.1f%%, %.1f s in one go; %.1f frames counted; CPU %.0f, %.1f cores\n",
+               p, off.p_sys, b.c ? b.p : 0.0, f, off.fps, sh * 100, w_gap / 1000, fc, w_cap / n, w_cores / n);
+    if ((mode == RUN_SHOW || in_table) && s->other_s && !s->stops)
+        printf("  the game was seen %d ms after it came to the front; PresentMon read %d times in %d s\n", seen_ms, simfps_wakes, s->dur_s);
+    if (f_over) printf("    FAIL seed %d: power %.1f%% above the best\n", seed, over * 100);
+    if (f_off) printf("    FAIL seed %d: %.1f%% of the frame rate without AutoTDP\n", seed, rel * 100);
+    if (f_sht) printf("    FAIL seed %d: frames short %.1f%% of the time\n", seed, sh * 100);
+    if (f_seen) printf("    FAIL seed %d: the game was seen %d ms after it came back\n", seed, seen_ms);
+    if (s->pause_s && pause_restored != 1) printf("    FAIL seed %d: the user's settings were not back during the pause\n", seed);
+    if (f_min) printf("    FAIL seed %d: %.1f frames a second, not %.1f\n", seed, fc, s->fmin);
+    if (f_user) printf("    FAIL seed %d: %d P-cores in use, the profile allows %d\n", seed, max_p, s->user_p);
+    if (f_tries) printf("    FAIL seed %d: %d tries to set the clock in %d s%s\n", seed, broken_tries, s->broken_len,
+                        untold ? ", and it was shown as set" : "");
+    if (f_gap) printf("    FAIL seed %d: frames short for %.1f s in one go\n", seed, w_gap / 1000);
+    return ok;
+}
+
+/* mode: 0 print and check, 1 the clocks-only baseline (no checks), 2 check quietly */
+
+/* after a plan switch both plans, each with its own values */
+static int restored_all(const char *when)
+{
+    if (!plan) return restored(when, 33);
+    int ok = 1;
+    plan = 0;
+    ok &= restored(when, 33);
+    plan = 1;
+    if (ws_get(&G_EPP0) != 60 || ws_get(&G_EPP1) != 60 || ws_get(&G_CPMAX0) != 100 || ws_get(&G_CPMAX1) != 100 || ws_get(&G_CPMIN1) != 10) {
+        printf("    FAIL the new plan is not back to its own settings %s: EPP %lu CPMAX %lu/%lu\n", when, ws_get(&G_EPP1),
+               ws_get(&G_CPMAX0), ws_get(&G_CPMAX1));
+        ok = 0;
+    }
+    return ok;
+}
 
 static int run(int idx, int cores, int epp_mode, double *power, int mode)
 {
     const scen *s = &scens[idx];
     S = s;
     machine(s->hybrid);
-    nws = ws_writes = 0;
+    nws[0] = nws[1] = ws_writes = plan = 0;
+    commit_t = 0;
     gscale = 1.0;
-    wob_c = wob_g = fps_avg = fps_fast = low1_avg = frame_acc = e_acc = 0;
-    frames = 0;
+    wob_c = wob_g = fps_avg = e_acc = 0;
+    limit_now = s->limit;
     bat_val = -1;
     rng = 88172645463325252ull + (uint64_t)idx * 7919 + (uint64_t)seed * 104729;
     T += 100000;
@@ -569,6 +893,21 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
     cap_cpu = cpu_clk.max_mhz;
     cap_gpu = gpu_clk.max_mhz;
     game_on = 1;
+    no_gpu = s->no_gpu;
+    has_profile = s->profile;
+    clk_broken = broken_tries = 0;
+    sim_front = was_game = hitched = untold = 0;
+    sim_apps[APP_GAME].kind = s->windowed ? SIM_WINDOW : SIM_FULL;
+    sim_apps[APP_OTHER].kind = s->other_kind;
+    for (int i = 0; i < PH_ARRAY(rows); i++) rows[i].active = 0;
+    next_f = (double)T;
+    next_hitch = (double)T + s->hitch_s * 1000.0 * urand();
+    next_load = (double)T + s->load_s * 1000.0 * urand();
+    load_end = 0;
+    w_on = 0;
+    w_frames = w_p = w_f = w_n = w_short = w_gap = w_run = ch_short = w_cap = w_cores = 0;
+    seen_ms = -1;
+    simfps_init();
 
     static int registered;
     if (!registered) { autotdp_register_ctls(); registered = 1; }
@@ -577,6 +916,7 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
     ctls[K_CORES].val = cores;
     ctls[K_EPP].val = epp_mode;
     if (s->user_pmax) wp_write(NULL, &G_CPMAX1, (DWORD)s->user_pmax, (DWORD)s->user_pmax);
+    if (s->user_epp) { ph_ctl_apply(ph_ctl_find("power.epp"), s->user_epp); ph_ctl_apply(ph_ctl_find("cpu.parkmin"), 20); }
     for (int i = 0; i < 20; i++) plant(50);
 
     g_slog = 1;
@@ -584,8 +924,17 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
     memset(&slog_last, 0, sizeof slog_last);
     slog_exe[0] = 0;
     if (start_locked()) { printf("    FAIL AutoTDP did not start\n"); return 0; }
-    worker(NULL);
     int ok = 1;
+    if (s->stops) {
+        T_end = T0 + (uint64_t)(s->other_s + 2) * 1000;
+        worker(NULL);
+        autotdp_stop();
+        while (T < T0 + (uint64_t)(s->other_s + s->other_len + 2) * 1000) plant(50);
+        T_end = T0 + (uint64_t)s->dur_s * 1000;
+        if (start_locked()) ok = 0;
+        slog_closed = 0;
+    }
+    worker(NULL);
     /* "EPP 0 while active" keeps it at 0 without a game too */
     if (s->quit_s) ok &= restored("once the game quit", epp_mode == EPP_ZERO ? 0 : 33);
     wchar_t st1[128], st2[128];
@@ -593,14 +942,14 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
     fmt_power(NULL, 0, st2, 128);
     int end_c = cap_cpu, end_g = cap_gpu, end_np = cur_np(), end_ne = cur_ne(), end_epp = epp_now();
     /* what the sliders show is what AutoTDP applied */
-    if (!s->quit_s) {
+    if (!s->quit_s && !s->no_game) {
         ph_ctl pc = { .key = "cpu.cores_p", .flags = CF_AUTOTDP }, ec = { .key = s->hybrid ? "cpu.cores_e" : "cpu.cores", .flags = CF_AUTOTDP };
         ph_ctl ep = { .key = "power.epp", .flags = CF_AUTOTDP }, mn = { .key = "cpu.parkmin", .flags = CF_AUTOTDP };
         int32_t v;
         int bad = 0;
         publish(ph_ms(), 0, (float)fps_avg, -1, -1.0f, 0);
-        if (autotdp_live(&ctls[K_CPUMAX], &v) == 0 || v != cap_cpu) bad = 1;
-        if (autotdp_live(&ctls[K_GPUMAX], &v) == 0 || v != cap_gpu) bad = 2;
+        if (autotdp_live(&ctls[K_CPUMAX], &v) == 0 || (v != cap_cpu && !s->clobber)) bad = 1;
+        if (!no_gpu && (autotdp_live(&ctls[K_GPUMAX], &v) == 0 || v != cap_gpu)) bad = 2;
         if (!autotdp_live(&ep, &v) || v != end_epp) bad = 3;
         /* a kind of core it does not manage (at its floor already, as the user set) stays the user's */
         if (s->hybrid && (kn[KN_CORE1].on ? !autotdp_live(&pc, &v) || v != kn[KN_CORE1].cur : autotdp_owns(&pc))) bad = 4;
@@ -609,21 +958,37 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
         if (autotdp_live(&mn, &v)) bad = 7;                                  /* a percentage, no live count */
         if (bad) { printf("    FAIL the sliders would not show what AutoTDP applied (%d)\n", bad); ok = 0; }
     }
+    /* what the rows say where there is no GPU clock */
+    int told = 0;
+    for (int i = 0; i < K_COUNT; i++) {
+        wchar_t t[128] = L"";
+        if (ctls[i].type == CT_STATUS && !(ctls[i].flags & CF_HIDDEN)) { ctls[i].fmt(&ctls[i], 0, t, 128); told |= wcsstr(t, L"No GPU clock control") != NULL; }
+    }
+    if (told != no_gpu || (no_gpu && !s->no_game && !wcsstr(st1, L"no GPU control"))) {
+        printf("    FAIL no GPU clock control: %d, told: %d, status \"%ls\"\n", no_gpu, told, st1);
+        ok = 0;
+    }
     if (s->crash) {
         autotdp_crash_release(GetCurrentThreadId());
         dom_release(&dc); dom_release(&dg); kn_restore();     /* by then the backends have done this */
         if (autotdp_running()) { printf("    FAIL still running after a crash\n"); ok = 0; }
     }
+    if (s->no_game && (end_epp != 33 || end_np != NP || end_c != cpu_clk.max_mhz || simfps_wakes > s->dur_s * 4)) {
+        printf("    FAIL tuned with no game in front: CPU %d, %d cores, EPP %d; PresentMon read %d times in %d s\n", end_c, end_np,
+               end_epp, simfps_wakes, s->dur_s);
+        ok = 0;
+    }
     autotdp_stop();
-    ok &= restored("after stop", 33);
+    ok &= restored_all("after stop");
     if (cap_cpu != cpu_clk.max_mhz || cap_gpu != gpu_clk.max_mhz) {
         printf("    FAIL clock caps left on after stop\n");
         ok = 0;
     }
     /* the session log: a row a second while the game draws frames, closed at stop */
-    int game_s = (s->quit_s ? s->quit_s : s->dur_s) - (s->pause_s ? 5 : 0);
+    int game_s = (s->quit_s ? s->quit_s : s->dur_s) - (s->pause_s ? 5 : 0) - (s->other_kind == SIM_WINDOW ? s->other_len : 0);
     /* (the crash path leaves files alone) */
-    if (slog_rows < game_s - 8 || slog_rows > game_s + 1 || slog_closed != !s->crash || slog_last.fps <= 0.0f ||
+    if (s->no_game) { }
+    else if (slog_rows < game_s - 8 || slog_rows > game_s + 1 || slog_closed != !s->crash || slog_last.fps <= 0.0f ||
         slog_last.target <= 0 || lstrcmpW(slog_exe, L"game.exe")) {
         printf("    FAIL session log: %d rows for %d s of game, closed %d times\n", slog_rows, game_s, slog_closed);
         ok = 0;
@@ -638,7 +1003,9 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
     *power = p;
     if (mode == RUN_BASE) return ok;
 
-    best b = oracle();
+    if (idx >= N_BASIC) return judge(s, ok, mode);
+
+    best b = oracle(s->target);
     double shortf = stat_all > 0 ? stat_short / stat_all : 0;
     int floor_ok = s->hybrid ? min_p >= 2 && min_e >= 1 : min_total >= 2;
     int f_frames = s->reachable && shortf > 0.03, f_power = s->reachable && !s->quit_s && p > b.p * 1.12;
@@ -662,7 +1029,7 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
         printf("  best: the target is out of reach\n  power %.2f W, ", p);
     }
     printf("without AutoTDP %.2f W; frames short %.1f%% of the time; fewest cores %d (%d P, %d E); changes late %d\n",
-           stock(), shortf * 100, min_total, min_p, min_e, churn);
+           stock().p_sys, shortf * 100, min_total, min_p, min_e, churn);
     if (f_frames) printf("    FAIL frame rate held only %.1f%% of the time\n", 100 - shortf * 100);
     if (f_power) printf("    FAIL power %.1f%% above the best\n", (p / b.p - 1) * 100);
     if (!floor_ok) printf("    FAIL went below the core floor\n");
@@ -682,7 +1049,23 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-v")) verbose = 1;
         else if (!strcmp(argv[i], "-s") && i + 1 < argc) seeds = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-t")) in_table = 1;
         else only = atoi(argv[i]);
+    }
+    if (in_table) {
+        /* for comparing two versions: the numbers of every scenario and seed */
+        for (int i = 0; i < PH_ARRAY(scens); i++) {
+            if (only >= 0 && i != only) continue;
+            for (seed = 1; seed <= seeds; seed++) {
+                double p;
+                printf("[%d.%d] ", i, seed);
+                int ok = run(i, 1, EPP_TUNE, &p, RUN_QUIET);
+                if (i < N_BASIC) printf("  %.2f W, short %.2f%%, ch10 %.1f%%\n", p, stat_all > 0 ? stat_short / stat_all * 100 : 0, ch_short / 100);
+                else if (scens[i].change_s) printf("        ch10 %.1f%%\n", ch_short / 100);
+                if (!ok) printf("        not ok\n");
+            }
+        }
+        return 0;
     }
     if (seeds > 1) {
         /* the same scenarios with other scenes: only the failures and the spread */
@@ -694,7 +1077,8 @@ int main(int argc, char **argv)
             for (seed = 1; seed <= seeds; seed++) {
                 double p;
                 if (!run(i, 1, EPP_TUNE, &p, RUN_QUIET)) { bad++; printf("  [%d] seed %d failed\n", i, seed); }
-                best b = oracle();
+                best b = i < N_BASIC || scens[i].over > 0 ? oracle(scens[i].like ? scens[i].like : scens[i].target) : (best){ 0 };
+                if (i >= N_BASIC) p = w_p / (w_n > 0 ? w_n : 1);
                 double r = b.c ? p / b.p : 1.0;
                 lo = r < lo ? r : lo;
                 hi = r > hi ? r : hi;
@@ -714,11 +1098,13 @@ int main(int argc, char **argv)
         double p, p_old;
         int ok = run(i, 1, EPP_TUNE, &p, RUN_SHOW);
         /* the same with only the clocks, as AutoTDP was before */
-        int v = verbose;
-        verbose = 0;
-        run(i, 0, EPP_ZERO, &p_old, RUN_BASE);
-        verbose = v;
-        printf("  clocks only: %.2f W, so %.1f%% saved by cores and EPP\n", p_old, (1 - p / p_old) * 100);
+        if (i < N_BASIC) {
+            int v = verbose;
+            verbose = 0;
+            run(i, 0, EPP_ZERO, &p_old, RUN_BASE);
+            verbose = v;
+            printf("  clocks only: %.2f W, so %.1f%% saved by cores and EPP\n", p_old, (1 - p / p_old) * 100);
+        }
         printf("  %s\n", ok ? "ok" : "FAILED");
         fails += !ok;
     }

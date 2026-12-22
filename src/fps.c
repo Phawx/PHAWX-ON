@@ -40,6 +40,7 @@ static struct {
 #define RING      1024
 #define RMASK     (RING - 1)
 #define POLL_MS   50
+#define IDLE_MS   500       /* with no game drawing: only looks at what is in front */
 #define BATCH     128
 #define FLUSH_MS  50
 
@@ -69,9 +70,10 @@ static frame     ring[RING];
 static int       rhead, rcount;
 static uint32_t  frames_total;
 static DWORD     cur_pid, own_pid;
-static int       tracking;
+static int       tracking, is_game, has_prof;
+static volatile LONG profiles_new;      /* a profile was saved: look again */
 static wchar_t   cur_exe[64];
-static uint64_t  fg_check, track_retry, sess_retry;
+static uint64_t  fg_check, track_retry, track_t, sess_retry;
 static int       errs;
 static float     scratch[RING];
 
@@ -344,6 +346,19 @@ static int track(DWORD pid)
     return r == PMS_SUCCESS || r == PMS_ALREADY_TRACKING;
 }
 
+/* AutoTDP tunes only for games: a program that covers its whole screen (a maximized
+   window with a title bar does not count) or that has a saved profile */
+static int full_screen(HWND w)
+{
+    RECT r;
+    MONITORINFO mi = { sizeof mi };
+    if (!GetWindowRect(w, &r) || !GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mi)) return 0;
+    if (r.left > mi.rcMonitor.left || r.top > mi.rcMonitor.top || r.right < mi.rcMonitor.right ||
+        r.bottom < mi.rcMonitor.bottom)
+        return 0;
+    return !IsZoomed(w) || (GetWindowLongPtrW(w, GWL_STYLE) & WS_CAPTION) != WS_CAPTION;
+}
+
 static void check_fg(uint64_t now)
 {
     HWND w = GetForegroundWindow();
@@ -360,21 +375,33 @@ static void check_fg(uint64_t now)
         exe_of(pid, exe, PH_ARRAY(exe));
     }
     if (ignored(exe)) return;
-    if (pid == cur_pid) {
-        if (!tracking && now >= track_retry) {
-            tracking = track(pid);
-            if (!tracking) track_retry = now + 1000;
-        }
-        return;
+    int new_pid = pid != cur_pid;
+    if (new_pid) {
+        if (tracking && cur_pid) pm.untrack(sess, cur_pid);
+        tracking = 0;
+        cur_pid = pid;
+        lstrcpynW(cur_exe, exe, PH_ARRAY(cur_exe));
+        reset_ring();
+        errs = 0;
+        track_retry = 0;
     }
-    if (tracking && cur_pid) pm.untrack(sess, cur_pid);
-    cur_pid = pid;
-    lstrcpynW(cur_exe, exe, PH_ARRAY(cur_exe));
-    reset_ring();
-    errs = 0;
-    tracking = track(pid);
-    track_retry = tracking ? 0 : now + 1000;
+    /* the profile is a file to read: only for a new program, or after one was saved */
+    if (InterlockedExchange(&profiles_new, 0) || new_pid) has_prof = cfg_has_profile(exe);
+    is_game = has_prof || full_screen(w);
+    /* any other program only for the overlay's frame rate */
+    int want = is_game || ui_visible();
+    if (tracking && !want) {
+        pm.untrack(sess, pid);
+        tracking = 0;
+        reset_ring();
+    } else if (!tracking && want && now >= track_retry) {
+        tracking = track(pid);
+        track_t = now;
+        track_retry = tracking ? 0 : now + 1000;
+    }
 }
+
+void fps_profile_saved(void) { InterlockedExchange(&profiles_new, 1); }
 
 static int consume(void)
 {
@@ -418,7 +445,9 @@ static int consume(void)
 
 static inline frame *back(int i) { return &ring[(rhead - 1 - i) & RMASK]; }
 
-static float win_fps(int64_t now, int stalled, double wms, int minf)
+/* skip1: without one frame far slower than the rest, so that a stutter does not look
+   like a slow scene; a scene that did get slower shows with its second frame */
+static float win_fps(int64_t now, int stalled, double wms, int minf, int skip1)
 {
     int64_t w = (int64_t)(wms * qpf / 1000.0);
     int k = 0;
@@ -433,7 +462,13 @@ static float win_fps(int64_t now, int stalled, double wms, int minf)
         else break;
     }
     if (k < 2 || first >= end) return 0.0f;
-    return (float)((k - 1) * qpf / (double)(end - first));
+    double span = (double)(end - first), top = 0;
+    if (skip1 && k >= 4) {
+        for (int i = 0; i < k - 1; i++) if (back(i)->ft > top) top = back(i)->ft;
+        top *= qpf / 1000.0;
+        if (top * (k - 2) > (span - top) * 1.5) { span -= top; k--; }
+    }
+    return (float)((k - 1) * qpf / span);
 }
 
 static float select_k(float *a, int n, int k)
@@ -465,13 +500,14 @@ static void publish(int running)
         QueryPerformanceCounter(&li);
         int64_t now = li.QuadPart;
         s.pid = cur_pid;
+        s.game = is_game;
         lstrcpynW(s.exe, cur_exe, PH_ARRAY(s.exe));
         s.frames = frames_total;
         if (rcount) {
             double age = (double)(now - back(0)->qpc) * 1000.0 / qpf;
             int stalled = age > stall_ms;
-            s.fps = win_fps(now, stalled, 500.0, 3);
-            s.fps_fast = win_fps(now, stalled, 150.0, 6);
+            s.fps = win_fps(now, stalled, 500.0, 3, 0);
+            s.fps_fast = win_fps(now, stalled, 150.0, 6, 1);
             s.frametime_ms = back(0)->ft;
             int64_t w05 = back(0)->qpc - (int64_t)(qpf / 2), w3 = back(0)->qpc - (int64_t)(qpf * 3);
             double cs = 0, gs = 0;
@@ -519,6 +555,7 @@ static DWORD WINAPI worker(LPVOID u)
                 tracking = 0;
                 cur_pid = 0;
                 cur_exe[0] = 0;
+                is_game = 0;
                 reset_ring();
                 publish(0);
                 idle = 1;
@@ -542,7 +579,7 @@ static DWORD WINAPI worker(LPVOID u)
                 check_fg(now);
                 fg_check = now + 250;
             }
-            if (tracking && consume() && frame_ev) SetEvent(frame_ev);
+            if (tracking && consume() && is_game && frame_ev) SetEvent(frame_ev);
             if (dead) {
                 dead = 0;
                 sess_close();
@@ -554,7 +591,9 @@ static DWORD WINAPI worker(LPVOID u)
             }
         }
         publish(sess != NULL);
-        if (WaitForSingleObject(quit_ev, POLL_MS) == WAIT_OBJECT_0) break;
+        /* a new game gets a few seconds to show its first frame */
+        int busy = tracking && (is_game || ui_visible()) && (snap_ok || now - track_t < 3000);
+        if (WaitForSingleObject(quit_ev, busy ? POLL_MS : IDLE_MS) == WAIT_OBJECT_0) break;
     }
     sess_close();
     cur_pid = 0;

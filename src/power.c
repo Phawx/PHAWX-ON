@@ -8,7 +8,7 @@
    The battery's discharge rate is the whole system (screen, memory, SSD, fans and
    all) and is the best measure while it runs on battery. The parts come from the
    backends that can read them: the CPU package or APU (Intel RAPL, the AMD PM
-   table) and a discrete GPU (NVML). On AC only the parts are known. A charger too
+   table) and a discrete GPU (NVML, ADLX or ADL, IGCL). On AC only the parts are known. A charger too
    weak for the load leaves the battery discharging while on line: then the battery
    covers only the shortfall, so it does not count as the system either. */
 
@@ -38,12 +38,16 @@ static BOOL CALLBACK init_once(PINIT_ONCE o, PVOID p, PVOID *c)
 static void L(void) { InitOnceExecuteOnce(&once, init_once, NULL, NULL); EnterCriticalSection(&lk); }
 static void U(void) { LeaveCriticalSection(&lk); }
 
-/* NULL takes it away again (a backend that unloads the library it reads with) */
 void ph_set_power_reader(int kind, int (*fn)(int *mw))
 {
-    if (kind < 0 || kind >= PWR_KINDS) return;
-    if (!fn) InterlockedExchangePointer((void *volatile *)&readers[kind], NULL);
-    else InterlockedCompareExchangePointer((void *volatile *)&readers[kind], (void *)fn, NULL);
+    InterlockedCompareExchangePointer((void *volatile *)&readers[kind], (void *)fn, NULL);
+}
+
+/* before a backend unloads the library it reads with: only its own, since another
+   graphics backend may have come first */
+void ph_drop_power_reader(int kind, int (*fn)(int *mw))
+{
+    InterlockedCompareExchangePointer((void *volatile *)&readers[kind], NULL, (void *)fn);
 }
 
 static HANDLE open_bat(const wchar_t *path)

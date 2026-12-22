@@ -798,6 +798,16 @@ static int get_load(ph_ctl *c, int32_t *o) { return get_s(&s_load, o); }
 static int get_mw(ph_ctl *c, int32_t *o) { return get_s(&s_mw, o); }
 static int get_temp(ph_ctl *c, int32_t *o) { return get_s(&s_temp, o); }
 
+/* for AutoTDP: a discrete GPU's power adds to the package's */
+static int read_power(int *mw)
+{
+    lk();
+    sample(200);
+    *mw = s_mw;
+    ulk();
+    return *mw < 0 ? -1 : 0;
+}
+
 static void fmt_temp(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 {
     if (v < 0) lstrcpynW(b, L"--", n);
@@ -1292,6 +1302,7 @@ static int amd_init(void)
         if (s_mhz < 0) ctls[C_MHZ].flags |= CF_HIDDEN;
         if (s_load < 0) ctls[C_LOAD].flags |= CF_HIDDEN;
         if (s_mw < 0) ctls[C_PWR].flags |= CF_HIDDEN;
+        else ph_set_power_reader(PWR_GPU, read_power);
         if (s_temp < 0) ctls[C_TEMP].flags |= CF_HIDDEN;
     }
     if (!nkeys)
@@ -1315,6 +1326,7 @@ static void amd_shutdown(void)
     DWORD was[RS_N];
     int hit[RS_N];
     for (int i = 0; i < RS_FRTINIT; i++) hit[i] = rs_back(i, &was[i]);
+    ph_drop_power_reader(PWR_GPU, read_power);
     lk();
     user_min = user_max = clk_min = clk_max = 0;
     if (applied) apply_clk();
