@@ -1,11 +1,12 @@
 #include "phawx.h"
 
-extern ph_backend bk_drv, bk_intel, bk_amd, bk_winpower, bk_nvidia, bk_amdgpu,
+extern ph_backend bk_drv, bk_intel, bk_inteltune, bk_amd, bk_winpower, bk_nvidia, bk_amdgpu,
     bk_intelgpu, bk_display, bk_tweaks, bk_devices, bk_hwinfo;
 
 ph_backend *const ph_backends[] = {
     &bk_drv,
     &bk_intel,
+    &bk_inteltune,
     &bk_amd,
     &bk_winpower,
     &bk_amdgpu,
@@ -162,10 +163,27 @@ static void add_clk(ph_clk **arr, int *n, ph_clk *d)
 void ph_register_cpu_clk(ph_clk *d) { add_clk(cpu_clks, &ncpu, d); }
 void ph_register_gpu_clk(ph_clk *d) { add_clk(gpu_clks, &ngpu, d); }
 ph_clk *ph_cpu_clk(void) { return ncpu ? cpu_clks[0] : NULL; }
-ph_clk *ph_gpu_clk(void) { return ngpu ? gpu_clks[(gpu_sel >= 0 && gpu_sel < ngpu) ? gpu_sel : 0] : NULL; }
+ph_clk *ph_gpu_clk(void)
+{
+    ph_clk *d = ngpu ? gpu_clks[(gpu_sel >= 0 && gpu_sel < ngpu) ? gpu_sel : 0] : NULL;
+    return d && !d->off ? d : NULL;
+}
 ph_clk *ph_gpu_clk_at(int i) { return (i >= 0 && i < ngpu) ? gpu_clks[i] : NULL; }
 int ph_gpu_clk_count(void) { return ngpu; }
 void ph_select_gpu_clk(int i) { gpu_sel = i; }
+
+static ph_clk *unc_clk;
+void ph_register_unc_clk(ph_clk *d) { if (!unc_clk) unc_clk = d; }
+ph_clk *ph_unc_clk(void) { return unc_clk && !unc_clk->off ? unc_clk : NULL; }
+
+static int (*volatile igpu_rd)(int *, int *);
+void ph_set_igpu_reader(int (*fn)(int *mhz, int *pct)) { igpu_rd = fn; }
+int ph_igpu_read(int *mhz, int *pct)
+{
+    int (*fn)(int *, int *) = igpu_rd;
+    *mhz = *pct = -1;
+    return fn ? fn(mhz, pct) : -1;
+}
 
 void ph_backends_init(void)
 {

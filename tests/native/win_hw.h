@@ -43,6 +43,7 @@ LONG RegDeleteValueW(HKEY k, const wchar_t *name);
 LONG RegQueryInfoKeyW(HKEY k, wchar_t *c, DWORD *cn, DWORD *r, DWORD *subs, DWORD *a, DWORD *b, DWORD *vals, DWORD *x, DWORD *y, DWORD *z, FILETIME *t);
 LONG RegDeleteKeyW(HKEY root, const wchar_t *path);
 LONG RegCloseKey(HKEY k);
+LONG RegFlushKey(HKEY k);
 DWORD WaitForSingleObject(HANDLE h, DWORD ms);
 DWORD GetActiveProcessorCount(WORD group);
 BOOL GetSystemTimes(FILETIME *a, FILETIME *b, FILETIME *c);

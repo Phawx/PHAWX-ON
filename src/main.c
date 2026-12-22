@@ -769,6 +769,7 @@ static int no_plugins(void) { return 0; }
 static void uninstall(void)
 {
     bk_plugins.probe = no_plugins;
+    uv_start();
     ph_backends_init();
     for (int i = 0, n = ph_ctl_count(); i < n; i++)
         if (ph_ctl_at(i)->active && ph_ctl_at(i)->release) ph_ctl_reset(ph_ctl_at(i));
@@ -828,7 +829,9 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     platform_detect();
     g_plat.on_ac = platform_on_ac();
     if (remove) { uninstall(); return 0; }
+    uv_start();
     ph_backends_init();
+    uv_register_ctls();
     autotdp_register_ctls();
     ph_register_ctls(app_ctls, PH_ARRAY(app_ctls));
     if (tdp_needs_driver()) ph_register_ctl(&need_driver);

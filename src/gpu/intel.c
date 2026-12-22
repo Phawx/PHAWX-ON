@@ -46,6 +46,12 @@ typedef union { int8_t data8; uint8_t datau8; int16_t data16; uint16_t datau16; 
                 int64_t data64; uint64_t datau64; float datafloat; double datadouble; } ctl_data_value_t;
 typedef struct { bool bSupported; ctl_units_t units; ctl_data_type_t type; ctl_data_value_t value; } ctl_oc_telemetry_item_t;
 typedef struct { bool bSupported; ctl_psu_type_t psuType; ctl_oc_telemetry_item_t energyCounter, voltage; } ctl_psu_info_t;
+typedef struct { bool bSupported, bRelative, bReference; ctl_units_t units; double min, max, step, def, reference; } ctl_oc_control_info_t;
+typedef struct {
+    uint32_t Size; uint8_t Version; bool bSupported;
+    ctl_oc_control_info_t gpuFrequencyOffset, gpuVoltageOffset, vramFrequencyOffset, vramVoltageOffset, powerLimit, temperatureLimit,
+                          vramMemSpeedLimit, gpuVFCurveVoltageLimit, gpuVFCurveFrequencyLimit;
+} ctl_oc_properties_t;
 typedef struct {
     uint32_t Size; uint8_t Version;
     ctl_oc_telemetry_item_t timeStamp, gpuEnergyCounter, gpuVoltage, gpuCurrentClockFrequency, gpuCurrentTemperature,
@@ -84,6 +90,10 @@ typedef ctl_result_t (*PFN_ctlEnumPowerDomains)(ctl_device_adapter_handle_t, uin
 typedef ctl_result_t (*PFN_ctlPowerGetProperties)(ctl_pwr_handle_t, ctl_power_properties_t *);
 typedef ctl_result_t (*PFN_ctlPowerGetLimits)(ctl_pwr_handle_t, ctl_power_limits_t *);
 typedef ctl_result_t (*PFN_ctlPowerSetLimits)(ctl_pwr_handle_t, const ctl_power_limits_t *);
+typedef ctl_result_t (*PFN_ctlOverclockGetProperties)(ctl_device_adapter_handle_t, ctl_oc_properties_t *);
+typedef ctl_result_t (*PFN_ctlOverclockWaiverSet)(ctl_device_adapter_handle_t);
+typedef ctl_result_t (*PFN_ctlOffsetGet)(ctl_device_adapter_handle_t, double *);
+typedef ctl_result_t (*PFN_ctlOffsetSet)(ctl_device_adapter_handle_t, double);
 typedef ctl_result_t (*PFN_ctlPowerTelemetryGet)(ctl_device_adapter_handle_t, ctl_power_telemetry_t *);
 
 static struct {
@@ -101,6 +111,10 @@ static struct {
     PFN_ctlPowerGetLimits getlimits;
     PFN_ctlPowerSetLimits setlimits;
     PFN_ctlPowerTelemetryGet telemetry;
+    PFN_ctlOverclockGetProperties ocprops;
+    PFN_ctlOverclockWaiverSet waiver;
+    PFN_ctlOffsetGet getoff;
+    PFN_ctlOffsetSet setoff;
 } igcl;
 
 typedef struct {
@@ -113,7 +127,7 @@ typedef struct {
 enum { C_HDR, C_NAME, C_MHZ, C_LOAD, C_PWR, C_TEMP, C_MAX, C_MIN, C_PL1, C_PL2, C_N };
 
 /* for the next run, should this one be ended: a range or limit read then would be ours */
-typedef struct { ctl_freq_range_t range; ctl_power_limits_t limits; int range_written, limits_written; } saved;
+typedef struct { ctl_freq_range_t range; ctl_power_limits_t limits; int range_written, limits_written, off_set; double off; } saved;
 
 typedef struct {
     ctl_device_adapter_handle_t dev;
@@ -129,6 +143,9 @@ typedef struct {
     int user_min, user_max, clk_min, clk_max;
     int cur_min, cur_max;
     wchar_t name[64];
+    int uv_on;              /* the curve is offset: no clock above the chip's own highest */
+    double off_orig;
+    ph_uv uv;
     saved left;             /* what an ended run left */
     tsample ui, at;
     ph_ctl ctls[C_N];
@@ -150,8 +167,8 @@ static const wchar_t *jname(const igpu *g) { return g->integrated ? L"IntelGpu" 
 
 static void journal(const igpu *g)
 {
-    saved j = { g->orig_range, g->orig_limits, g->range_written, g->limits_written };
-    jr_put(JR_BOOT, jname(g), &j, g->range_written || g->limits_written ? sizeof j : 0);
+    saved j = { g->orig_range, g->orig_limits, g->range_written, g->limits_written, g->uv_on, g->off_orig };
+    jr_put(JR_BOOT, jname(g), &j, g->range_written || g->limits_written || g->uv_on ? sizeof j : 0);
 }
 
 static int apply_range(igpu *g)
@@ -160,6 +177,7 @@ static int apply_range(igpu *g)
     if (g->user_max > 0) mx = g->user_max;
     if (g->clk_max > 0 && (!mx || g->clk_max < mx)) mx = g->clk_max;
     mn = g->clk_min > 0 ? g->clk_min : g->user_min;
+    if (!mx && g->uv_on) mx = g->hw_max;
     ctl_freq_range_t r = { sizeof r, 0, -1.0, -1.0 };
     if (!mx && !mn) {
         if (!g->range_written) return 0;
@@ -368,6 +386,55 @@ static void release_pl(ph_ctl *c)
     if (of(c)->limits_written && put_limits(of(c))) c->flags |= CF_KEPT;
 }
 
+/* ---------- less voltage (Arc cards) ----------
+   As on NVIDIA: the curve is moved to a higher clock at each voltage and the clock held at the
+   card's own highest. Intel wants its overclocking waiver first, which the row's question asks
+   the user for. */
+
+static int uv_apply(ph_uv *u, int v)
+{
+    igpu *g = gpus[u->arg];
+    int on = v != u->orig, was = g->uv_on, r = 0;
+    lk();
+    if (on) {
+        g->uv_on = 1;
+        if (!was) journal(g);
+        r = igcl.waiver(g->dev) != CTL_OK || apply_range(g) ? -1 : 0;
+    }
+    if (!r) r = igcl.setoff(g->dev, on ? (double)v : g->off_orig) == CTL_OK ? 0 : -1;
+    if (r ? on && !was : !on) {
+        g->uv_on = 0;
+        apply_range(g);
+        journal(g);
+    }
+    ulk();
+    return r;
+}
+
+static void uv_find(igpu *g, int idx)
+{
+    ctl_oc_properties_t p;
+    memset(&p, 0, sizeof p);
+    p.Size = sizeof p;
+    p.Version = 1;
+    if (g->integrated || !g->can_freq || !igcl.ocprops || !igcl.waiver || !igcl.getoff || !igcl.setoff) return;
+    if (igcl.ocprops(g->dev, &p) != CTL_OK || !p.bSupported || !p.gpuFrequencyOffset.bSupported || !p.gpuFrequencyOffset.bRelative ||
+        p.gpuFrequencyOffset.units != CTL_UNITS_FREQUENCY_MHZ || p.gpuFrequencyOffset.max < 15 || igcl.getoff(g->dev, &g->off_orig) != CTL_OK)
+        return;
+    if (g->left.off_set) {
+        igcl.setoff(g->dev, g->left.off);
+        g->off_orig = g->left.off;
+    }
+    int hi = (int)p.gpuFrequencyOffset.max;
+    if (g->off_orig < 0 || g->off_orig >= hi) return;       /* the user's own tuning in another program */
+    g->uv = (ph_uv){ .key = "arc.uv", .label = L"GPU undervolt", .unit = L"MHz", .step = 15, .put = uv_apply, .arg = idx, .page = PG_GPU,
+                     .order = 330, .orig = (int)g->off_orig, .deepest = (hi < 210 ? hi : 210) / 15 * 15,
+                     .desc = L"This uses Intel's overclocking control, and turning it on accepts Intel's waiver: Intel says such settings "
+                             L"can shorten the card's life and end its warranty. Too much can freeze or restart the PC, and work that is "
+                             L"not saved is lost. After that Phawx ON leaves undervolts off until you turn them on again." };
+    uv_register(&g->uv);
+}
+
 static void ig_tick(void);
 static void release_clk(ph_ctl *c) { ig_tick(); }
 
@@ -499,6 +566,10 @@ static int load_syms(void)
     SYM(getlimits, "ctlPowerGetLimits");
     SYM(setlimits, "ctlPowerSetLimits");
     SYM(telemetry, "ctlPowerTelemetryGet");
+    SYM(ocprops, "ctlOverclockGetProperties");
+    SYM(waiver, "ctlOverclockWaiverSet");
+    SYM(getoff, "ctlOverclockGpuFrequencyOffsetGet");
+    SYM(setoff, "ctlOverclockGpuFrequencyOffsetSet");
     return igcl.init && igcl.close && igcl.enumdev && igcl.devprops;
 }
 
@@ -557,7 +628,7 @@ static void find_power(igpu *g, int *lo, int *hi, int *def)
     }
 }
 
-static void setup(igpu *g)
+static void setup(igpu *g, int idx)
 {
     const char *const *keys = g->integrated ? keys_igpu : keys_arc;
     int base = g->integrated ? 300 : 320;
@@ -581,6 +652,7 @@ static void setup(igpu *g)
         g->clk.min_mhz = g->hw_min;
         g->clk.max_mhz = g->hw_max;
         g->clk.step_mhz = 50;
+        g->clk.fine_mhz = 25;
         g->clk.set_max = clk_set_max;
         g->clk.set_min = clk_set_min;
         g->clk.reset = clk_reset;
@@ -617,6 +689,7 @@ static void setup(igpu *g)
     else if (!g->integrated) ph_set_power_reader(PWR_GPU, read_power);
     if (g->ui.temp < 0) g->ctls[C_TEMP].flags |= CF_HIDDEN;
     ph_register_ctls(g->ctls, C_N);
+    uv_find(g, idx);
     int32_t v;
     if (g->integrated && plan_get(&plan_ctl, &v) == 0) ph_register_ctls(&plan_ctl, 1);
 }
@@ -682,13 +755,14 @@ static int ig_init(void)
         if (integ) have_i = 1; else have_d = 1;
     }
     if (!ngpu) { unload(); return 0; }
-    for (int i = 0; i < ngpu; i++) setup(gpus[i]);
+    for (int i = 0; i < ngpu; i++) setup(gpus[i], i);
     return 0;
 }
 
 static void ig_shutdown(void)
 {
     if (!api) { unload(); return; }
+    for (int i = 0; i < ngpu; i++) if (gpus[i]->uv_on) uv_put(&gpus[i]->uv, gpus[i]->uv.orig);
     ph_drop_power_reader(PWR_GPU, read_power);
     lk();
     for (int i = 0; i < ngpu; i++) {

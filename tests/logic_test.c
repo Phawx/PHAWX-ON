@@ -25,7 +25,7 @@ static int fails, checks;
 
 ph_platform g_plat;
 HWND g_main;
-ph_backend bk_drv, bk_amd, bk_winpower, bk_nvidia, bk_amdgpu, bk_intelgpu, bk_display, bk_tweaks,
+ph_backend bk_drv, bk_inteltune, bk_amd, bk_winpower, bk_nvidia, bk_amdgpu, bk_intelgpu, bk_display, bk_tweaks,
     bk_devices, bk_hwinfo, bk_plugins;
 static int owned;
 int autotdp_owns(const ph_ctl *c) { (void)c; return owned; }

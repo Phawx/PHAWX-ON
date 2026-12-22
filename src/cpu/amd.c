@@ -36,7 +36,7 @@ static int ccs_ready;
 
 enum {
     C_TDP, C_BOOST, C_HDR, C_PWR, C_TEMP, C_TCTL, C_SLOW, C_APUSLOW, C_STAPMT, C_SLOWT,
-    C_SMUMODE, C_CLKHDR, C_CPB, C_CC6, C_GHDR, C_GMIN, C_GMAX, C_N
+    C_SMUMODE, C_CLKHDR, C_CPB, C_CC6, C_GHDR, C_GMIN, C_GMAX, C_GFIX, C_GCLK, C_GCUR, C_N
 };
 static ph_ctl ctls[C_N];
 
@@ -51,13 +51,15 @@ static void journal(void)
     jr_put(JR_BOOT, L"Smu", &j, wrote || cpb_wrote || cc6_wrote ? sizeof j : 0);
 }
 
+/* AutoTDP moves the clocks all the time: that they were written is enough */
+static int blind_clk(int s) { return s == S_MAX_GFXCLK || s == S_MIN_GFXCLK || s == S_GFX_CLK; }
+
 static int smu_apply(int s, int32_t v)
 {
     uint32_t w = wrote;
     int32_t o = now[s];
     wrote |= 1u << s;
-    /* AutoTDP moves the clocks all the time: that they were written is enough */
-    if (s != S_MAX_GFXCLK && s != S_MIN_GFXCLK) {
+    if (!blind_clk(s)) {
         if (v != o) other[s] = 0;
         now[s] = v;
         sent_ms = ph_ms();
@@ -249,7 +251,7 @@ static int gclk_reset(ph_clk *d)
 }
 
 static ph_clk gpu_clk = {
-    .name = L"iGPU (SMU)", .min_mhz = GFX_LO, .max_mhz = 1600, .step_mhz = 50,
+    .name = L"iGPU (SMU)", .min_mhz = GFX_LO, .max_mhz = 1600, .step_mhz = 50, .fine_mhz = 25,
     .set_max = gclk_max, .set_min = gclk_min, .reset = gclk_reset, .prio = 20
 };
 
@@ -264,6 +266,93 @@ static void release_gfx(ph_ctl *c)
     if (smu_apply(s, s == S_MAX_GFXCLK ? gfx_hi : GFX_LO)) c->flags |= CF_KEPT;
     else smu_done(s);
 }
+
+/* ---------- the iGPU at one clock (Renoir and later) ----------
+   These chips take no limit, only a clock that the iGPU then runs at whenever it works. No
+   message is known that ends it: only sleep or a restart does. So it is off until the user, or
+   Test clocks after seeing that the chip follows, turns it on, and "off" afterwards means the
+   highest clock, where the chip's own power limit still slows it down. */
+
+static int gfix_top;
+
+static int gfix_max(ph_clk *d, int mhz) { return smu_apply(S_GFX_CLK, PH_CLAMP(mhz, d->min_mhz, d->max_mhz)) ? -1 : 0; }
+
+static int gfix_reset(ph_clk *d)
+{
+    ph_ctl *c = &ctls[C_GCLK];
+    if (!(wrote & (1u << S_GFX_CLK))) return 0;
+    return gfix_max(d, c->active ? c->val : gfix_top);
+}
+
+static int gfix_cur(ph_clk *d, int *mhz)
+{
+    int pct;
+    return ph_igpu_read(mhz, &pct) || *mhz < 0 ? -1 : 0;
+}
+
+static int gfix_util(ph_clk *d, int *pct)
+{
+    int mhz;
+    return ph_igpu_read(&mhz, pct) || *pct < 0 ? -1 : 0;
+}
+
+static void gfix_refused(ph_clk *d)
+{
+    d->off = 1;
+    ph_log("amd: the iGPU does not follow its clock");
+    ui_toast(L"The iGPU does not follow the clock. Turned off");
+    ctls[C_GFIX].active = 0;
+    ctls[C_GFIX].val = 0;
+    ctls[C_GCLK].flags |= CF_HIDDEN;
+    cfg_mark_dirty();
+}
+
+static ph_clk gfix_clk = {
+    .name = L"iGPU (fixed clock)", .min_mhz = 400, .step_mhz = 50, .fine_mhz = 10, .set_max = gfix_max, .reset = gfix_reset,
+    .cur = gfix_cur, .util = gfix_util, .prio = 15, .off = 1, .fixed = 1, .refused = gfix_refused
+};
+
+static int set_gfix(ph_ctl *c, int32_t on)
+{
+    if (!on && !autotdp_running()) gfix_reset(&gfix_clk);
+    gfix_clk.off = !on;
+    if (on) ctls[C_GCLK].flags &= (uint16_t)~CF_HIDDEN;
+    else ctls[C_GCLK].flags |= CF_HIDDEN;
+    autotdp_clks_changed();
+    return 0;
+}
+
+static int sub_gfix(const ph_ctl *c, wchar_t *b, int n)
+{
+    lstrcpynW(b, wrote & (1u << S_GFX_CLK) ? L"Stays at a fixed clock until sleep or a restart" : L"For AutoTDP. Test clocks can check it", n);
+    return TONE_DIM;
+}
+
+static int set_gclk(ph_ctl *c, int32_t v) { return gfix_max(&gfix_clk, v); }
+
+static void release_gclk(ph_ctl *c)
+{
+    if (wrote & (1u << S_GFX_CLK)) smu_apply(S_GFX_CLK, gfix_top);
+}
+
+/* ---------- less voltage: Curve Optimizer ----------
+   Counts of roughly 3 to 5 mV each. The chip does not tell what the BIOS set; 0 is the
+   curve AMD ships. */
+
+static int co_put(ph_uv *u, int v)
+{
+    int r = smu_apply(u->arg, (int32_t)smu_co(v));
+    if (!r && !v) smu_done(u->arg);
+    return r;
+}
+
+static ph_uv uvs[] = {
+    { .key = "cpu.co", .label = L"CPU undervolt (Curve Optimizer)", .deepest = -40, .step = 1, .put = co_put, .arg = S_CO_ALL,
+      .page = PG_CPU, .order = 121 },
+    { .key = "gpu.co", .label = L"iGPU undervolt (Curve Optimizer)", .deepest = -40, .step = 1, .put = co_put, .arg = S_CO_GFX,
+      .page = PG_GPU, .order = 305 },
+};
+static ph_ctl uv_hdr = { .label = L"CPU voltage", .type = CT_HEADER, .page = PG_CPU, .order = 120 };
 
 static int get_cpb(ph_ctl *c, int32_t *out)
 {
@@ -411,7 +500,7 @@ static int cclk_max(ph_clk *d, int mhz) { return cppc_apply(perf_of(mhz)); }
 static int cclk_reset(ph_clk *d)        { return cppc_apply(-1); }
 
 static ph_clk cpu_clk = {
-    .name = L"CPU (CPPC)", .step_mhz = 100, .set_max = cclk_max, .reset = cclk_reset, .prio = 30
+    .name = L"CPU (CPPC)", .step_mhz = 100, .fine_mhz = 50, .set_max = cclk_max, .reset = cclk_reset, .prio = 30
 };
 
 static int nominal_mhz(void)
@@ -518,6 +607,8 @@ static void fmt_c(const ph_ctl *c, int32_t v, wchar_t *b, int n)
     ph_swprintf(b, n, L"%d \x00B0" L"C", v);
 }
 
+static void fmt_a(const ph_ctl *c, int32_t v, wchar_t *b, int n) { ph_swprintf(b, n, L"%d A", v / 1000); }
+
 static void fmt_s(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 {
     ph_swprintf(b, n, L"%d s", v);
@@ -602,6 +693,17 @@ static ph_ctl ctls[C_N] = {
     [C_GMAX] = { .key = "gpu.igpumax", .label = L"iGPU max clock", .type = CT_SLIDER, .page = PG_GPU,
       .flags = HWF | CF_PROFILE | CF_AUTOTDP, .min = GFX_LO, .step = 50, .unit = L"MHz",
       .set = set_gmax, .release = release_gfx, .fmt = fmt_mhz, .order = 302 },
+    [C_GFIX] = { .key = "gpu.igpufix", .label = L"iGPU clock control", .type = CT_TOGGLE, .page = PG_GPU,
+      .flags = CF_CONFIRM, .set = set_gfix, .sub = sub_gfix, .fmt = fmt_onoff, .order = 303,
+      .desc = L"This chip has no GPU clock limit, only a fixed clock, and Windows has no way to end it: once used, the iGPU "
+              L"runs at a fixed clock until the PC sleeps or restarts. AMD does not document it. AutoTDP can then slow the "
+              L"iGPU too, which saves the most power in most games." },
+    [C_GCLK] = { .key = "gpu.igpuclk", .label = L"iGPU fixed clock", .type = CT_SLIDER, .page = PG_GPU,
+      .flags = HWF | CF_PROFILE | CF_AUTOTDP | CF_HIDDEN, .min = 400, .step = 50, .unit = L"MHz",
+      .set = set_gclk, .release = release_gclk, .fmt = fmt_mhz, .order = 304 },
+    [C_GCUR] = { .key = "gpu.igpucur", .label = L"iGPU current limit", .type = CT_SLIDER, .page = PG_GPU,
+      .flags = HWF | CF_PROFILE | CF_ADVANCED, .min = 3000, .max = 40000, .step = 1000, .def = 40000, .unit = L"A",
+      .set = set_smu, .release = release_smu, .sub = sub_kept, .fmt = fmt_a, .arg = S_VRMGFX_CUR, .order = 306 },
 };
 
 static void hide(int i) { ctls[i].flags |= CF_HIDDEN; }
@@ -666,7 +768,14 @@ static void limits_init(const saved *j)
     gpu_clk.max_mhz = gfx_hi;
     ctls[C_GMIN].max = ctls[C_GMAX].max = ctls[C_GMAX].def = gfx_hi;
     if (smu_has(S_MAX_GFXCLK)) ph_register_gpu_clk(&gpu_clk);
-    else { hide(C_GHDR); hide(C_GMAX); }
+    else hide(C_GMAX);
+    /* the chips that take a limit do not need the other way */
+    gfix_top = smu_gfx_top();
+    if (!smu_has(S_MAX_GFXCLK) && smu_has(S_GFX_CLK) && gfix_top) {
+        gfix_clk.max_mhz = ctls[C_GCLK].max = ctls[C_GCLK].def = gfix_top;
+        ph_register_gpu_clk(&gfix_clk);
+    } else { hide(C_GFIX); hide(C_GCLK); }
+    if (!smu_has(S_VRMGFX_CUR)) hide(C_GCUR);
     if (!smu_has(S_MIN_GFXCLK)) { hide(C_GMIN); gpu_clk.set_min = NULL; }
 }
 
@@ -700,8 +809,9 @@ static void cc6_init(const saved *j)
 static void put_back(void)
 {
     for (int s = 0; s < S_COUNT; s++) {
-        int32_t v = s == S_MAX_GFXCLK ? gfx_hi : s == S_MIN_GFXCLK ? GFX_LO : orig[s];
-        if (!(wrote & (1u << s)) || v <= 0 || smu_set(s, (uint32_t)v)) continue;
+        int co = s == S_CO_ALL || s == S_CO_GFX;
+        int32_t v = s == S_MAX_GFXCLK ? gfx_hi : s == S_MIN_GFXCLK ? GFX_LO : s == S_GFX_CLK ? smu_gfx_top() : co ? 0 : orig[s];
+        if (!(wrote & (1u << s)) || (v <= 0 && !co) || smu_set(s, (uint32_t)v)) continue;
         if (now[s]) now[s] = v;
         smu_done(s);
     }
@@ -726,7 +836,8 @@ static int amd_init(void)
     cc6_init(&j);
     cppc_init();
     /* what an ended run wrote that cannot be read */
-    static const uint8_t blind[] = { S_STAPM_TIME, S_SLOW_TIME, S_MAX_GFXCLK, S_MIN_GFXCLK, S_POWER_SAVING, S_MAX_PERF };
+    static const uint8_t blind[] = { S_STAPM_TIME, S_SLOW_TIME, S_MAX_GFXCLK, S_MIN_GFXCLK, S_POWER_SAVING, S_MAX_PERF,
+                                     S_GFX_CLK, S_CO_ALL, S_CO_GFX, S_VRMGFX_CUR };
     for (int i = 0; i < PH_ARRAY(blind); i++) wrote |= j.wrote & (1u << blind[i]);
     put_back();
     for (int i = 0; i < C_N; i++)
@@ -740,12 +851,15 @@ static int amd_init(void)
     pm_cores = 0;
     ph_set_core_reader(core_read);
     ph_register_ctls(ctls, C_N);
+    for (int i = 0; i < PH_ARRAY(uvs); i++) if (smu_has(uvs[i].arg)) uv_register(&uvs[i]);
+    if (smu_has(S_CO_ALL)) ph_register_ctl(&uv_hdr);
     return 0;
 }
 
 static void amd_shutdown(void)
 {
     learn();
+    for (int i = 0; i < PH_ARRAY(uvs); i++) if (uvs[i].now) uv_put(&uvs[i], 0);
     put_back();
     if (cores) cppc_apply(-1);
     cpb_restore();
@@ -756,6 +870,7 @@ static void amd_resume(void)
 {
     pwr_mw = temp_c = -1;
     redo = 0;
+    smu_done(S_GFX_CLK);        /* sleep has ended the fixed clock; what still asks for one sets it again */
 }
 
 static void amd_tick(void)

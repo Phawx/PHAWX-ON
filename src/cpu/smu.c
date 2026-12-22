@@ -65,6 +65,12 @@ static const smu_cmd cmds[] = {
     /* the SMU side of ALIB's DC / AC profile hints, argument 0 (RyzenAdj); not on Dragon/Fire Range */
     {S_POWER_SAVING,   MB_MP1,  0x19, G_RV}, {S_POWER_SAVING, MB_MP1, 0x12, G_MOB},
     {S_MAX_PERF,       MB_MP1,  0x18, G_RV}, {S_MAX_PERF, MB_MP1, 0x11, G_MOB},
+    /* RyzenAdj's list; its help text names only Renoir for the first one */
+    {S_GFX_CLK,        MB_PSMU, 0x89, G_MOB},
+    {S_CO_ALL,         MB_MP1,  0x55, G_RN}, {S_CO_ALL, MB_MP1, 0x4C, G_VG | G_RMB | G_PHX | G_STX},
+    {S_CO_ALL,         MB_PSMU, 0x07, G_DR},
+    {S_CO_GFX,         MB_MP1,  0x64, G_RN}, {S_CO_GFX, MB_PSMU, 0xB7, G_VG | G_RMB | G_PHX},
+    {S_VRMGFX_CUR,     MB_MP1,  0x1C, G_VG},
 };
 
 static int fam = AF_UNKNOWN;
@@ -248,6 +254,16 @@ int smu_init(void)
     pm_setup();
     if (pm_ok) ph_log("smu: power table 0x%06x", pm_ver);
     return 0;
+}
+
+int smu_gfx_top(void)
+{
+    static const int16_t top[AF_COUNT] = {
+        [AF_RENOIR] = 2100, [AF_LUCIENNE] = 2000, [AF_CEZANNE] = 2100, [AF_VANGOGH] = 1600, [AF_REMBRANDT] = 2400,
+        [AF_MENDOCINO] = 1900, [AF_PHOENIX] = 2800, [AF_HAWKPOINT] = 2800, [AF_KRACKAN] = 3000, [AF_STRIX] = 2900,
+        [AF_STRIXHALO] = 2900
+    };
+    return fam >= 0 ? top[fam] : 0;
 }
 
 int smu_family(void) { return fam; }

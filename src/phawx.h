@@ -92,13 +92,14 @@ struct ph_ctl {
     uint8_t            zero_top : 2;  /* a clock limit (1 CPU, 2 GPU): 0 is "No limit", past the highest value */
     int32_t            ac_val;
     int32_t            dc_val;    /* while plugged in: the battery value */
-    int32_t            ask;       /* values above this ask once (cfg_ask); 0 = never */
+    int32_t            ask;       /* values above this ask once (cfg_ask), below it where it is negative; 0 = never */
 };
 
 /* ---------- clock domains used by AutoTDP ---------- */
 typedef struct ph_clk {
     const wchar_t *name;
     int  min_mhz, max_mhz, step_mhz;
+    int  fine_mhz;                                /* optional: a smaller step that still does something, to settle with */
     int  (*set_max)(struct ph_clk *d, int mhz);   /* cap; returns 0 on success */
     int  (*set_min)(struct ph_clk *d, int mhz);   /* optional */
     int  (*reset)(struct ph_clk *d);              /* remove cap */
@@ -107,6 +108,9 @@ typedef struct ph_clk {
     void *ctx;
     int  prio;                                    /* higher wins among same kind */
     int  plugin;                                  /* a plugin's: after a crash the plugin host resets it */
+    volatile int off;                             /* there, but the user has not allowed it: nothing uses it */
+    int  fixed;                                   /* set_max fixes the clock instead of capping it; `cur` then shows whether it follows */
+    void (*refused)(struct ph_clk *d);            /* optional: the hardware takes the value but does not follow it */
 } ph_clk;
 
 /* ---------- backends (plugins) ---------- */
@@ -138,6 +142,12 @@ void     ph_ctl_reset(ph_ctl *c);
 int32_t  ph_ctl_step(const ph_ctl *c, int32_t cur, int dir, int32_t lo, int32_t hi);  /* one step, on the grid */
 ph_ctl  *ph_tdp_ctl(void);           /* the sustained TDP: the built-in cpu.tdp, else the RyzenAdj plugin's */
 void     ph_apply_all(int reapply_only);
+/* the uncore, ring and memory controller: lowered like the cores and EPP, one trial at a time */
+void     ph_register_unc_clk(ph_clk *d);
+ph_clk  *ph_unc_clk(void);
+/* the integrated GPU's clock (MHz) and load (%), -1 where the driver does not say */
+void     ph_set_igpu_reader(int (*fn)(int *mhz, int *pct));
+int      ph_igpu_read(int *mhz, int *pct);
 ph_clk  *ph_cpu_clk(void);
 ph_clk  *ph_gpu_clk(void);
 ph_clk  *ph_gpu_clk_at(int i);
@@ -154,6 +164,7 @@ extern ph_backend *const ph_backends[];
 enum { JR_ANY, JR_BOOT };              /* how long an original counts: always, or until Windows restarts */
 int  jr_get(int boot, const wchar_t *name, void *d, DWORD n);         /* bytes read, 0 = no such entry or a longer one */
 void jr_put(int boot, const wchar_t *name, const void *d, DWORD n);   /* n 0 removes it */
+void jr_flush(void);                   /* what jr_put wrote for JR_ANY is on disk when this returns */
 #define RV_NONE 0xFFFFFFFFu            /* the value is not there */
 #define RV_NAME 200
 typedef struct ph_rv {                 /* a registry value a row changes */
@@ -170,6 +181,37 @@ extern volatile LONG ph_force;                 /* go on without a shared mutex s
 int  ph_restoring(void);                       /* called on the crash path */
 void ph_lock(CRITICAL_SECTION *c);
 int  ph_take(HANDLE mutex);                    /* 0 = go on; ReleaseMutex afterwards either way */
+
+/* ---------- undervolting (undervolt.c) ---------- */
+/* Less voltage at the same clock. Too little of it stops Windows, hours later or at once, so
+   as long as any is in force that is written down where it survives a crash of Windows. Found
+   there after a restart that was no clean one, every undervolt waits until the user allows it
+   again. A backend fills key, label, put, orig and deepest and calls uv_register. */
+typedef struct ph_uv ph_uv;
+struct ph_uv {
+    const char    *key;
+    const wchar_t *label;
+    const wchar_t *unit;            /* L"mV", or NULL for a bare count */
+    int   deepest;                  /* the far end: -150 mV, -30 counts, or +150 MHz at the same voltage */
+    int   step;
+    int   orig;                     /* what the firmware had set, 0 = nothing */
+    int  (*put)(ph_uv *u, int v);   /* write v (orig = as it was); 0 ok, 1 locked for good, -1 failed */
+    int   arg, page, order, flags;  /* more CF_* */
+    const wchar_t *desc;            /* optional: asked before the first use instead of the plain question */
+    /* undervolt.c */
+    int     now;                    /* in force */
+    int     test;                   /* Test undervolt runs this value */
+    ph_ctl  row;
+};
+void uv_register(ph_uv *u);
+void uv_start(void);                /* before the backends: did Windows go down with one in force? */
+int  uv_count(void);
+ph_uv *uv_at(int i);
+int  uv_put(ph_uv *u, int v);       /* also from Test undervolt; the marker comes first */
+int  uv_waiting(void);              /* Windows went down: nothing is applied until uv_allow */
+void uv_allow(void);
+int  uv_any(void);
+void uv_register_ctls(void);        /* after the backends: the row that asks whether to go on */
 
 /* ---------- low level hardware access (hw/drv.c) ---------- */
 typedef struct ph_drv {
@@ -299,6 +341,7 @@ typedef struct ph_auto_cfg {
     int manage_cores;     /* look for the fewest unparked cores that hold the target */
     int epp_mode;         /* EPP_* */
     int half_refresh;
+    int manage_unc;       /* look for the lowest uncore clock that holds the target */
 } ph_auto_cfg;
 typedef struct ph_auto_state {
     int   running;
@@ -314,6 +357,7 @@ typedef struct ph_auto_state {
     int   cores_on;       /* cores Windows has unparked now, -1 unknown */
     int   epp;            /* EPP AutoTDP set, -1 = Windows' own */
     int   cores_c[2];     /* cores it lets Windows use per kind (0 = E or all, 1 = P); -1 = not managed */
+    int   unc_mhz;        /* the uncore limit it set, 0 = none, -1 = not managed */
     int   trial;          /* what it is trying now, 0 = nothing (autotdp.c) */
 } ph_auto_state;
 extern ph_auto_cfg g_auto;
@@ -323,6 +367,7 @@ void autotdp_crash_release(DWORD crashed_tid);   /* crash path: uncap clocks wit
 int  autotdp_running(void);
 void autotdp_state(ph_auto_state *s);
 void autotdp_register_ctls(void);
+void autotdp_clks_changed(void);                 /* a clock domain was allowed or not: its rows come or go */
 void autotdp_cfg_loaded(void);                   /* after cfg_load: find the saved GPU domain by name */
 int  autotdp_owns(const ph_ctl *c);              /* AutoTDP holds this setting now (locked in the UI) */
 int  autotdp_live(const ph_ctl *c, int32_t *out); /* the value it holds it at: 1, 2 = trying it now; 0 = none */

@@ -39,6 +39,15 @@ void jr_put(int boot, const wchar_t *name, const void *d, DWORD n)
     if (!subs && !vals) RegDeleteKeyW(HKEY_LOCAL_MACHINE, jkey[boot]);
 }
 
+/* on disk now: what comes next may take Windows down */
+void jr_flush(void)
+{
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software", 0, KEY_QUERY_VALUE, &k)) return;     /* the whole hive: also a key that went */
+    RegFlushKey(k);
+    RegCloseKey(k);
+}
+
 /* ---------- registry values of Windows and the graphics driver ----------
    The journal entry is named after the value and holds what it was and what Phawx ON
    made of it. Once somebody else has changed the value, it is theirs. */

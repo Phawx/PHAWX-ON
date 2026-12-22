@@ -8,6 +8,8 @@ enum { NVML_TEMPERATURE_GPU = 0 };
 typedef struct { unsigned int gpu, memory; } nvmlUtilization_t;
 typedef struct { unsigned int version; int sensorType; int temperature; } nvmlTemperature_v1_t;
 #define nvmlTemperature_v1 ((unsigned int)(sizeof(nvmlTemperature_v1_t) | (1u << 24)))
+typedef struct { unsigned int version; int type, pstate, offset, min, max; } nvmlClockOffset_v1_t;
+#define nvmlClockOffset_v1 ((unsigned int)(sizeof(nvmlClockOffset_v1_t) | (1u << 24)))
 #define NVML_NAME_LEN 96
 
 typedef nvmlReturn_t (*PFN_init)(void);
@@ -26,6 +28,10 @@ typedef nvmlReturn_t (*PFN_u32x2)(nvmlDevice_t, unsigned int *, unsigned int *);
 typedef nvmlReturn_t (*PFN_setu32)(nvmlDevice_t, unsigned int);
 typedef nvmlReturn_t (*PFN_temp)(nvmlDevice_t, int, unsigned int *);
 typedef nvmlReturn_t (*PFN_tempv)(nvmlDevice_t, nvmlTemperature_v1_t *);
+typedef nvmlReturn_t (*PFN_offs)(nvmlDevice_t, nvmlClockOffset_v1_t *);
+typedef nvmlReturn_t (*PFN_i32)(nvmlDevice_t, int *);
+typedef nvmlReturn_t (*PFN_i32x2)(nvmlDevice_t, int *, int *);
+typedef nvmlReturn_t (*PFN_seti32)(nvmlDevice_t, int);
 
 static struct {
     PFN_init init;
@@ -44,6 +50,10 @@ static struct {
     PFN_setu32 setplimit;
     PFN_temp temp;
     PFN_tempv tempv;
+    PFN_offs getoffs, setoffs;          /* the V/F curve's offset; before driver 555 the three below */
+    PFN_i32 getvf;
+    PFN_i32x2 vfrange;
+    PFN_seti32 setvf;
 } nv;
 
 static HMODULE lib;
@@ -55,6 +65,8 @@ static int user_min, user_max, clk_min, clk_max;
 static int lock_min, lock_max, locked;
 static unsigned int orig_plimit, now_plimit;
 static int plimit_written;
+static int vf_on;                       /* the curve is offset: no clock above the card's own highest */
+static int vf_orig;
 static CRITICAL_SECTION cs;
 
 static int s_mhz = -1, s_load = -1, s_mw = -1, s_temp = -1;
@@ -66,12 +78,12 @@ static void lk(void) { ph_lock(&cs); }
 static void ulk(void) { LeaveCriticalSection(&cs); }
 
 /* NVML has no way to ask for a clock lock, so a run that is ended leaves word of its own */
-typedef struct { uint32_t locked, plimit, now; } saved;
+typedef struct { uint32_t locked, plimit, now; int32_t vf_set, vf; } saved;
 
 static void journal(void)
 {
-    saved j = { (uint32_t)locked, plimit_written ? orig_plimit : 0, now_plimit };
-    jr_put(JR_BOOT, L"Nvidia", &j, locked || plimit_written ? sizeof j : 0);
+    saved j = { (uint32_t)locked, plimit_written ? orig_plimit : 0, now_plimit, vf_on, vf_orig };
+    jr_put(JR_BOOT, L"Nvidia", &j, locked || plimit_written || vf_on ? sizeof j : 0);
 }
 
 static int apply_lock(void)
@@ -80,7 +92,7 @@ static int apply_lock(void)
     if (user_max > 0) mx = user_max;
     if (clk_max > 0 && (!mx || clk_max < mx)) mx = clk_max;
     mn = clk_min > 0 ? clk_min : user_min;
-    if (!mx && !mn) {
+    if (!mx && !mn && !vf_on) {
         if (!locked) return 0;
         if (nv.resetlock(dev) != NVML_SUCCESS) return -1;
         locked = 0;
@@ -193,6 +205,63 @@ static void plimit_back(void)
 static void nv_tick(void);
 static void release(ph_ctl *c) { nv_tick(); }     /* at once, so the row reads the old value again */
 
+/* ---------- less voltage ----------
+   NVIDIA lets nobody set the voltage, but its curve can be moved: every voltage gives a higher
+   clock, so the same clock needs less. With the clock held at the card's own highest that is
+   an undervolt and no overclock. */
+
+static int vf_get(int *v, int *lo, int *hi)
+{
+    nvmlClockOffset_v1_t o = { nvmlClockOffset_v1, NVML_CLOCK_GRAPHICS, 0, 0, 0, 0 };
+    if (nv.getoffs && nv.setoffs && nv.getoffs(dev, &o) == NVML_SUCCESS) {
+        *v = o.offset;
+        *lo = o.min;
+        *hi = o.max;
+        return 0;
+    }
+    nv.setoffs = NULL;
+    return nv.setvf && nv.getvf && nv.vfrange && nv.getvf(dev, v) == NVML_SUCCESS && nv.vfrange(dev, lo, hi) == NVML_SUCCESS ? 0 : -1;
+}
+
+static int vf_set(int v)
+{
+    nvmlClockOffset_v1_t o = { nvmlClockOffset_v1, NVML_CLOCK_GRAPHICS, 0, v, 0, 0 };
+    return (nv.setoffs ? nv.setoffs(dev, &o) : nv.setvf(dev, v)) == NVML_SUCCESS ? 0 : -1;
+}
+
+static int uv_apply(ph_uv *u, int v)
+{
+    int r = 0, on = v != u->orig, was;
+    if (!inited) return -1;
+    lk();
+    was = vf_on;
+    if (on) {
+        vf_on = 1;
+        if (!was) journal();
+        r = apply_lock();
+    }
+    if (!r) r = vf_set(v);
+    if (r ? on && !was : !on) {
+        vf_on = 0;
+        apply_lock();
+        journal();
+    }
+    ulk();
+    return r;
+}
+
+static ph_uv uv = { .key = "nvidia.uv", .label = L"GPU undervolt", .unit = L"MHz", .step = 15, .put = uv_apply, .page = PG_GPU, .order = 209 };
+
+static void uv_find(void)
+{
+    int lo = 0, hi = 0;
+    if (!nv.setlock || !nv.resetlock || !hw_max || vf_get(&vf_orig, &lo, &hi) || hi < 15 || vf_set(vf_orig)) return;
+    uv.orig = vf_orig;
+    uv.deepest = (hi < 210 ? hi : 210) / 15 * 15;
+    if (vf_orig < 0 || vf_orig >= uv.deepest) return;   /* the user's own tuning in another program */
+    uv_register(&uv);
+}
+
 #define NVF (CF_OPTIONAL | CF_PROFILE)
 
 static ph_ctl ctls[] = {
@@ -272,7 +341,7 @@ static int clk_util(ph_clk *d, int *pct)
 }
 
 static ph_clk clk = {
-    L"NVIDIA GPU", 0, 0, 15, clk_set_max, clk_set_min, clk_reset, clk_cur, clk_util, NULL, 30
+    L"NVIDIA GPU", 0, 0, 15, 0, clk_set_max, clk_set_min, clk_reset, clk_cur, clk_util, NULL, 30
 };
 
 static HMODULE load_nvml(void)
@@ -345,6 +414,11 @@ static int nv_init(void)
     SYM(setplimit, "nvmlDeviceSetPowerManagementLimit");
     SYM(temp, "nvmlDeviceGetTemperature");
     SYM(tempv, "nvmlDeviceGetTemperatureV");
+    SYM(getoffs, "nvmlDeviceGetClockOffsets");
+    SYM(setoffs, "nvmlDeviceSetClockOffsets");
+    SYM(getvf, "nvmlDeviceGetGpcClkVfOffset");
+    SYM(vfrange, "nvmlDeviceGetGpcClkMinMaxVfOffset");
+    SYM(setvf, "nvmlDeviceSetGpcClkVfOffset");
     if (!nv.init || !nv.count || !nv.handle || !nv.clock || !nv.util || nv.init() != NVML_SUCCESS) {
         unload();
         return 0;
@@ -386,6 +460,8 @@ static int nv_init(void)
     /* left by a run that was ended */
     saved j;
     if (jr_get(JR_BOOT, L"Nvidia", &j, sizeof j) == sizeof j) {
+        int v, lo, hi;
+        if (j.vf_set && !vf_get(&v, &lo, &hi)) vf_set(j.vf);
         if (j.locked && nv.resetlock) nv.resetlock(dev);
         if (j.plimit && nv.plimit && nv.setplimit && nv.plimit(dev, &pcur) == NVML_SUCCESS && pcur == j.now)
             nv.setplimit(dev, j.plimit);
@@ -414,12 +490,14 @@ static int nv_init(void)
     if (s_temp < 0) ctls[C_TEMP].flags |= CF_HIDDEN;
 
     ph_register_ctls(ctls, PH_ARRAY(ctls));
+    uv_find();
     return 0;
 }
 
 static void nv_shutdown(void)
 {
     if (!inited) { unload(); return; }
+    if (uv.now != uv.orig) uv_put(&uv, uv.orig);
     lk();
     user_min = user_max = clk_min = clk_max = 0;
     apply_lock();

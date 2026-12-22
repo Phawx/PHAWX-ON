@@ -1,0 +1,320 @@
+#include "phawx.h"
+
+/* Intel clock limits and undervolting, through registers that not every chip leaves open.
+   Each one is tried at start by writing back what it holds, and checked again by reading
+   after every write: where the firmware locks it, its rows are not there.
+
+   PawnIO's IntelMSR module lets the three clock registers be written from 0.2.12 on. */
+
+#define MSR_OC_MAILBOX   0x150
+#define MSR_TURBO        0x1AD      /* highest ratio by number of busy cores, a byte each; P-cores on a hybrid */
+#define MSR_TURBO_E      0x650      /* the same for the E-cores */
+#define MSR_UNCORE       0x620      /* 6:0 highest ratio, 14:8 lowest */
+
+enum { R_TURBO, R_TURBO_E, R_UNCORE, R_N };
+static const uint32_t msr_of[R_N] = { MSR_TURBO, MSR_TURBO_E, MSR_UNCORE };
+
+typedef struct { uint64_t orig, now; } reg;
+static reg regs[R_N];
+static int have[R_N], wrote;                    /* wrote: a bit for each register that is not as it was */
+
+static void journal(void) { jr_put(JR_BOOT, L"IntelClocks", regs, wrote ? sizeof regs : 0); }
+
+static int top_ratio(uint64_t v)
+{
+    int m = 0;
+    for (int i = 0; i < 8; i++) { int b = (int)(v >> (8 * i)) & 0xFF; if (b > m) m = b; }
+    return m;
+}
+
+/* no ratio above r, and none above what the firmware allows */
+static uint64_t cut(uint64_t v, int r)
+{
+    for (int i = 0; i < 8; i++) {
+        int b = (int)(v >> (8 * i)) & 0xFF;
+        if (b > r) v = (v & ~(0xFFull << (8 * i))) | ((uint64_t)r << (8 * i));
+    }
+    return v;
+}
+
+static int put(int i, uint64_t v)
+{
+    uint64_t back;
+    int was = wrote;
+    uint64_t old = regs[i].now;
+    if (!(was & (1 << i)) && v == regs[i].orig) return 0;
+    if ((was & (1 << i)) && v == regs[i].now && !drv_rdmsr(msr_of[i], &back) && back == v) return 0;
+    wrote |= 1 << i;
+    regs[i].now = v;
+    if (wrote != was || i != R_UNCORE) journal();    /* AutoTDP moves the uncore: that it was written is enough */
+    if (drv_wrmsr(msr_of[i], v) || drv_rdmsr(msr_of[i], &back) || back != v) {
+        drv_wrmsr(msr_of[i], old);
+        regs[i].now = old;
+        wrote = was;
+        journal();
+        return -1;
+    }
+    if (v == regs[i].orig) {
+        wrote &= ~(1 << i);
+        journal();
+    }
+    return 0;
+}
+
+/* ---------- turbo limits ---------- */
+
+static int set_turbo(ph_ctl *c, int32_t mhz) { return put(c->arg, cut(regs[c->arg].orig, mhz / 100)); }
+
+static void release_turbo(ph_ctl *c)
+{
+    if (put(c->arg, regs[c->arg].orig)) c->flags |= CF_KEPT;
+}
+
+static int get_turbo(ph_ctl *c, int32_t *o)
+{
+    uint64_t v;
+    if (drv_rdmsr(msr_of[c->arg], &v)) return -1;
+    *o = top_ratio(v) * 100;
+    return 0;
+}
+
+/* ---------- uncore ---------- */
+
+enum { C_HDR, C_TP, C_TE, C_UMAX, C_UMIN, C_N };
+static ph_ctl ctls[C_N];
+static int auto_max;                            /* AutoTDP's limit in MHz, 0 = none */
+static CRITICAL_SECTION cs;
+
+static int unc_put(void)
+{
+    uint64_t v = regs[R_UNCORE].orig;
+    int mx = (int)(v & 0x7F), mn = (int)(v >> 8) & 0x7F;
+    if (ctls[C_UMAX].active) mx = PH_CLAMP(ctls[C_UMAX].val / 100, 1, mx);
+    if (ctls[C_UMIN].active) mn = ctls[C_UMIN].val / 100;
+    if (auto_max && auto_max / 100 < mx) mx = auto_max / 100;
+    if (mn > mx) mn = mx;
+    return put(R_UNCORE, (v & ~0x7F7Full) | (uint64_t)mx | (uint64_t)mn << 8);
+}
+
+static int unc_row(ph_ctl *c, int on, int32_t v)
+{
+    int32_t ov = c->val;
+    uint8_t oa = c->active;
+    ph_lock(&cs);
+    c->active = (uint8_t)on;
+    c->val = v;
+    int r = unc_put();
+    if (r) { c->active = oa; c->val = ov; }
+    LeaveCriticalSection(&cs);
+    return r;
+}
+
+static int set_unc(ph_ctl *c, int32_t v) { return unc_row(c, 1, v); }
+static void release_unc(ph_ctl *c) { if (unc_row(c, 0, c->def)) c->flags |= CF_KEPT; }
+
+static int get_unc(ph_ctl *c, int32_t *o)
+{
+    uint64_t v;
+    if (drv_rdmsr(MSR_UNCORE, &v)) return -1;
+    *o = (int32_t)(v >> (c->arg ? 8 : 0) & 0x7F) * 100;
+    return 0;
+}
+
+static int unc_max(ph_clk *d, int mhz)
+{
+    int o = auto_max;
+    ph_lock(&cs);
+    auto_max = PH_CLAMP(mhz, d->min_mhz, d->max_mhz);
+    int r = unc_put();
+    if (r) auto_max = o;
+    LeaveCriticalSection(&cs);
+    return r;
+}
+
+static int unc_reset(ph_clk *d)
+{
+    (void)d;
+    ph_lock(&cs);
+    auto_max = 0;
+    int r = unc_put();
+    LeaveCriticalSection(&cs);
+    return r;
+}
+
+static ph_clk unc_clk = { .name = L"Uncore", .step_mhz = 100, .set_max = unc_max, .reset = unc_reset };
+
+/* ---------- voltage offsets: the overclocking mailbox ----------
+   Bit 63 starts a command, 42:40 pick the plane, 39:32 the command (0x10 read, 0x11 write),
+   31:21 hold the offset in 1/1.024 mV, signed. A chip with undervolt protection answers with
+   the old offset. */
+
+enum { PL_CORE = 1 << 0, PL_GT = 1 << 1, PL_CACHE = 1 << 2, PL_SA = 1 << 3, PL_ALL = 5 };
+
+typedef struct { int32_t orig[PL_ALL]; uint32_t mask; } volts;
+static volts vj;                                /* raw 11-bit offsets from before the first write */
+
+static int mbox(int plane, int wr, int32_t raw, int32_t *out)
+{
+    uint64_t v = 1ull << 63 | (uint64_t)plane << 40 | (uint64_t)(wr ? 0x11 : 0x10) << 32 | ((uint64_t)((uint32_t)raw & 0x7FF) << 21);
+    if (drv_wrmsr(MSR_OC_MAILBOX, v)) return -1;
+    for (int i = 0;; i++) {
+        if (drv_rdmsr(MSR_OC_MAILBOX, &v)) return -1;
+        if (!(v >> 63)) break;
+        if (i == 50) return -1;
+        Sleep(1);
+    }
+    if (wr) return 0;
+    if ((v >> 32) & 0xFF) return -1;            /* this plane does not answer */
+    int32_t r = (int32_t)(v >> 21) & 0x7FF;
+    *out = r & 0x400 ? r - 0x800 : r;
+    return 0;
+}
+
+static int plane_put(int plane, int32_t raw)
+{
+    int32_t b;
+    return mbox(plane, 1, raw, NULL) || mbox(plane, 0, 0, &b) || b != raw ? -1 : 0;
+}
+
+static int32_t to_raw(int mv) { return (mv * 1024 + (mv < 0 ? -500 : 500)) / 1000; }
+static int to_mv(int32_t raw) { return (raw * 1000 + (raw < 0 ? -512 : 512)) / 1024; }
+
+static void vjournal(void) { jr_put(JR_BOOT, L"IntelVolts", &vj, vj.mask ? sizeof vj : 0); }
+
+static int uv_apply(ph_uv *u, int v)
+{
+    uint32_t m = vj.mask;
+    int r = 0;
+    vj.mask |= (uint32_t)u->arg;
+    if (vj.mask != m) vjournal();
+    for (int p = 0; p < PL_ALL && !r; p++)
+        if (u->arg & (1 << p)) r = plane_put(p, v == u->orig ? vj.orig[p] : to_raw(v));
+    if (r && v != u->orig) {                    /* not half of it */
+        for (int p = 0; p < PL_ALL; p++) if (u->arg & (1 << p)) plane_put(p, u->now == u->orig ? vj.orig[p] : to_raw(u->now));
+        vj.mask = m;
+        vjournal();
+        return -1;
+    }
+    if (!r && v == u->orig) { vj.mask &= ~(uint32_t)u->arg; vjournal(); }
+    return r;
+}
+
+static ph_uv uvs[] = {
+    /* cores and cache share a supply on most chips, where the higher of the two offsets counts */
+    { .key = "cpu.uv", .label = L"CPU undervolt", .unit = L"mV", .deepest = -200, .step = 5, .put = uv_apply,
+      .arg = PL_CORE | PL_CACHE, .page = PG_CPU, .order = 121 },
+    { .key = "gpu.uv", .label = L"iGPU undervolt", .unit = L"mV", .deepest = -200, .step = 5, .put = uv_apply, .arg = PL_GT,
+      .page = PG_GPU, .order = 318 },
+    { .key = "cpu.uv_sa", .label = L"System agent undervolt", .unit = L"mV", .deepest = -100, .step = 5, .put = uv_apply,
+      .arg = PL_SA, .page = PG_CPU, .order = 122, .flags = CF_ADVANCED },
+};
+static ph_ctl uv_hdr = { .label = L"CPU voltage", .type = CT_HEADER, .page = PG_CPU, .order = 120 };
+
+/* An offset that can be read is still locked on most newer chips. One step of a thousandth of
+   a volt there and back tells. */
+static int plane_open(int p)
+{
+    int32_t v;
+    if (mbox(p, 0, 0, &v)) return 0;
+    vj.orig[p] = v;
+    int ok = !plane_put(p, v - 1);
+    return !plane_put(p, v) && ok;
+}
+
+static void volts_init(void)
+{
+    volts j;
+    int n = 0;
+    if (jr_get(JR_BOOT, L"IntelVolts", &j, sizeof j) == sizeof j) {
+        for (int p = 0; p < PL_ALL; p++) if (j.mask & (1u << p)) plane_put(p, j.orig[p]);
+        ph_log("intel: voltages put back after an unclean exit");
+    }
+    vj.mask = 0;
+    vjournal();
+    for (int i = 0; i < PH_ARRAY(uvs); i++) {
+        int ok = 1;
+        for (int p = 0; p < PL_ALL && ok; p++) if (uvs[i].arg & (1 << p)) ok = plane_open(p);
+        if (!ok) continue;
+        int p = 0;
+        while (!(uvs[i].arg & (1 << p))) p++;
+        uvs[i].orig = to_mv(vj.orig[p]);
+        uv_register(&uvs[i]);
+        if (uvs[i].page == PG_CPU) n++;
+    }
+    if (n) ph_register_ctl(&uv_hdr);
+    ph_log("intel: voltage offsets %s", n ? "open" : "locked by the firmware or not there");
+}
+
+/* ---------- rows ---------- */
+
+#define HWF (CF_OPTIONAL | CF_REAPPLY | CF_PROFILE)
+
+static ph_ctl ctls[C_N] = {
+    [C_HDR] = { .label = L"Clock limits", .type = CT_HEADER, .page = PG_CPU, .order = 112 },
+    [C_TP] = { .key = "cpu.turbo_p", .label = L"Turbo limit", .type = CT_SLIDER, .page = PG_CPU, .flags = HWF, .step = 100,
+      .unit = L"MHz", .get = get_turbo, .set = set_turbo, .release = release_turbo, .fmt = fmt_mhz, .arg = R_TURBO, .order = 113 },
+    [C_TE] = { .key = "cpu.turbo_e", .label = L"E-core turbo limit", .type = CT_SLIDER, .page = PG_CPU, .flags = HWF, .step = 100,
+      .unit = L"MHz", .get = get_turbo, .set = set_turbo, .release = release_turbo, .fmt = fmt_mhz, .arg = R_TURBO_E, .order = 114 },
+    [C_UMAX] = { .key = "cpu.uncmax", .label = L"Uncore max clock", .type = CT_SLIDER, .page = PG_CPU, .flags = HWF | CF_AUTOTDP, .step = 100,
+      .unit = L"MHz", .get = get_unc, .set = set_unc, .release = release_unc, .fmt = fmt_mhz, .arg = 0, .order = 115 },
+    [C_UMIN] = { .key = "cpu.uncmin", .label = L"Uncore min clock", .type = CT_SLIDER, .page = PG_CPU, .flags = HWF | CF_ADVANCED,
+      .step = 100, .unit = L"MHz", .get = get_unc, .set = set_unc, .release = release_unc, .fmt = fmt_mhz, .arg = 1, .order = 116 },
+};
+
+static int it_probe(void) { return g_plat.vendor == VENDOR_INTEL; }
+
+static int it_init(void)
+{
+    reg j[R_N];
+    if (!drv_ok()) return 0;
+    InitializeCriticalSection(&cs);
+    int left = jr_get(JR_BOOT, L"IntelClocks", j, sizeof j) == sizeof j;
+    for (int i = 0; i < R_N; i++) {
+        uint64_t v;
+        have[i] = 0;
+        if ((i == R_TURBO_E && !g_plat.hybrid) || drv_rdmsr(msr_of[i], &v)) continue;
+        /* left by a run that was ended, unless somebody has changed it since. AutoTDP's last
+           uncore limit is not in the journal: it only ever goes below the original. */
+        if (left && j[i].orig && j[i].orig != v && (v == j[i].now || (i == R_UNCORE && (v & 0x7F) <= (j[i].orig & 0x7F)))) {
+            if (!drv_wrmsr(msr_of[i], j[i].orig)) v = j[i].orig;
+            ph_log("intel: clock limit %x put back after an unclean exit", (unsigned)msr_of[i]);
+        }
+        regs[i].orig = regs[i].now = v;
+        int top = i == R_UNCORE ? (int)(v & 0x7F) : top_ratio(v);
+        if (top < 8 || top > 120 || drv_wrmsr(msr_of[i], v)) continue;
+        have[i] = 1;
+    }
+    wrote = 0;
+    journal();
+    for (int i = R_TURBO; i <= R_TURBO_E; i++) {
+        ph_ctl *c = &ctls[C_TP + i];
+        c->max = c->def = top_ratio(regs[i].orig) * 100;
+        c->min = PH_CLAMP(c->max / 4 / 100 * 100, 400, 1200);
+        if (!have[i]) c->flags |= CF_HIDDEN;
+    }
+    if (g_plat.hybrid) ctls[C_TP].label = L"P-core turbo limit";
+    int hi = (int)(regs[R_UNCORE].orig & 0x7F) * 100, lo = (int)(regs[R_UNCORE].orig >> 8 & 0x7F) * 100;
+    for (int i = C_UMAX; i <= C_UMIN; i++) {
+        ctls[i].min = 400;
+        ctls[i].max = hi;
+        ctls[i].def = i == C_UMAX ? hi : PH_CLAMP(lo, 400, hi);
+        if (!have[R_UNCORE] || hi <= 800) ctls[i].flags |= CF_HIDDEN;
+    }
+    if (have[R_UNCORE] && hi > 800) {
+        unc_clk.min_mhz = PH_CLAMP(lo, 400, hi - 400);
+        unc_clk.max_mhz = hi;
+        ph_register_unc_clk(&unc_clk);
+    }
+    ph_register_ctls(ctls, C_N);
+    volts_init();
+    return 0;
+}
+
+static void it_shutdown(void)
+{
+    for (int i = 0; i < PH_ARRAY(uvs); i++) if (uvs[i].put && uvs[i].now != uvs[i].orig) uv_put(&uvs[i], uvs[i].orig);
+    for (int i = 0; i < R_N; i++) if (wrote & (1 << i)) put(i, regs[i].orig);
+}
+
+ph_backend bk_inteltune = { .id = "inteltune", .name = L"Intel clocks and voltage", .kind = BK_CPU, .probe = it_probe,
+                            .init = it_init, .shutdown = it_shutdown };

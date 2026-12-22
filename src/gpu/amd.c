@@ -360,14 +360,15 @@ enum { C_HDR, C_NAME, C_MHZ, C_LOAD, C_PWR, C_TEMP, C_MAX, C_MIN, C_PLIM,
 static ph_ctl ctls[C_N];
 
 /* The driver may keep tuning across restarts, so this counts in any later run. */
-typedef struct { int clk, mn, mx, plim_set, plim, plim_now, mx_now; } saved;
+typedef struct { int clk, mn, mx, plim_set, plim, plim_now, mx_now, volt_set, volt, volt_now; } saved;
 static saved left;                  /* what an ended run left, read once at start */
 static int mx_now;                  /* the maximum a row set, 0 = AutoTDP moves it */
+static int have_volt, volt_lo, volt_orig, volt_now, volt_written;   /* mV, or on newer cards an offset */
 
 static void journal(void)
 {
-    saved j = { applied, orig_min, orig_max, plim_written, plim_orig, plim_now, mx_now };
-    jr_put(JR_ANY, L"RadeonTuning", &j, applied || plim_written ? sizeof j : 0);
+    saved j = { applied, orig_min, orig_max, plim_written, plim_orig, plim_now, mx_now, volt_written, volt_orig, volt_now };
+    jr_put(JR_ANY, L"RadeonTuning", &j, applied || plim_written || volt_written ? sizeof j : 0);
 }
 
 static void lk(void) { ph_lock(&cs); }
@@ -487,6 +488,14 @@ static int adlx_open(void)
                 clk_left(cmax);
                 clk_orig(cmin, cmax);
                 have_clk = 1;
+                ADLX_IntRange rv = { 0 };
+                adlx_int cv = 0;
+                if (x.mgt->pVtbl->GetGPUVoltageRange(x.mgt, &rv) == ADLX_OK && rv.maxValue > rv.minValue &&
+                    x.mgt->pVtbl->GetGPUVoltage(x.mgt, &cv) == ADLX_OK && cv > rv.minValue && cv <= rv.maxValue) {
+                    volt_lo = rv.minValue;
+                    if (!volt_written) volt_orig = left.volt_set && cv == left.volt_now ? left.volt : cv;
+                    have_volt = 1;
+                }
             } else {
                 REL(x.mgt);
             }
@@ -618,7 +627,7 @@ static void vendor_close(void)
 
 static int vendor_open(void)
 {
-    have_clk = have_plim = 0;
+    have_clk = have_plim = have_volt = 0;
     int xo = adlx_open() == 0;
     if (xo) mode = M_ADLX;
     if (xo && (!x.dgpu || have_clk)) return 0;
@@ -706,6 +715,8 @@ static int hw_clocks(int mn, int mx, int reset)
 static int apply_clk(void);
 static int hw_plim(int v, int reset);
 
+static int hw_volt(int mv) { return have_volt && x.mgt && x.mgt->pVtbl->SetGPUVoltage(x.mgt, mv) == ADLX_OK ? 0 : -1; }
+
 static void ensure_open(void)
 {
     if (mode == M_NONE && reopen_at && ph_ms() >= reopen_at) {
@@ -713,6 +724,7 @@ static void ensure_open(void)
         if (vendor_open() != 0) { reopen_at = ph_ms() + 5000; return; }
         if (applied) { app_min = app_max = -1; apply_clk(); }
         if (plim_written && ctls[C_PLIM].active) hw_plim(ctls[C_PLIM].val, 0);
+        if (volt_written) hw_volt(volt_now);
     }
 }
 
@@ -805,6 +817,36 @@ static void sample(int max_age)
     if (!s_mw && s_load > 5) s_mw = -1;
 }
 
+/* the integrated GPU's clock and load, for the fixed clock of cpu/amd.c */
+static int igpu_read(int *mhz, int *pct)
+{
+    static uint64_t t;
+    static int m = -1, p = -1;
+    lk();
+    uint64_t now = ph_ms();
+    if (!t || now - t >= 200) {
+        t = now;
+        m = p = -1;
+        if (mode == M_ADLX && !x.perf && x.sys->pVtbl->GetPerformanceMonitoringServices(x.sys, &x.perf) != ADLX_OK) x.perf = NULL;
+        for (int i = 0; mode == M_ADLX && x.perf && i < x.ngpu; i++) {
+            IADLXGPUMetrics *o = NULL;
+            int type = 0;
+            x.gpu[i]->pVtbl->Type(x.gpu[i], &type);
+            if (type != 1 || x.perf->pVtbl->GetCurrentGPUMetrics(x.perf, x.gpu[i], &o) != ADLX_OK || !o) continue;
+            adlx_int v = 0;
+            double d = 0;
+            if (o->pVtbl->GPUClockSpeed(o, &v) == ADLX_OK && v > 0) m = v;
+            if (o->pVtbl->GPUUsage(o, &d) == ADLX_OK) p = PH_CLAMP((int)(d + 0.5), 0, 100);
+            REL(o);
+            break;
+        }
+    }
+    *mhz = m;
+    *pct = p;
+    ulk();
+    return m < 0 && p < 0 ? -1 : 0;
+}
+
 static int get_s(int *v, int32_t *o) { lk(); sample(500); *o = *v; ulk(); return *o < 0 ? -1 : 0; }
 static int get_mhz(ph_ctl *c, int32_t *o) { return get_s(&s_mhz, o); }
 static int get_load(ph_ctl *c, int32_t *o) { return get_s(&s_load, o); }
@@ -868,6 +910,26 @@ static void plim_back(void)
     plim_written = 0;
     journal();
 }
+
+/* less voltage at the same clock, from what the card had; only through ADLX */
+static int uv_apply(ph_uv *u, int v)
+{
+    lk();
+    int was = volt_written, old = volt_now, r;
+    ensure_open();
+    if (!v && !was) { ulk(); return 0; }
+    volt_written = 1;
+    volt_now = volt_orig + v;
+    journal();
+    r = hw_volt(volt_now);
+    if (r) { volt_written = was; volt_now = old; }
+    else if (!v) volt_written = 0;
+    journal();
+    ulk();
+    return r;
+}
+
+static ph_uv uv = { .key = "amdgpu.uv", .label = L"GPU undervolt", .unit = L"mV", .step = 5, .put = uv_apply, .page = PG_GPU, .order = 109 };
 
 static void amd_tick(void);
 static void release_hw(ph_ctl *c) { amd_tick(); }
@@ -1266,7 +1328,7 @@ static int clk_util(ph_clk *d, int *pct)
 }
 
 static ph_clk clk = {
-    L"AMD Radeon", 0, 0, 25, clk_set_max, clk_set_min, clk_reset, clk_cur, clk_util, NULL, 30
+    L"AMD Radeon", 0, 0, 25, 0, clk_set_max, clk_set_min, clk_reset, clk_cur, clk_util, NULL, 30
 };
 
 /* ---------- backend ---------- */
@@ -1284,6 +1346,7 @@ static int amd_init(void)
     vendor_open();
     if (left.clk && have_clk) { applied = pmode_set = 1; apply_clk(); }
     if (left.plim_set && have_plim && plim_orig == left.plim) { plim_written = 1; plim_back(); }
+    if (left.volt_set && have_volt && volt_orig == left.volt) hw_volt(volt_orig);
     if (have_clk || have_plim) journal();
 
     int dgpu = (mode == M_ADLX && x.dgpu) || use_adl();
@@ -1330,12 +1393,20 @@ static int amd_init(void)
         if (rs_get(&ctls[C_AFMF], &v) && !(mode == M_ADLX && x.s3d && afmf_live(-1))) ctls[C_AFMF].flags |= CF_HIDDEN;
     }
     ph_register_ctls(ctls, C_N);
+    if (dgpu && have_volt && volt_orig - volt_lo >= 10) {
+        uv.deepest = -(PH_CLAMP(volt_orig - volt_lo, 0, 200) / 5 * 5);
+        uv_register(&uv);
+    }
+    int m, p;
+    if (igpu_read(&m, &p) == 0) ph_set_igpu_reader(igpu_read);
     return 0;
 }
 
 static void amd_shutdown(void)
 {
     if (!cs_ok) return;
+    ph_set_igpu_reader(NULL);
+    if (uv.now) uv_put(&uv, 0);
     DWORD was[RS_N];
     int hit[RS_N];
     for (int i = 0; i < RS_FRTINIT; i++) hit[i] = rs_back(i, &was[i]);
@@ -1360,6 +1431,7 @@ static void amd_resume(void)
         apply_clk();
     }
     if (plim_written && ctls[C_PLIM].active) hw_plim(ctls[C_PLIM].val, 0);
+    if (volt_written) hw_volt(volt_now);
     ulk();
 }
 

@@ -17,7 +17,7 @@ static int fails, checks;
 
 ph_platform g_plat = { .vendor = VENDOR_AMD, .nlogical = 8, .ncores = 8, .ncores0 = 4, .ncores1 = 4, .hybrid = 1, .epp = 1, .on_ac = 1 };
 HWND g_main;
-extern ph_backend bk_amd, bk_winpower, bk_tweaks;
+extern ph_backend bk_amd, bk_inteltune, bk_winpower, bk_tweaks;
 static ph_backend none = { .id = "none" };
 ph_backend bk_drv, bk_intel, bk_nvidia, bk_amdgpu, bk_intelgpu, bk_display, bk_devices, bk_hwinfo, bk_plugins;
 static uint64_t now_ms = 100000;
@@ -31,9 +31,15 @@ void ph_log(const char *fmt, ...) {}
 void *ph_alloc(size_t n) { return calloc(1, n); }
 void ph_free(void *p) { free(p); }
 void cpuidex(uint32_t l, uint32_t s, uint32_t r[4]) { memset(r, 0, 16); }
-int cfg_get_int(const char *s, const char *k, int def) { return def; }
+static int uv_wait, saves;         /* the one setting these files keep */
+int cfg_get_int(const char *s, const char *k, int def) { return strcmp(k, "uv.wait") ? def : uv_wait; }
+void cfg_mark_dirty(void) {}
+void cfg_save(void) { saves++; }
+int autotdp_running(void) { return 0; }
+static int clks_changed;
+void autotdp_clks_changed(void) { clks_changed++; }
 int32_t ph_ask_above(int32_t start, int32_t rated) { return start; }
-void cfg_set_int(const char *s, const char *k, int v) {}
+void cfg_set_int(const char *s, const char *k, int v) { if (!strcmp(k, "uv.wait")) uv_wait = v; }
 int cfg_set_str(const char *s, const char *k, const char *v) { return 0; }
 int cfg_get_str(const char *s, const char *k, char *o, int n) { return 0; }
 int ph_snprintf(char *b, int n, const char *f, ...) { return 0; }
@@ -138,6 +144,7 @@ LONG RegDeleteKeyW(HKEY root, const wchar_t *path)
     rk_used[k] = 0;
     return 0;
 }
+LONG RegFlushKey(HKEY k) { return 0; }
 LONG RegCloseKey(HKEY k) { return 0; }
 
 int reg_get_dword(HKEY root, const wchar_t *path, const wchar_t *name, DWORD *v)
@@ -229,7 +236,13 @@ static const int32_t smu_factory[S_COUNT] = { [S_STAPM_LIMIT] = 15000, [S_FAST_L
     [S_APU_SLOW_LIMIT] = 24000, [S_STAPM_TIME] = 275, [S_SLOW_TIME] = 5, [S_TCTL_TEMP] = 100 };
 int smu_detect(void) { return AF_PHOENIX; }
 int smu_init(void) { return 0; }
-int smu_has(int s) { return s != S_MAX_GFXCLK && s != S_MIN_GFXCLK && s < S_POWER_SAVING; }
+static int smu_new;                 /* also the fixed iGPU clock and Curve Optimizer */
+int smu_has(int s)
+{
+    if (s >= S_GFX_CLK) return smu_new && s != S_VRMGFX_CUR;
+    return s != S_MAX_GFXCLK && s != S_MIN_GFXCLK && s < S_POWER_SAVING;
+}
+int smu_gfx_top(void) { return 2800; }
 static int32_t smu_most = 1 << 30;   /* the chip takes no more than this */
 int smu_set(int s, uint32_t v) { smu_v[s] = (int32_t)v < smu_most ? (int32_t)v : smu_most; smu_n++; return 0; }
 int smu_pm_ok(void) { return table; }
@@ -250,13 +263,45 @@ int smu_pm_get(int f, float *v)
     return 0;
 }
 static uint64_t hwcr = 0x0100, cstate = 0x404040;
+
+/* the clock registers of a hybrid Intel chip, and its overclocking mailbox */
+#define TURBO0 0x2A2A2C2E2E303030ull    /* 4800 MHz with up to 3 cores busy, 4200 with all */
+#define UNC0   0x0828ull                /* 800 to 4000 MHz */
+static uint64_t i_turbo = TURBO0, i_turbo_e = 0x2020202224242424ull, i_unc = UNC0, i_box;
+static int i_uv[5], i_locked, i_uvlocked, i_writes;
+static int intel_rd(uint32_t r, uint64_t *v)
+{
+    if (r == 0x1AD) *v = i_turbo;
+    else if (r == 0x650) *v = i_turbo_e;
+    else if (r == 0x620) *v = i_unc;
+    else if (r == 0x150) *v = i_box;
+    else return -1;
+    return 0;
+}
+int drv_wrmsr(uint32_t r, uint64_t v)
+{
+    if (r == 0x150) {
+        int pl = (int)(v >> 40) & 7, op = (int)(v >> 32) & 0xFF;
+        if (!(v >> 63) || pl > 4) return -1;
+        if (op == 0x11 && !i_uvlocked) { i_uv[pl] = (int)(v >> 21) & 0x7FF; i_writes++; }
+        i_box = (uint64_t)i_uv[pl] << 21;
+        return 0;
+    }
+    if (i_locked) return -1;
+    if (r == 0x1AD) i_turbo = v;
+    else if (r == 0x650) i_turbo_e = v;
+    else if (r == 0x620) i_unc = v;
+    else return -1;
+    i_writes++;
+    return 0;
+}
 int drv_ok(void) { return 1; }
 int drv_rdmsr(uint32_t r, uint64_t *v) { return drv_rdmsr_cpu(r, 0, v); }
 int drv_rdmsr_cpu(uint32_t r, int cpu, uint64_t *v)
 {
     if (r == 0xC0010015) *v = hwcr;
     else if (r == 0xC0010296) *v = cstate;
-    else return -1;
+    else return intel_rd(r, v);
     return 0;
 }
 int drv_wrmsr_cpu(uint32_t r, int cpu, uint64_t v) { return drv_rmw_all(r, ~0ull, v); }
@@ -339,6 +384,158 @@ static void test_amd(void)
     bk_amd.shutdown();
     RegDeleteKeyW(HKEY_LOCAL_MACHINE, L"Software\\PhawxON.Boot");       /* Windows restarts */
     table = 1;
+}
+
+static void windows_restarts(void) { RegDeleteKeyW(HKEY_LOCAL_MACHINE, L"Software\\PhawxON.Boot"); }
+
+static void test_amd_new(void)
+{
+    printf("AMD: one iGPU clock, Curve Optimizer\n");
+    memcpy(smu_v, smu_factory, sizeof smu_v);
+    smu_new = 1;
+    restart(&bk_amd);
+    /* there, but nothing uses it before the user turns it on */
+    ph_ctl *t = ph_ctl_find("gpu.igpufix"), *r = ph_ctl_find("gpu.igpuclk");
+    CHECK(t && r && (r->flags & CF_HIDDEN) && ph_gpu_clk_count() == 1 && !ph_gpu_clk() && ph_gpu_clk_at(0)->fixed);
+    CHECK(smu_v[S_GFX_CLK] == 0);
+    set("gpu.igpufix", 1);
+    ph_clk *d = ph_gpu_clk();
+    CHECK(d && d->max_mhz == 2800 && !(r->flags & CF_HIDDEN) && clks_changed == 1 && smu_v[S_GFX_CLK] == 0);
+    CHECK(d->set_max(d, 900) == 0 && smu_v[S_GFX_CLK] == 900);
+    CHECK(d->reset(d) == 0 && smu_v[S_GFX_CLK] == 2800);        /* no way back but the top */
+    set("gpu.igpuclk", 1200);
+    CHECK(smu_v[S_GFX_CLK] == 1200);
+    d->set_max(d, 700); d->reset(d);
+    CHECK(smu_v[S_GFX_CLK] == 1200);
+    reset("gpu.igpuclk");
+    CHECK(smu_v[S_GFX_CLK] == 2800);
+    /* sleep ends it: nothing is owed after that */
+    bk_amd.resume();
+    smu_v[S_GFX_CLK] = 0;
+    d->reset(d);
+    CHECK(smu_v[S_GFX_CLK] == 0);
+    /* a run that was ended left it low */
+    d->set_max(d, 500);
+    restart(&bk_amd);
+    CHECK(smu_v[S_GFX_CLK] == 2800 && journal() == 0);
+    set("gpu.igpufix", 1);
+    ph_gpu_clk()->refused(ph_gpu_clk());
+    CHECK(!ph_gpu_clk() && !t->active && (r->flags & CF_HIDDEN));
+
+    set("cpu.co", -15);
+    CHECK(smu_v[S_CO_ALL] == 0xFFFF1 && uv_any());
+    set("gpu.co", -5);
+    CHECK(smu_v[S_CO_GFX] == 0xFFFFB);
+    reset("cpu.co"); reset("gpu.co");
+    CHECK(smu_v[S_CO_ALL] == 0 && smu_v[S_CO_GFX] == 0 && !uv_any() && journal() == 0);
+    set("cpu.co", -10);
+    bk_amd.shutdown();
+    CHECK(smu_v[S_CO_ALL] == 0 && journal() == 0);
+    /* Phawx ON was ended: the next run clears it */
+    set("cpu.co", -10);
+    uv_start();
+    CHECK(!uv_waiting());
+    restart(&bk_amd);
+    uv_register_ctls();
+    CHECK(smu_v[S_CO_ALL] == 0 && journal() == 0);
+    /* Windows went down with it: it waits for the user */
+    set("cpu.co", -30);
+    windows_restarts();
+    smu_v[S_CO_ALL] = smu_v[S_CO_GFX] = 0;
+    uv_start();
+    CHECK(uv_waiting() && saves);
+    restart(&bk_amd);
+    uv_register_ctls();
+    ph_ctl *w = ph_ctl_find("uv.allow");
+    CHECK(w && !(w->flags & CF_HIDDEN) && journal() == 0);
+    set("cpu.co", -30);
+    CHECK(smu_v[S_CO_ALL] == 0 && !uv_any() && journal() == 0);
+    /* and still does after one more restart, without a crash in between */
+    uv_start();
+    CHECK(uv_waiting());
+    set("cpu.co", -20);
+    w->set(w, 1);
+    CHECK(smu_v[S_CO_ALL] == 0xFFFEC && !uv_waiting() && (w->flags & CF_HIDDEN));
+    bk_amd.shutdown();
+    CHECK(smu_v[S_CO_ALL] == 0 && journal() == 0);
+    reset("cpu.co");
+    smu_new = 0;
+    smu_v[S_GFX_CLK] = 0;
+}
+
+static void test_intel(void)
+{
+    printf("Intel turbo, uncore and voltage\n");
+    g_plat.vendor = VENDOR_INTEL;
+    CHECK(bk_inteltune.init() == 0);
+    CHECK(i_turbo == TURBO0 && i_unc == UNC0 && !i_uv[0] && !i_uv[1] && !i_uv[2] && journal() == 0);
+    set("cpu.turbo_p", 4400);
+    CHECK(i_turbo == 0x2A2A2C2C2C2C2C2Cull);        /* lower ones stay */
+    set("cpu.turbo_p", 4600);
+    CHECK(i_turbo == 0x2A2A2C2E2E2E2E2Eull);        /* and it starts from the original again */
+    set("cpu.turbo_e", 2000);
+    CHECK(i_turbo_e == 0x1414141414141414ull);
+    reset("cpu.turbo_p"); reset("cpu.turbo_e");
+    CHECK(i_turbo == TURBO0 && i_turbo_e == 0x2020202224242424ull && journal() == 0);
+    /* the uncore: the row's limit and AutoTDP's, the lower one counts */
+    ph_clk *u = ph_unc_clk();
+    CHECK(u && u->max_mhz == 4000 && u->min_mhz == 800);
+    set("cpu.uncmax", 3000);
+    CHECK(i_unc == 0x081E);
+    u->set_max(u, 1800);
+    CHECK(i_unc == 0x0812);
+    u->set_max(u, 3600);
+    CHECK(i_unc == 0x081E);
+    set("cpu.uncmin", 2000);
+    u->set_max(u, 1600);
+    CHECK(i_unc == 0x1010);                         /* never a minimum above the maximum */
+    u->reset(u);
+    CHECK(i_unc == 0x141E);
+    reset("cpu.uncmin"); reset("cpu.uncmax");
+    CHECK(i_unc == UNC0 && journal() == 0);
+    /* voltages: core and cache together */
+    set("cpu.uv", -100);
+    CHECK(i_uv[0] == (-102 & 0x7FF) && i_uv[2] == i_uv[0] && !i_uv[1] && !i_uv[3]);
+    set("gpu.uv", -50);
+    CHECK(i_uv[1] == (-51 & 0x7FF));
+    /* ended: all of it goes back at the next start */
+    u->set_max(u, 1000);
+    set("cpu.turbo_p", 3000);
+    u->set_max(u, 1200);
+    uv_start();
+    CHECK(!uv_waiting());
+    restart(&bk_inteltune);
+    uv_register_ctls();
+    CHECK(i_turbo == TURBO0 && i_unc == UNC0 && !i_uv[0] && !i_uv[1] && !i_uv[2] && journal() == 0);
+    set("cpu.uv", -80); set("cpu.turbo_p", 3000); set("cpu.uncmax", 2000);
+    bk_inteltune.shutdown();
+    CHECK(i_turbo == TURBO0 && i_unc == UNC0 && !i_uv[0] && !i_uv[2] && journal() == 0);
+    /* the firmware had an undervolt of its own: that is what "back" means */
+    i_uv[0] = i_uv[2] = -31 & 0x7FF;
+    restart(&bk_inteltune);
+    CHECK(ph_ctl_find("cpu.uv")->def == -30);
+    set("cpu.uv", -60);
+    CHECK(i_uv[0] == (-61 & 0x7FF));
+    reset("cpu.uv");
+    CHECK(i_uv[0] == (-31 & 0x7FF) && i_uv[2] == (-31 & 0x7FF) && journal() == 0);
+    i_uv[0] = i_uv[2] = 0;
+    restart(&bk_inteltune);
+    /* locked while it runs: a value that did not take is no value, and the row goes */
+    set("cpu.uv", -20);
+    i_uvlocked = 1;
+    CHECK(set("cpu.uv", -40) != 0 && uv_at(0));
+    i_uvlocked = 0;
+    reset("cpu.uv");
+    CHECK(!i_uv[0] && journal() == 0);
+    /* locked by the firmware: no rows, no domain, nothing written */
+    i_locked = i_uvlocked = 1;
+    i_writes = 0;
+    ph_ctl_find("cpu.turbo_p")->flags &= (uint16_t)~CF_HIDDEN;
+    restart(&bk_inteltune);
+    CHECK(!i_writes && (ph_ctl_find("cpu.turbo_p")->flags & CF_HIDDEN) && (ph_ctl_find("cpu.uncmax")->flags & CF_HIDDEN));
+    CHECK(journal() == 0);
+    i_locked = i_uvlocked = 0;
+    g_plat.vendor = VENDOR_AMD;
 }
 
 /* what the firmware does with the limits when the charger comes or goes */
@@ -666,6 +863,8 @@ int main(void)
     test_fans();
     test_amd();
     test_amd_source();
+    test_amd_new();
+    test_intel();
     test_plan();
     test_mode();
     test_tweaks();

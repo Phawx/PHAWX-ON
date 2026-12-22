@@ -18,7 +18,7 @@ static int fails, checks;
 /* ---------- the rest of the app ---------- */
 ph_platform g_plat = { .on_ac = 1 };
 HWND g_main;
-ph_backend bk_drv, bk_intel, bk_amd, bk_winpower, bk_nvidia, bk_amdgpu, bk_intelgpu, bk_display, bk_tweaks, bk_devices,
+ph_backend bk_drv, bk_intel, bk_inteltune, bk_amd, bk_winpower, bk_nvidia, bk_amdgpu, bk_intelgpu, bk_display, bk_tweaks, bk_devices,
     bk_hwinfo, bk_plugins;
 static int own, has_pad, key_ok = 1, refuse, pm = 2, on;
 static ph_auto_state as;

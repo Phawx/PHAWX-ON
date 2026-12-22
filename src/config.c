@@ -671,12 +671,14 @@ int32_t ph_ask_above(int32_t start, int32_t rated)
     return (p + 999) / 1000 * 1000;
 }
 
+static int past(const ph_ctl *c, int32_t v) { return c->ask < 0 ? v < c->ask : v > c->ask; }
+
 /* A value already past the point was the user's choice before. The answer is kept,
    and read only when it matters. */
 int cfg_ask(ph_ctl *c, int32_t v)
 {
     char k[96];
-    if (!c->ask || v <= c->ask || (c->active && c->val > c->ask)) return 0;
+    if (!c->ask || !past(c, v) || (c->active && past(c, c->val))) return 0;
     ph_snprintf(k, sizeof k, "ask.%s", c->key);
     if (!cfg_get_int("global", k, 0)) return 1;
     c->ask = 0;

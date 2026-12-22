@@ -10,7 +10,11 @@ enum {
 
 enum {
     S_STAPM_LIMIT, S_FAST_LIMIT, S_SLOW_LIMIT, S_APU_SLOW_LIMIT, S_STAPM_TIME, S_SLOW_TIME,
-    S_TCTL_TEMP, S_MAX_GFXCLK, S_MIN_GFXCLK, S_POWER_SAVING, S_MAX_PERF, S_COUNT
+    S_TCTL_TEMP, S_MAX_GFXCLK, S_MIN_GFXCLK, S_POWER_SAVING, S_MAX_PERF,
+    S_GFX_CLK,                             /* the iGPU at one clock; nothing is known that lets go of it */
+    S_CO_ALL, S_CO_GFX,                    /* Curve Optimizer counts of all cores / the iGPU, smu_co() */
+    S_VRMGFX_CUR,                          /* Van Gogh: the iGPU's current limit, mA */
+    S_COUNT
 };
 
 enum {
@@ -24,6 +28,8 @@ int      smu_family(void);
 uint32_t smu_version(void);
 int      smu_has(int s);
 int      smu_set(int s, uint32_t v);       /* 0 ok, 1 unsupported by firmware, -1 failed */
+#define smu_co(v) ((uint32_t)(v) & 0xFFFFFu)   /* 20-bit two's complement */
+int      smu_gfx_top(void);                /* the highest iGPU clock AMD rates this family for, 0 = not known */
 int      smu_pm_ok(void);
 int      smu_tctl(int *celsius);     /* Tctl from the SMN thermal register, without the PM table */
 int      smu_pm_refresh(void);

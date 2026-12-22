@@ -1336,6 +1336,10 @@ static void draw_confirm(HDC m)
         yes = L"Keep";
         ph_swprintf(msg, PH_ARRAY(msg), L"%s: %s. Without an answer the old one comes back in %d s.", lbl, v,
                     trial.end > t0 ? (int)((trial.end - t0 + 999) / 1000) : 0);
+    } else if (conf_kind == CK_HIGH && conf->desc) {
+        head = L"Before you do this";
+        yes = L"Go on";
+        lstrcpynW(msg, conf->desc, PH_ARRAY(msg));
     } else if (conf_kind == CK_HIGH) {
         fmt_val(conf, conf->ask, up, PH_ARRAY(up));
         head = L"Go this high?";
