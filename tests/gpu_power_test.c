@@ -98,6 +98,66 @@ ph_platform g_plat;
 int test_busy_mw, test_load = -1;
 static uint64_t now = 1000000;
 uint64_t ph_ms(void) { return now; }
+
+/* power.c on made-up batteries: two that count, the second one better than new, and one that does not say */
+#include <winioctl.h>
+#include <setupapi.h>
+#include <poclass.h>
+static BATTERY_INFORMATION bats[3];
+static int nbats;
+static HDEVINFO b_get(const GUID *g, PCWSTR e, HWND h, DWORD f) { (void)g; (void)e; (void)h; (void)f; return (HDEVINFO)1; }
+static BOOL b_enum(HDEVINFO d, PSP_DEVINFO_DATA i, const GUID *g, DWORD n, PSP_DEVICE_INTERFACE_DATA o)
+{
+    (void)d; (void)i; (void)g;
+    o->Reserved = n + 1;
+    return (int)n < nbats;
+}
+static BOOL b_detail(HDEVINFO d, PSP_DEVICE_INTERFACE_DATA i, PSP_DEVICE_INTERFACE_DETAIL_DATA_W o, DWORD n, PDWORD need, PSP_DEVINFO_DATA x)
+{
+    (void)d; (void)x; (void)n;
+    if (need) *need = 64;
+    if (!o) return FALSE;
+    o->DevicePath[0] = (wchar_t)(L'0' + i->Reserved);
+    o->DevicePath[1] = 0;
+    return TRUE;
+}
+static HANDLE b_open(const wchar_t *p) { return (HANDLE)(ULONG_PTR)(p[0] - L'0'); }
+static BOOL b_ioctl(HANDLE h, DWORD code, void *in, DWORD ni, void *out, DWORD no, DWORD *got, void *ov)
+{
+    (void)in; (void)ni; (void)ov;
+    if (code == IOCTL_BATTERY_QUERY_TAG) *(ULONG *)out = 1;
+    else if (code == IOCTL_BATTERY_QUERY_INFORMATION) memcpy(out, &bats[(ULONG_PTR)h - 1], sizeof bats[0]);
+    else return FALSE;
+    *got = no;
+    return TRUE;
+}
+#define SetupDiGetClassDevsW b_get
+#define SetupDiEnumDeviceInterfaces b_enum
+#define SetupDiGetDeviceInterfaceDetailW b_detail
+#define SetupDiDestroyDeviceInfoList(d) ((void)(d))
+#define CreateFileW(p, a, s, x, c, f, t) b_open(p)
+#define CloseHandle(h) ((void)(h))
+#define DeviceIoControl b_ioctl
+#include "../src/power.c"
+#undef CreateFileW
+#undef CloseHandle
+
+static int check_wear(void)
+{
+    ph_wear w;
+    int none = ph_battery_wear(&w);
+    bats[0] = (BATTERY_INFORMATION){ .Capabilities = BATTERY_SYSTEM_BATTERY, .DesignedCapacity = 40000, .FullChargedCapacity = 34400, .CycleCount = 312 };
+    bats[1] = (BATTERY_INFORMATION){ .Capabilities = BATTERY_SYSTEM_BATTERY, .DesignedCapacity = 20000, .FullChargedCapacity = 21000 };
+    bats[2] = (BATTERY_INFORMATION){ .Capabilities = BATTERY_SYSTEM_BATTERY, .DesignedCapacity = BATTERY_UNKNOWN_CAPACITY, .FullChargedCapacity = 9000 };
+    nbats = 3;
+    scan();
+    int bad = none != -1 || ph_battery_wear(&w) || w.design_mwh != 60000 || w.full_mwh != 54400 || w.cycles != 312;
+    nbats = 0;
+    scan();
+    if (!ph_battery_wear(&w)) bad = 1;
+    printf("  battery wear: %s\n", bad ? "FAILED" : "ok");
+    return bad;
+}
 void ph_log(const char *f, ...) { (void)f; }
 int ph_swprintf(wchar_t *b, int n, const wchar_t *f, ...) { (void)b; (void)n; (void)f; return 0; }
 void *ph_alloc(size_t n) { return calloc(1, n); }
@@ -173,8 +233,9 @@ static int check(const char *name, ph_backend *b)
 
 int main(void)
 {
+    int bad = check_wear();
     ph_set_power_reader(PWR_PKG, package);
-    int bad = check("Radeon", &bk_amdgpu) + check("Arc", &bk_intelgpu);
+    bad += check("Radeon", &bk_amdgpu) + check("Arc", &bk_intelgpu);
     printf(bad ? "GPU power: FAILED\n" : "GPU power: ok\n");
     return bad;
 }

@@ -84,7 +84,7 @@ $(GPT): tests/gpu_power_test.c src/gpu/amd.c src/gpu/intel.c src/power.c src/pha
 	@mkdir -p build
 	for p in 0 1 2; do $(CC) -O1 -std=c11 -Wall -Wno-unused-function -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc -DPART=$$p \
 		-c -o build/gpt$$p.o $< || exit 1; done
-	$(CC) -O1 -std=c11 -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc -o $@ build/gpt0.o build/gpt1.o build/gpt2.o src/power.c \
+	$(CC) -O1 -std=c11 -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc -o $@ build/gpt0.o build/gpt1.o build/gpt2.o \
 		-lsetupapi -lole32 -luuid
 
 # Test clocks on made-up chips (tests/testclk_test.c)
@@ -139,7 +139,7 @@ HWSRC = src/registry.c src/restore.c src/watch.c src/undervolt.c src/fans.c src/
 $(HWTEST): tests/hw_test.c $(HWSRC) $(wildcard tests/native/*.h src/*.h src/cpu/*.h)
 	@mkdir -p build
 	$(HOSTCC) -O1 -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
-		-Wno-cast-function-type -Itests/native -Isrc -o $@ tests/hw_test.c $(HWSRC)
+		-Wno-cast-function-type -DMAX_CTLS=8192 -DMAX_CLK=64 -Itests/native -Isrc -o $@ tests/hw_test.c $(HWSRC)
 
 SETTEST = build/test/settings_test
 $(SETTEST): tests/settings_test.c tests/logic_test.c tests/native/windows.h src/config.c src/registry.c src/sessionlog.c $(wildcard src/*.h)

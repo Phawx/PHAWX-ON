@@ -526,6 +526,12 @@ static int sub_cc6(const ph_ctl *c, wchar_t *b, int n)
 /* the firmware's power-saving or max-performance profile (SMU) */
 static const wchar_t *const smumode_ch[] = { L"Power saving", L"Max performance", NULL };
 
+static int get_smumode(ph_ctl *c, int32_t *out)
+{
+    *out = c->active ? c->val : platform_on_ac() ? 1 : 0;
+    return 0;
+}
+
 static int set_smumode(ph_ctl *c, int32_t v)
 {
     return fail(c, smu_apply(v ? S_MAX_PERF : S_POWER_SAVING, 0));
@@ -795,7 +801,7 @@ static ph_ctl ctls[C_N] = {
     [C_TEMP] = { .label = L"Temperature", .type = CT_INFO, .page = PG_CPU,
       .get = get_temp, .fmt = fmt_temp, .order = 102 },
     [C_TCTL] = { .key = "cpu.tctl", .label = L"Temperature limit", .type = CT_SLIDER, .page = PG_CPU,
-      .flags = HWF, .min = 60, .max = 105, .step = 1, .def = 95, .ask = 95, .unit = L"\x00B0" L"C",
+      .flags = HWF | CF_PROFILE, .min = 60, .max = 105, .step = 1, .def = 95, .ask = 95, .unit = L"\x00B0" L"C",
       .get = get_limit, .set = set_smu, .release = release_smu, .fmt = fmt_c, .arg = S_TCTL_TEMP, .order = 103 },
     [C_SLOW] = { .key = "cpu.slow", .label = L"Slow limit", .type = CT_SLIDER, .page = PG_CPU,
       .flags = HWF | CF_ADVANCED | CF_PROFILE, .step = 1000, .unit = L"W", .get = get_limit,
@@ -810,11 +816,11 @@ static ph_ctl ctls[C_N] = {
       .flags = HWF | CF_ADVANCED, .min = 1, .max = 60, .step = 1, .def = 5, .unit = L"s",
       .set = set_smu, .release = release_smu, .sub = sub_kept, .fmt = fmt_s, .arg = S_SLOW_TIME, .order = 107 },
     [C_SMUMODE] = { .key = "cpu.smumode", .label = L"Firmware power profile", .type = CT_CHOICE, .page = PG_CPU,
-      .flags = HWF | CF_ADVANCED, .choices = smumode_ch, .max = 1, .def = 1, .set = set_smumode,
+      .flags = HWF | CF_ADVANCED | CF_PROFILE, .choices = smumode_ch, .max = 1, .def = 1, .get = get_smumode, .set = set_smumode,
       .release = release_smumode, .order = 108 },
     [C_CLKHDR] = { .label = L"CPU clocks", .type = CT_HEADER, .page = PG_CPU, .order = 110 },
     [C_CPB] = { .key = "cpu.cpb", .label = L"Core Performance Boost", .type = CT_TOGGLE, .page = PG_CPU,
-      .flags = HWF, .def = 1, .get = get_cpb, .set = set_cpb, .release = release_cpb, .fmt = fmt_onoff, .order = 111 },
+      .flags = HWF | CF_PROFILE, .def = 1, .get = get_cpb, .set = set_cpb, .release = release_cpb, .fmt = fmt_onoff, .order = 111 },
     [C_CC6] = { .key = "cpu.cc6", .label = L"Deep core sleep (CC6)", .type = CT_TOGGLE, .page = PG_CPU,
       .flags = HWF | CF_ADVANCED, .max = 1, .def = 1, .get = get_cc6, .set = set_cc6, .fmt = fmt_onoff,
       .sub = sub_cc6, .release = release_cc6, .order = 112 },

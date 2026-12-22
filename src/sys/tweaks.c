@@ -18,6 +18,7 @@ typedef struct tweak {
     int            build_min, build_max;
     int          (*avail)(void);
     DWORD          also;             /* with it, the second value holds this whenever the first one is there */
+    const wchar_t *sub, *ask;        /* the second line; the question before it is turned on (CF_CONFIRM) */
 } tweak;
 
 static int ms_avail(void);
@@ -32,7 +33,10 @@ static const wchar_t *const kbd_ch[] = { L"Never", L"No keyboard", L"Always", NU
 static const tweak tweaks[] = {
     { "sys.gamemode", L"Game Mode", 0, 0,
       { { HKCU, L"Software\\Microsoft\\GameBar", L"AutoGameModeEnabled" } },
-      NULL, { 0, 1 }, 1, 0, 0, NULL },
+      NULL, { 0, 1 }, 1, 0, 0, NULL, 0, L"May bring its own EPP and cores" },
+    { "sys.padkeys", L"Controller as keyboard in Windows", 0, 0,
+      { { HKLM, L"SOFTWARE\\Microsoft\\Input\\Settings\\ControllerProcessor\\ControllerToVKMapping", L"Enabled" } },
+      NULL, { 0, 1 }, 1, 22000, 0, NULL, 0, L"Off: no double presses with Steam" },
     { "sys.gamecapture", L"Game Bar capture", 0, 0,
       { { HKCU, L"Software\\Microsoft\\Windows\\CurrentVersion\\GameDVR", L"AppCaptureEnabled" },
         { HKCU, L"System\\GameConfigStore", L"GameDVR_Enabled" } },
@@ -49,10 +53,14 @@ static const tweak tweaks[] = {
     { "sys.nomodernstandby", L"Disable Modern Standby", CF_DANGER | CF_ADVANCED, 1,
       { { HKLM, L"SYSTEM\\CurrentControlSet\\Control\\Power", L"PlatformAoAcOverride" } },
       NULL, { DEL, 0 }, DEL, 0, 0, ms_avail },
-    /* Microsoft's own switch: it also turns on every protection that needs it */
+    /* Microsoft's own switch, documented (KB4073119) for Intel's TSX, MDS and L1TF flaws "with
+       Hyper-Threading disabled": it also turns on every protection of that list */
     { "sys.nosmt", L"One thread per core (no SMT)", CF_DANGER | CF_ADVANCED, 1,
       { { HKLM, MEMMAN, L"FeatureSettingsOverride" }, { HKLM, MEMMAN, L"FeatureSettingsOverrideMask" } },
-      NULL, { DEL, 8264 }, DEL, 0, 0, smt_avail, 3 },
+      NULL, { DEL, 8264 }, DEL, 0, 0, smt_avail, 3, L"Slower protections too. Needs a restart",
+      L"After a restart Windows uses one thread of each core: half as many threads, less power per core, and most programs that "
+      L"use all cores get slower. The same Windows switch also turns on every protection against Spectre, Meltdown, MDS, L1TF "
+      L"and Speculative Store Bypass, which costs speed too. It stays on until you turn it off and restart again." },
 };
 
 #define NT PH_ARRAY(tweaks)
@@ -67,10 +75,11 @@ static int ms_avail(void)
     return GetPwrCapabilities(&pc) && pc.spare2[2]; /* AoAc */
 }
 
+/* for AMD, Microsoft does not say what the switch does; one that is there can still be taken back */
 static int smt_avail(void)
 {
     DWORD v;
-    return g_plat.nlogical > g_plat.ncores || (!reg_get_dword(HKLM, MEMMAN, L"FeatureSettingsOverride", &v) && v == 8264);
+    return (g_plat.vendor == VENDOR_INTEL && g_plat.nlogical > g_plat.ncores) || (!reg_get_dword(HKLM, MEMMAN, L"FeatureSettingsOverride", &v) && v == 8264);
 }
 
 int ph_win_build(void)
@@ -148,10 +157,10 @@ static void t_release(ph_ctl *c)
     if (each(t, back) > 0 && t->reboot) ui_toast(L"Restart Windows to apply");
 }
 
-static int sub_reboot(const ph_ctl *c, wchar_t *b, int n)
+static int sub_text(const ph_ctl *c, wchar_t *b, int n)
 {
-    (void)c;
-    lstrcpynW(b, L"Stays after exit, needs a Windows restart", n);
+    const tweak *t = c->ctx;
+    lstrcpynW(b, t->sub ? t->sub : L"Stays after exit, needs a Windows restart", n);
     return TONE_DIM;
 }
 
@@ -172,7 +181,7 @@ static int t_init(void)
         ctls[n] = (ph_ctl){
             .key = t->key, .label = t->label, .type = t->choices ? CT_CHOICE : CT_TOGGLE,
             .page = PG_SYSTEM, .order = (int16_t)(3001 + i),
-            .flags = (uint16_t)(CF_OPTIONAL | (t->reboot ? CF_NOSAVE : 0) | t->flags), .sub = t->reboot ? sub_reboot : NULL,
+            .flags = (uint16_t)(CF_OPTIONAL | (t->reboot ? CF_NOSAVE : 0) | t->flags), .sub = t->reboot || t->sub ? sub_text : NULL, .desc = t->ask,
             .choices = t->choices, .get = t_get, .set = t_set, .release = t_release, .ctx = (void *)t,
         };
         /* it stays between runs, so an earlier run's change still is this row's: Default can undo it */

@@ -6,6 +6,10 @@
 typedef uint8_t BYTE, BOOLEAN;
 typedef uint16_t WORD;
 typedef uint64_t ULONGLONG;
+typedef uint32_t ULONG;
+typedef LONG HRESULT;
+typedef const GUID *LPCGUID;
+typedef void *HPOWERNOTIFY, **PHPOWERNOTIFY;
 typedef int64_t LONGLONG;
 typedef void VOID, *HMODULE, *PTP_TIMER, *PTP_CALLBACK_INSTANCE;
 typedef void (*FARPROC)(void);
