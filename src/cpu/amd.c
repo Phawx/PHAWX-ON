@@ -19,7 +19,12 @@ static int32_t orig[S_COUNT], now[S_COUNT];    /* from before the first write, -
 static int32_t other[S_COUNT];                 /* what the last check found in place of ours, 0 = ours */
 static uint32_t wrote;                         /* the chip may not hold the original of these */
 static uint64_t sent_ms;
-static int redo;
+#define KEEP_MS 60000                          /* a limit set again that holds this long is settled */
+#define REST_MS 600000                         /* somebody insists on another one: this long before the next try */
+#define BLIND_MS 30000                         /* no table to read (Van Gogh): sent again this often */
+static int redo, told;                         /* times a changed limit was set again; the user knows */
+static uint64_t redo_ms;
+static int32_t held_mw;                        /* AutoTDP holds all limits here, 0 = it does not */
 static int32_t pwr_mw = -1, temp_c = -1;
 static int gfx_hi = 1600;
 
@@ -31,6 +36,7 @@ typedef struct { uint8_t lo, hi, omin, omax, saved; } cppc_core;
 static cppc_core *cores;
 static int ncores;
 static int nom_perf, nom_mhz;
+static ph_clk tdp_clk;
 static CRITICAL_SECTION ccs;
 static int ccs_ready;
 
@@ -153,27 +159,60 @@ static void learn(void)
     if (ch) journal();
 }
 
-/* A limit as the rows want it: its own row, else what the TDP asks of it, else the original.
-   The slow limit follows the TDP, the fast one is at least that. */
+/* the power limits, in the order they are sent: the short ones first */
+static const uint8_t tdp_set[] = { S_FAST_LIMIT, S_SLOW_LIMIT, S_APU_SLOW_LIMIT, S_STAPM_LIMIT };
+
+static const ph_ctl *own_row(int s)
+{
+    return &ctls[s == S_FAST_LIMIT ? C_BOOST : s == S_SLOW_LIMIT ? C_SLOW : s == S_APU_SLOW_LIMIT ? C_APUSLOW : C_TDP];
+}
+
+/* the TDP as the user or the firmware has it, whatever AutoTDP holds; 0 = not known */
+static int32_t tdp_now(void)
+{
+    return ctls[C_TDP].active ? ctls[C_TDP].val : orig[S_STAPM_LIMIT] > 0 ? orig[S_STAPM_LIMIT] : 0;
+}
+
+/* A limit as the rows want it: its own row, else the TDP, else the original. A TDP is a cap:
+   the chip goes past it for a moment only where the boost (or slow) row says so, and never
+   boosts to less than it. What AutoTDP holds goes for all of them, up to the user's TDP. */
 static int32_t want(int s)
 {
-    const ph_ctl *t = &ctls[C_TDP], *own = s == S_FAST_LIMIT ? &ctls[C_BOOST] : s == S_SLOW_LIMIT ? &ctls[C_SLOW] : NULL;
-    int32_t tdp = t->active ? t->val : 0, v = own && own->active ? own->val : orig[s];
-    if (s == S_STAPM_LIMIT || (s == S_SLOW_LIMIT && !own->active)) return tdp ? tdp : v;
-    return s == S_FAST_LIMIT && v < tdp ? tdp : v;
+    const ph_ctl *own = own_row(s);
+    int32_t tdp = ctls[C_TDP].active ? ctls[C_TDP].val : 0, v = own->active ? own->val : tdp ? tdp : orig[s];
+    if (held_mw) return tdp_now() && held_mw > tdp_now() ? tdp_now() : held_mw;
+    if (s != S_FAST_LIMIT || !tdp) return v;
+    if (!own->active && ctls[C_SLOW].active && ctls[C_SLOW].val > v) v = ctls[C_SLOW].val;
+    return v < tdp ? tdp : v;
 }
 
 /* a row asks for this limit: then it is watched, also where it equals the original */
 static int asked(int s)
 {
-    return s == S_FAST_LIMIT ? ctls[C_BOOST].active : s == S_SLOW_LIMIT ? ctls[C_SLOW].active || ctls[C_TDP].active :
-           s == S_STAPM_LIMIT && ctls[C_TDP].active;
+    if (s != S_FAST_LIMIT && s != S_SLOW_LIMIT && s != S_APU_SLOW_LIMIT && s != S_STAPM_LIMIT) return 0;
+    if (own_row(s)->active) return 1;
+    /* one that alone cannot be read could never go back */
+    if (s == S_APU_SLOW_LIMIT && orig[s] <= 0 && orig[S_STAPM_LIMIT] > 0) return 0;
+    return held_mw || ctls[C_TDP].active;
+}
+
+static void look(void);
+static int cap_perf;
+
+/* the TDP that AutoTDP may lower, and whether anything has to be watched */
+static void limits_changed(void)
+{
+    int on = cap_perf > 0 || ((wrote & (1u << S_TCTL_TEMP)) && orig[S_TCTL_TEMP] > 0);
+    for (int i = 0; i < PH_ARRAY(tdp_set); i++) on |= asked(tdp_set[i]);
+    tdp_clk.max_mhz = PH_CLAMP(tdp_now(), 0, ctls[C_TDP].max);
+    ph_watch(look, on);
 }
 
 static int send(int s)
 {
     int32_t v = want(s);
     if (v <= 0) return -1;
+    if (s == S_APU_SLOW_LIMIT && !asked(s) && !(wrote & (1u << s))) return 0;
     if (!smu_has(s) || (!asked(s) && !(wrote & (1u << s)) && v == orig[s])) return 0;
     int r = smu_apply(s, v);
     if (!r && !asked(s) && v == orig[s]) smu_done(s);
@@ -184,38 +223,43 @@ static int set_limit(ph_ctl *c, int32_t mw)
 {
     int32_t ov = c->val;
     uint8_t oa = c->active;
-    redo = 0;
+    wlk();
+    redo = told = 0;
     learn();
     c->val = mw;
     c->active = 1;
-    if (c->arg == S_STAPM_LIMIT) {
-        send(S_FAST_LIMIT);
-        send(S_SLOW_LIMIT);
-    }
+    if (c->arg == S_STAPM_LIMIT || c->arg == S_SLOW_LIMIT)
+        for (int i = 0; i < PH_ARRAY(tdp_set); i++) if (tdp_set[i] != c->arg) send(tdp_set[i]);
     int r = send(c->arg);
     if (r) {
         c->val = ov;
         c->active = oa;
     }
+    limits_changed();
+    wulk();
     return fail(c, r);
 }
 
 static int set_smu(ph_ctl *c, int32_t v)
 {
     learn();
-    return fail(c, smu_apply(c->arg, v));
+    int r = smu_apply(c->arg, v);
+    limits_changed();
+    return fail(c, r);
 }
 
 /* c is at Default already: back to the original, or to what the other rows still ask for */
 static void release_smu(ph_ctl *c)
 {
-    static const uint8_t tdp_set[] = { S_FAST_LIMIT, S_SLOW_LIMIT, S_STAPM_LIMIT };
-    int tdp = c->arg == S_STAPM_LIMIT;
+    int tdp = c->arg == S_STAPM_LIMIT || c->arg == S_SLOW_LIMIT;    /* the slow row lifts the fast limit too */
+    wlk();
     learn();
-    for (int i = 0; i < (tdp ? 3 : 1); i++) {
+    for (int i = 0; i < (tdp ? PH_ARRAY(tdp_set) : 1); i++) {
         int s = tdp ? tdp_set[i] : c->arg;
         if ((wrote & (1u << s)) && send(s)) c->flags |= CF_KEPT;
     }
+    limits_changed();
+    wulk();
 }
 
 static int sub_kept(const ph_ctl *c, wchar_t *b, int n)
@@ -224,13 +268,34 @@ static int sub_kept(const ph_ctl *c, wchar_t *b, int n)
     return TONE_DIM;
 }
 
-/* Firmware and vendor tools send limits too, often a moment after plugging in. What is still
-   there after two more tries counts as what the chip holds: it may just not take more. */
+static int sub_boost(const ph_ctl *c, wchar_t *b, int n)
+{
+    if (orig[S_FAST_LIMIT] <= 0 && !ctls[C_TDP].active) return sub_kept(c, b, n);
+    lstrcpynW(b, c->active ? L"For short bursts above the TDP" : ctls[C_TDP].active ? L"Same as the TDP. Set higher for short bursts" :
+              L"Follows the TDP once that is set", n);
+    return TONE_DIM;
+}
+
+/* Firmware and vendor tools send limits too, often a moment after plugging in, or whenever
+   they like. What is still there after two more tries counts as what the chip holds: it may
+   just not take more, or somebody else insists. Then it rests, so that there is no contest. */
 static void check_limits(void)
 {
     int32_t v;
     int off = 0;
-    if (!wrote || redo >= 3 || ph_ms() - sent_ms < LAG_MS || !smu_pm_ok()) return;
+    uint64_t t = ph_ms();
+    if (!wrote || t - sent_ms < LAG_MS) return;
+    if (!smu_pm_ok()) {
+        if (t - sent_ms >= BLIND_MS)
+            for (int i = 0; i < PH_ARRAY(tdp_set); i++) if (asked(tdp_set[i])) send(tdp_set[i]);
+        return;
+    }
+    if (redo >= 3) {
+        if (t - redo_ms < REST_MS) return;
+        redo = 0;
+        for (int i = 0; i < PH_ARRAY(tdp_set); i++) if (asked(tdp_set[i])) send(tdp_set[i]);
+        return;
+    }
     if (redo) learn();
     for (int s = 0; s < S_COUNT; s++) {
         if (!(wrote & (1u << s)) || orig[s] <= 0 || pm_limit(s, &v) || same(s, v, now[s])) continue;
@@ -245,9 +310,40 @@ static void check_limits(void)
         other[s] = v;
         smu_apply(s, now[s]);
     }
-    if (!off) redo = 0;
-    else if (++redo == 3) ui_toast(L"TDP does not stay at the set value");
+    if (!off) { if (t - redo_ms >= KEEP_MS) redo = 0; }
+    else {
+        redo_ms = t;
+        if (++redo == 3 && !told) {
+            told = 1;
+            ui_toast(L"TDP does not stay at the set value");
+        }
+    }
 }
+
+/* ---------- the TDP as a clock domain, in mW (AutoTDP's worker) ---------- */
+
+static int hold_all(int32_t mw)
+{
+    int r = 0;
+    wlk();
+    learn();
+    held_mw = mw;
+    for (int i = 0; i < PH_ARRAY(tdp_set); i++) {
+        int s = tdp_set[i];
+        /* nothing to go back to where the limits cannot be read */
+        if (((wrote & (1u << s)) || asked(s)) && want(s) > 0 && send(s) && s == S_STAPM_LIMIT) r = -1;
+    }
+    limits_changed();
+    wulk();
+    return r;
+}
+
+static int tclk_max(ph_clk *d, int mw) { return d->max_mhz <= d->min_mhz ? -1 : hold_all(PH_CLAMP(mw, d->min_mhz, d->max_mhz)); }
+static int tclk_reset(ph_clk *d)       { return held_mw ? hold_all(0) : 0; }
+
+static ph_clk tdp_clk = {
+    .name = L"TDP", .step_mhz = 500, .fine_mhz = 250, .set_max = tclk_max, .reset = tclk_reset, .vendor = 0x1002, .igpu = 1
+};
 
 static int gclk_max(ph_clk *d, int mhz)  { return smu_apply(S_MAX_GFXCLK, PH_CLAMP(mhz, GFX_LO, gfx_hi)) ? -1 : 0; }
 static int gclk_min(ph_clk *d, int mhz)  { return smu_apply(S_MIN_GFXCLK, PH_CLAMP(mhz, GFX_LO, gfx_hi)) ? -1 : 0; }
@@ -432,6 +528,12 @@ static int sub_cc6(const ph_ctl *c, wchar_t *b, int n)
 /* the firmware's power-saving or max-performance profile (SMU) */
 static const wchar_t *const smumode_ch[] = { L"Power saving", L"Max performance", NULL };
 
+static int get_smumode(ph_ctl *c, int32_t *out)
+{
+    *out = c->active ? c->val : platform_on_ac() ? 1 : 0;
+    return 0;
+}
+
 static int set_smumode(ph_ctl *c, int32_t v)
 {
     return fail(c, smu_apply(v ? S_MAX_PERF : S_POWER_SAVING, 0));
@@ -506,8 +608,36 @@ static int cppc_apply(int perf)
     return ok ? 0 : -1;
 }
 
-static int cclk_max(ph_clk *d, int mhz) { return cppc_apply(perf_of(mhz)); }
-static int cclk_reset(ph_clk *d)        { return cppc_apply(-1); }
+static int cap(int perf)
+{
+    cap_perf = perf;
+    int r = cppc_apply(perf);
+    limits_changed();
+    return r;
+}
+
+static int cclk_max(ph_clk *d, int mhz) { return cap(perf_of(mhz)); }
+static int cclk_reset(ph_clk *d)        { return cap(-1); }
+
+/* Windows writes the whole register when a power setting becomes active, and after sleep */
+static void check_cap(void)
+{
+    int i = 0, p = cap_perf;
+    uint64_t v;
+    while (i < ncores && !cores[i].hi) i++;
+    if (p <= 0 || i >= ncores || drv_rdmsr_cpu(MSR_CPPC_REQ, i, &v) || (int)(v & 0xFF) == PH_CLAMP(p, cores[i].lo, cores[i].hi)) return;
+    ph_log("amd: the CPU clock limit was changed, setting it again");
+    cppc_apply(p);
+}
+
+static void look(void)
+{
+    check_cap();
+    wlk();
+    check_limits();
+    limits_changed();
+    wulk();
+}
 
 static ph_clk cpu_clk = {
     .name = L"CPU (CPPC)", .step_mhz = 100, .fine_mhz = 50, .set_max = cclk_max, .reset = cclk_reset, .prio = 30
@@ -666,21 +796,21 @@ static ph_ctl ctls[C_N] = {
       .release = release_smu, .fmt = fmt_watts_mw, .arg = S_STAPM_LIMIT, .order = 20 },
     [C_BOOST] = { .key = "cpu.tdpboost", .label = L"Boost TDP (fast)", .type = CT_SLIDER, .page = PG_QUICK,
       .flags = HWF | CF_PROFILE, .step = 1000, .unit = L"W", .get = get_limit, .set = set_limit,
-      .release = release_smu, .fmt = fmt_watts_mw, .arg = S_FAST_LIMIT, .order = 21 },
+      .release = release_smu, .sub = sub_boost, .fmt = fmt_watts_mw, .arg = S_FAST_LIMIT, .order = 21 },
     [C_HDR] = { .label = L"Power limits", .type = CT_HEADER, .page = PG_CPU, .order = 100 },
     [C_PWR] = { .label = L"APU power", .type = CT_INFO, .page = PG_CPU,
       .get = get_power, .fmt = fmt_power, .order = 101 },
     [C_TEMP] = { .label = L"Temperature", .type = CT_INFO, .page = PG_CPU,
       .get = get_temp, .fmt = fmt_temp, .order = 102 },
     [C_TCTL] = { .key = "cpu.tctl", .label = L"Temperature limit", .type = CT_SLIDER, .page = PG_CPU,
-      .flags = HWF, .min = 60, .max = 105, .step = 1, .def = 95, .ask = 95, .unit = L"\x00B0" L"C",
+      .flags = HWF | CF_PROFILE, .min = 60, .max = 105, .step = 1, .def = 95, .ask = 95, .unit = L"\x00B0" L"C",
       .get = get_limit, .set = set_smu, .release = release_smu, .fmt = fmt_c, .arg = S_TCTL_TEMP, .order = 103 },
     [C_SLOW] = { .key = "cpu.slow", .label = L"Slow limit", .type = CT_SLIDER, .page = PG_CPU,
       .flags = HWF | CF_ADVANCED | CF_PROFILE, .step = 1000, .unit = L"W", .get = get_limit,
       .set = set_limit, .release = release_smu, .fmt = fmt_watts_mw, .arg = S_SLOW_LIMIT, .order = 104 },
     [C_APUSLOW] = { .key = "cpu.apuslow", .label = L"APU slow limit", .type = CT_SLIDER, .page = PG_CPU,
       .flags = HWF | CF_ADVANCED | CF_PROFILE, .step = 1000, .unit = L"W", .get = get_limit,
-      .set = set_smu, .release = release_smu, .fmt = fmt_watts_mw, .arg = S_APU_SLOW_LIMIT, .order = 105 },
+      .set = set_limit, .release = release_smu, .fmt = fmt_watts_mw, .arg = S_APU_SLOW_LIMIT, .order = 105 },
     [C_STAPMT] = { .key = "cpu.stapmtime", .label = L"STAPM time", .type = CT_SLIDER, .page = PG_CPU,
       .flags = HWF | CF_ADVANCED, .min = 10, .max = 500, .step = 10, .def = 200, .unit = L"s",
       .set = set_smu, .release = release_smu, .sub = sub_kept, .fmt = fmt_s, .arg = S_STAPM_TIME, .order = 106 },
@@ -688,11 +818,11 @@ static ph_ctl ctls[C_N] = {
       .flags = HWF | CF_ADVANCED, .min = 1, .max = 60, .step = 1, .def = 5, .unit = L"s",
       .set = set_smu, .release = release_smu, .sub = sub_kept, .fmt = fmt_s, .arg = S_SLOW_TIME, .order = 107 },
     [C_SMUMODE] = { .key = "cpu.smumode", .label = L"Firmware power profile", .type = CT_CHOICE, .page = PG_CPU,
-      .flags = HWF | CF_ADVANCED, .choices = smumode_ch, .max = 1, .def = 1, .set = set_smumode,
+      .flags = HWF | CF_ADVANCED | CF_PROFILE, .choices = smumode_ch, .max = 1, .def = 1, .get = get_smumode, .set = set_smumode,
       .release = release_smumode, .order = 108 },
     [C_CLKHDR] = { .label = L"CPU clocks", .type = CT_HEADER, .page = PG_CPU, .order = 110 },
     [C_CPB] = { .key = "cpu.cpb", .label = L"Core Performance Boost", .type = CT_TOGGLE, .page = PG_CPU,
-      .flags = HWF, .def = 1, .get = get_cpb, .set = set_cpb, .release = release_cpb, .fmt = fmt_onoff, .order = 111 },
+      .flags = HWF | CF_PROFILE, .def = 1, .get = get_cpb, .set = set_cpb, .release = release_cpb, .fmt = fmt_onoff, .order = 111 },
     [C_CC6] = { .key = "cpu.cc6", .label = L"Deep core sleep (CC6)", .type = CT_TOGGLE, .page = PG_CPU,
       .flags = HWF | CF_ADVANCED, .max = 1, .def = 1, .get = get_cc6, .set = set_cc6, .fmt = fmt_onoff,
       .sub = sub_cc6, .release = release_cc6, .order = 112 },
@@ -754,7 +884,7 @@ static void limits_init(const saved *j)
         ph_ctl *c = &ctls[lim[i].c];
         int32_t d = lim[i].def;
         if (limit_init(lim[i].s, j, &v) == 0) { d = v; if (v > hi) hi = (v + 999) / 1000 * 1000; }
-        else c->sub = sub_kept;
+        else if (!c->sub) c->sub = sub_kept;
         c->min = lo;
         c->max = hi;
         c->def = PH_CLAMP((d + 500) / 1000 * 1000, lo, hi);
@@ -787,6 +917,8 @@ static void limits_init(const saved *j)
     } else { hide(C_GFIX); hide(C_GCLK); }
     if (!smu_has(S_VRMGFX_CUR)) hide(C_GCUR);
     if (!smu_has(S_MIN_GFXCLK)) { hide(C_GMIN); gpu_clk.set_min = NULL; }
+    tdp_clk.min_mhz = lo;
+    if (smu_has(S_STAPM_LIMIT)) ph_register_tdp_clk(&tdp_clk);
 }
 
 static void cpb_init(const saved *j)
@@ -859,6 +991,7 @@ static int amd_init(void)
     int t;
     if (read_temp(&t) == 0) ph_set_cpu_temp_reader(read_temp);
     if (smu_pm_ok()) ph_set_power_reader(PWR_PKG, read_power);
+    limits_changed();
     pm_cores = 0;
     ph_set_core_reader(core_read);
     ph_register_ctls(ctls, C_N);
@@ -869,6 +1002,9 @@ static int amd_init(void)
 
 static void amd_shutdown(void)
 {
+    ph_watch(look, 0);
+    cap_perf = -1;
+    held_mw = 0;
     learn();
     for (int i = 0; i < PH_ARRAY(uvs); i++) if (uvs[i].now) uv_put(&uvs[i], 0);
     put_back();
@@ -880,14 +1016,14 @@ static void amd_shutdown(void)
 static void amd_resume(void)
 {
     pwr_mw = temp_c = -1;
-    redo = 0;
+    redo = told = 0;
     smu_done(S_GFX_CLK);        /* sleep has ended the fixed clock; what still asks for one sets it again */
 }
 
 static void amd_tick(void)
 {
     sample();
-    check_limits();
+    look();
 }
 
 ph_backend bk_amd = {

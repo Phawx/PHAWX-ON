@@ -5,8 +5,8 @@
    - no device may wake it: Windows' own per-device switch, the box "Allow this device to wake
      the computer" in the Device Manager. The devices that had it are in the journal, by name,
      and get it back. The power button and the lid are no such devices.
-   - asleep again: after a wake-up that nobody made, with the lid closed, no picture on any
-     screen and on battery, it hibernates. */
+   - asleep again: after a wake-up that nobody made, with no picture on any screen, the lid
+     closed where there is one, and on battery, it hibernates. */
 
 typedef BOOLEAN (WINAPI *open_fn)(ULONG);
 typedef BOOLEAN (WINAPI *close_fn)(void);
@@ -112,10 +112,11 @@ static int sub_nowake(const ph_ctl *c, wchar_t *b, int n)
     return TONE_DIM;
 }
 
-/* ---------- a closed lid ---------- */
+/* ---------- awake, and nobody there ---------- */
 
 static const GUID g_lid = { 0xba3e0f4d, 0xb817, 0x4094, { 0xa2, 0xd1, 0xd5, 0x63, 0x79, 0xe6, 0xa0, 0xf3 } };
 static const GUID g_screen = { 0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 } };
+static int has_lid;
 static volatile LONG lid_open = 1, screen_on = 1, resleep;
 static volatile LONG alone;         /* awake, and nobody has shown up since */
 static HPOWERNOTIFY h_lid, h_screen;
@@ -133,13 +134,13 @@ static ULONG CALLBACK on_change(PVOID ctx, ULONG type, PVOID set)
     return 0;
 }
 
-static int in_a_bag(void) { return resleep && alone && !lid_open && !screen_on && !platform_on_ac(); }
+static int in_a_bag(void) { return resleep && alone && !(has_lid && lid_open) && !screen_on && !platform_on_ac(); }
 
 static VOID CALLBACK look(PTP_CALLBACK_INSTANCE i, PVOID ctx, PTP_TIMER t)
 {
     (void)i; (void)ctx; (void)t;
     if (!in_a_bag()) return;
-    ph_log("wake: lid closed, nobody there: hibernating");
+    ph_log("wake: screen off, nobody there: hibernating");
     HANDLE tok;
     if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
         TOKEN_PRIVILEGES tp = { .PrivilegeCount = 1, .Privileges[0].Attributes = SE_PRIVILEGE_ENABLED };
@@ -155,9 +156,9 @@ typedef struct { ULONG (CALLBACK *fn)(PVOID, ULONG, PVOID); PVOID ctx; } subscri
 static int set_resleep(ph_ctl *c, int32_t on)
 {
     (void)c;
-    if (on && !h_lid) {
+    if (on && !h_screen) {
         static subscriber p = { on_change, NULL };
-        if (p_notify(&g_lid, BY_CALLBACK, &p, &h_lid) != ERROR_SUCCESS ||
+        if ((has_lid && !h_lid && p_notify(&g_lid, BY_CALLBACK, &p, &h_lid) != ERROR_SUCCESS) ||
             p_notify(&g_screen, BY_CALLBACK, &p, &h_screen) != ERROR_SUCCESS) return -1;
     }
     InterlockedExchange(&resleep, on != 0);
@@ -181,13 +182,19 @@ void wake_event(int what)
     if (timer) SetThreadpoolTimer(timer, &ft, 0, 0);
 }
 
+static int sub_resleep(const ph_ctl *c, wchar_t *b, int n)
+{
+    lstrcpynW(b, has_lid ? L"On battery, after 30 s with the lid closed" : L"On battery, after 30 s with the screen off", n);
+    return TONE_DIM;
+}
+
 /* ---------- backend ---------- */
 
 static ph_ctl ctls[] = {
     { .key = "power.nowake", .label = L"No device may wake the PC", .type = CT_TOGGLE, .page = PG_SYSTEM, .order = 17, .set = set_nowake,
       .sub = sub_nowake },
-    { .key = "power.resleep", .label = L"Hibernate if it wakes with the lid closed", .type = CT_TOGGLE, .page = PG_SYSTEM, .order = 17,
-      .set = set_resleep },
+    { .key = "power.resleep", .label = L"Hibernate if it wakes by itself", .type = CT_TOGGLE, .page = PG_SYSTEM, .order = 17,
+      .set = set_resleep, .sub = sub_resleep },
 };
 
 static int wk_init(void)
@@ -209,7 +216,11 @@ static int wk_init(void)
         }
         ph_register_ctl(&ctls[0]);
     }
-    if (p_notify && p_unnotify && p_sleep && GetPwrCapabilities(&pc) && pc.LidPresent) ph_register_ctl(&ctls[1]);
+    /* a desktop PC has no bag to wake in */
+    if (p_notify && p_unnotify && p_sleep && GetPwrCapabilities(&pc) && (pc.LidPresent || pc.SystemBatteriesPresent)) {
+        has_lid = pc.LidPresent;
+        ph_register_ctl(&ctls[1]);
+    }
     return 0;
 }
 

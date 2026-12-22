@@ -6,6 +6,10 @@
 typedef uint8_t BYTE, BOOLEAN;
 typedef uint16_t WORD;
 typedef uint64_t ULONGLONG;
+typedef uint32_t ULONG;
+typedef LONG HRESULT;
+typedef const GUID *LPCGUID;
+typedef void *HPOWERNOTIFY, **PHPOWERNOTIFY;
 typedef int64_t LONGLONG;
 typedef void VOID, *HMODULE, *PTP_TIMER, *PTP_CALLBACK_INSTANCE;
 typedef void (*FARPROC)(void);
@@ -33,6 +37,21 @@ static inline int IsEqualGUID(const GUID *a, const GUID *b) { return !memcmp(a, 
 static inline BOOL TryEnterCriticalSection(CRITICAL_SECTION *c) { (void)c; return TRUE; }
 static inline DWORD GetCurrentThreadId(void) { return 1; }
 static inline void Sleep(DWORD ms) { (void)ms; }
+
+/* watch.c: what is in front, the last input, the timer of the main window */
+typedef struct { LONG left, top, right, bottom; } RECT;
+typedef struct { DWORD cbSize; RECT rcMonitor, rcWork; DWORD dwFlags; } MONITORINFO;
+typedef struct { UINT cbSize; DWORD dwTime; } LASTINPUTINFO;
+#define WM_TIMER 0x113
+#define MONITOR_DEFAULTTONEAREST 2
+HWND GetForegroundWindow(void);
+BOOL GetWindowRect(HWND h, RECT *r);
+HANDLE MonitorFromWindow(HWND h, DWORD f);
+BOOL GetMonitorInfoW(HANDLE m, MONITORINFO *mi);
+BOOL GetLastInputInfo(LASTINPUTINFO *li);
+DWORD GetTickCount(void);
+BOOL PostMessageW(HWND h, UINT m, WPARAM w, LPARAM l);
+UINT SetCoalescableTimer(HWND h, UINT id, UINT ms, void *f, DWORD tol);
 
 /* in hw_test.c */
 LONG RegGetValueW(HKEY root, const wchar_t *path, const wchar_t *name, DWORD fl, DWORD *type, void *d, DWORD *sz);

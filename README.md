@@ -22,14 +22,16 @@ See [docs/FEATURES.md](docs/FEATURES.md) in the repository for the full feature 
 - **Hold to reset.** Hold X or R on a setting for half a second (or touch and hold it for 2 seconds) to put it back to Default.
 - **Fan control.** Auto, Manual, Full speed or **Curve** for the built-in GPD Win Mini fan and for plugin fans. In Curve mode you draw the fan speed against the CPU temperature on a graph. The GPD Win Mini fan shows only with *Show advanced options* on. Its first use runs the fan up for a few seconds to check that it follows.
 - **Lighting.** RGB lights from plugins: off, solid colour or the plugin's effects, colour and brightness.
-- **Hardware info.** A table of everything Phawx ON can read: system, BIOS and Windows version, CPU, load, power and temperature, memory, GPU clocks, load, power and temperature, display mode, fan speeds, battery and its discharge rate, and the state of PawnIO and PresentMon.
+- **Hardware info.** A table of everything Phawx ON can read: system, BIOS and Windows version, CPU, load, power and temperature, memory, GPU clocks, load, power and temperature, display mode, fan speeds, battery, its discharge rate and health, and the state of PawnIO and PresentMon.
 - **Plugins.** DLLs in a `plugins` folder add controls, clock domains, fans and RGB lights. The Plugins page also shows whether PawnIO and PresentMon are installed and running. RyzenAdj, Intel extras and device plugins are included, all off. The plugin guide is [docs/PLUGINS.md](docs/PLUGINS.md) in the repository and `sdk\PLUGINS.md` in the release zip.
 - **TDP.**
   - Intel: PL1/PL2 and their time windows, through MSR 0x610 with the real power units.
   - AMD Ryzen APUs (Raven through Strix Halo): sustained, boost, slow and APU slow limits, time constants and temperature limit, through the SMU.
+  - The TDP is a cap: while **Boost TDP** is at Default it is the same, so an 8 W preset means 8 W. For the short bursts the firmware allows, set Boost TDP higher. The TDP at Default gives the firmware's own limits back.
+  - When the maker's software or the firmware sets other limits, Phawx ON puts yours back within seconds, also with the menu closed. If something insists, it stops after three tries and says so.
   - Three presets of your own on the CPU page, picked on the Quick page or with a hotkey.
 - **Undervolting**, where the hardware allows it: Intel chips with an open voltage control, AMD Ryzen APUs with Curve Optimizer, Radeon, NVIDIA and Arc cards. Many newer Intel chips lock it, and Phawx ON then shows no such row.
-- **EPP.** Windows energy performance preference, set separately for P-cores and E-cores on hybrid CPUs. There a P-core or E-core value counts for its cores, whatever the general one says.
+- **EPP.** Windows energy performance preference, set separately for P-cores and E-cores on hybrid CPUs. There a P-core or E-core value counts for its cores, whatever the general one says. EPP, core and Windows clock settings also go into Windows' power mode, whose own values would win otherwise, and they move along when something switches the power plan. Windows' Game Mode may still bring its own on some PCs.
 - **Cores.** On the Quick page, how many cores Windows may keep unparked: **P-cores** and **E-cores** on a hybrid CPU, **Cores** on one with a single kind, as a count ("4 of 6"). The CPU page has the minimum unparked, per-class clock caps and the thread scheduling policy (prefer P or E cores).
 - **CPU clocks.**
   - AMD: per-core CPPC max clock and the Core Performance Boost toggle.
@@ -54,8 +56,8 @@ See [docs/FEATURES.md](docs/FEATURES.md) in the repository for the full feature 
 - **Hotkeys.** Ctrl+Alt+Up/Down step the TDP and Ctrl+Alt+Shift+Up/Down the GPU max clock, with a toast showing the new value. Ten more actions can get keys of your own in Settings.
 - **Session log** for testers (off by default): one CSV line per second while AutoTDP runs a game.
 - **Display.** Refresh rate and resolution, how lower resolutions fill the screen (Radeon and Intel), integer scaling, Virtual Super Resolution, Vari-Bright, and extra refresh rates (Radeon).
-- **Sleep.** When a sleeping PC hibernates, whether the network, timers and devices may wake it, and hibernating again after it woke in a bag.
-- **System.** Game Mode, Game Bar capture, GPU hardware scheduling, touch keyboard, Modern Standby override, and GPD Win Mini fan control. Game Mode, Game Bar capture and the touch keyboard go back when Phawx ON exits. GPU hardware scheduling and Disable Modern Standby need a Windows restart, so they stay; Default puts the old value back, also later.
+- **Sleep.** When a sleeping PC hibernates, whether the network, timers and devices may wake it, how soon it sleeps again after waking by itself, and hibernating when it woke in a bag, also on handhelds without a lid. Each can have a value of its own on battery: hibernate on battery, sleep on the charger.
+- **System.** *Calm CPU* (clocks go up late and come down early), Game Mode, Windows' own controller input (which can double button presses), Game Bar capture, GPU hardware scheduling, touch keyboard, Modern Standby override, and GPD Win Mini fan control. Game Mode, Game Bar capture and the touch keyboard go back when Phawx ON exits. GPU hardware scheduling and Disable Modern Standby need a Windows restart, so they stay; Default puts the old value back, also later.
 
 ## Requirements
 
@@ -126,7 +128,7 @@ The overlay never takes keyboard focus from the game, so while it is open Phawx 
 
 ### System page
 
-- **Power:** Windows' minimum and maximum processor state, plus (advanced) autonomous mode, duty cycling, boost policy and latency hints. This used to be the Power tab.
+- **Power:** Windows' minimum and maximum processor state and *Calm CPU*, one switch for the settings that make Windows slow to raise the clocks and quick to lower them; a setting with a row of its own that you set stays yours. Plus (advanced) autonomous mode, duty cycling, boost policy and latency hints. This used to be the Power tab.
 - **Fan control:** every fan Phawx ON or a plugin can drive. **Fan mode** is Default (the firmware decides), Auto, Manual (the **Manual fan speed** slider, shown only then), Full speed or **Curve**.
   - In **Curve** a graph appears with 7 points, the fan speed at 30, 40 ... 90 °C. Drag a point, or use the gamepad as in the table above. Moving a point drags its neighbours along so the curve always rises. The current temperature and speed are marked on the graph.
   - About once a second Phawx ON sets the fan from the CPU temperature (Intel package temperature, AMD Tctl, read through PawnIO). Between points it interpolates; at 95 °C or more the fan always runs at 100 %. A manual speed also gives way to 100 % at 95 °C, until the CPU is below 88 °C. It speeds up at once and slows down by at most 5 % a second, so it does not hunt.
@@ -158,6 +160,7 @@ How it works:
 
 - **Clocks first.** When FPS falls short it raises the CPU or GPU clock cap at once (both when it is far off). While FPS holds it lowers them a step at a time. Far from the limit these are quick steps watched for dropped frames. Near it, each step is kept unless the power reading goes up, which happens below the voltage floor, where a lower clock only makes the chip busy for longer.
 - **Then cores and EPP**, one trial at a time, while the frame rate is steady. A trial parks one or more cores (**CPMAXCORES**, per core type on hybrid CPUs) or raises EPP by 20 (up to 60). The clocks may rise a little to make up for it. After it settles, AutoTDP compares the power with what it drew before. It keeps the change only if the machine now draws clearly less at the same frame rate and the 1% lows held, and otherwise puts back the setting and the clocks. A trial that saved nothing is tried again later with a bigger step, after 30 s, 1, 2 and then 4 minutes. A value that cost frames is left alone for 20 s, longer if it keeps failing.
+- **Inputs.** Windows sends all cores to full speed for a moment on an input or when an app starts. With a game under AutoTDP it does not, unless you set the latency hints yourself.
 - **When frames fall short** with cores parked or EPP raised (and the GPU is not the limit), it goes back toward all cores and EPP 0 at once, all the way if it is far off.
 - **Stutters.** One slow frame changes nothing. After a longer stutter or a loading screen (up to about 30 s) the clocks go up at once and straight back to where they were when the frames are back.
 - **Floors.** At least two cores stay unparked, and on a hybrid CPU at least two P-cores and one E-core. It never allows more cores than your own **P-cores** / **E-cores** / **Cores** settings (or the power plan) already do, also when a profile changes them while AutoTDP runs. Phawx ON reads which cores Windows has really parked, so it skips limits that change nothing and adjusts to how Windows rounds the percentage.
@@ -172,7 +175,7 @@ Under **CPU → AutoTDP tuning** (advanced):
 - **EPP while active**: *Tune for power* (the default) starts at 0 and looks for a higher EPP. *0 (fastest)* keeps EPP at 0 while AutoTDP runs, as 1.2 did. *Windows* leaves EPP alone.
 - Floors, ceilings, aggressiveness and settle time are there too.
 
-AutoTDP works on clocks, not power limits. Set a TDP ceiling on the Quick page if you also want a hard power cap.
+AutoTDP works on clocks, not power limits. Set a TDP on the Quick page if you also want a hard power cap: the chip then draws no more than that, not for a moment either, unless you allow it with *Boost TDP*.
 
 `make sim` runs AutoTDP and the frame rate code against a simulated handheld (`tests/autotdp_sim.c`, under wine off Windows), frame by frame: GPU-bound and CPU-bound games, stutters, loading, a power limit, no GPU clock, other programs in front, frame limiters and more. It does not show how a real chip shares its power limit, heat, or how generated frames are really timed. It checks that the frame rate holds, that the power ends close to the best any setting could reach, and that every setting is restored.
 

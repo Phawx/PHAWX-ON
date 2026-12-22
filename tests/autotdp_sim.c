@@ -132,6 +132,7 @@ int cfg_get_str(const char *s, const char *k, char *o, int n) { (void)s; (void)k
 int cfg_set_str(const char *s, const char *k, const char *v) { (void)s; (void)k; (void)v; return 0; }
 int display_refresh(void) { return 60; }
 void wp_park_rounds_up(void) {}
+void wp_latency_hint(int off) {}
 static int has_profile;
 int cfg_has_profile(const wchar_t *exe) { return has_profile && !lstrcmpiW(exe, L"game.exe"); }
 

@@ -116,6 +116,15 @@ static void f_draw(const ph_ctl *c, int32_t v, wchar_t *b, int n)
     else ph_swprintf(b, n, L"%d.%d W", bat_mw / 1000, bat_mw % 1000 / 100);
 }
 
+static ph_wear bat_wear;
+static void f_wear(const ph_ctl *c, int32_t v, wchar_t *b, int n)
+{
+    int f = bat_wear.full_mwh / 100, d = bat_wear.design_mwh / 100;
+    if (!d) { lstrcpynW(b, L"--", n); return; }
+    int k = ph_swprintf(b, n, L"%d%% of new, %d.%d of %d.%d Wh", (f * 100 + d / 2) / d, f / 10, f % 10, d / 10, d % 10);
+    if (bat_wear.cycles && k > 0) ph_swprintf(b + k, n - k, L", %d cycles", bat_wear.cycles);
+}
+
 static void f_pawnio(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 {
     (void)c; (void)v;
@@ -352,7 +361,7 @@ enum { R_SYS, R_MAKER, R_MODEL, R_BOARD, R_BIOS, R_WIN,
        R_CPU, R_NAME, R_CORES, R_TYPES, R_LOAD, R_CLOCK,
        R_MEMH, R_MEM,
        R_GPU, R_DISP, R_DEV,
-       R_BATH, R_SRC, R_BAT, R_DRAW,
+       R_BATH, R_SRC, R_BAT, R_DRAW, R_WEAR,
        R_SWH, R_PAWN, R_PM, R_FPS, R_N };
 
 static ph_ctl rows[R_N] = {
@@ -377,6 +386,7 @@ static ph_ctl rows[R_N] = {
     [R_SRC] = ROW(L"Source", O_BAT + 1, ok, f_source, NULL),
     [R_BAT] = ROW(L"Battery", O_BAT + 2, ok, f_battery, NULL),
     [R_DRAW] = ROW(L"Battery draw", O_BAT + 3, ok, f_draw, NULL),
+    [R_WEAR] = ROW(L"Battery health", O_BAT + 4, ok, f_wear, NULL),
     [R_SWH] = HDR(L"Software", O_SW),
     [R_PAWN] = ROW(L"PawnIO", O_SW + 1, ok, f_pawnio, NULL),
     [R_PM] = ROW(L"PresentMon", O_SW + 2, ok, f_pm, NULL),
@@ -439,6 +449,7 @@ static int hw_init(void)
     if (!ph_cpu_clk() || !ph_cpu_clk()->cur) rows[R_CLOCK].flags |= CF_HIDDEN;
     if (!has_battery()) rows[R_BAT].flags |= CF_HIDDEN;
     if (bat_mw < 0) rows[R_DRAW].flags |= CF_HIDDEN;
+    if (ph_battery_wear(&bat_wear)) rows[R_WEAR].flags |= CF_HIDDEN;
     /* the copies first: they look at what is registered, not at this table */
     add_proxies(PG_CPU, O_CPU + 10);
     add_proxies(PG_GPU, O_GPU);

@@ -25,7 +25,19 @@ static wchar_t toast[128];
 uint64_t ph_ms(void) { return now_ms; }
 double ph_qpc_ms(void) { return (double)now_ms; }
 int platform_on_ac(void) { return g_plat.on_ac; }
-int autotdp_owns(const ph_ctl *c) { return 0; }
+static int auto_epp;                /* AutoTDP holds the EPP rows */
+int autotdp_owns(const ph_ctl *c) { return auto_epp && c->key && strstr(c->key, "epp") != NULL; }
+/* config.c's part: which set of values is in force */
+int cfg_dc_in(void) { return !g_plat.on_ac; }
+int cfg_dc_get(const ph_ctl *c, int set, int32_t *v)
+{
+    if (c->dc && set != cfg_dc_in()) {
+        *v = set ? c->dc_val : c->ac_val;
+        return set ? 1 : c->ac_active;
+    }
+    *v = c->val;
+    return c->active;
+}
 void ui_toast(const wchar_t *m) { lstrcpynW(toast, m, 128); }
 void ph_log(const char *fmt, ...) {}
 void *ph_alloc(size_t n) { return calloc(1, n); }
@@ -35,7 +47,8 @@ static int uv_wait, saves;         /* the one setting these files keep */
 int cfg_get_int(const char *s, const char *k, int def) { return strcmp(k, "uv.wait") ? def : uv_wait; }
 void cfg_mark_dirty(void) {}
 void cfg_save(void) { saves++; }
-int autotdp_running(void) { return 0; }
+static int auto_on;
+int autotdp_running(void) { return auto_on; }
 static int clks_changed;
 void autotdp_clks_changed(void) { clks_changed++; }
 int32_t ph_ask_above(int32_t start, int32_t rated) { return start; }
@@ -68,25 +81,27 @@ int ph_swprintf(wchar_t *b, int n, const wchar_t *fmt, ...)
 
 /* ---------- a registry ---------- */
 
-typedef struct { wchar_t key[200], name[260]; DWORD type, n; BYTE d[4096]; int vol, used; } rval;
-static rval rv[64];
-static wchar_t rkey[32][200];       /* open handles and existing keys: root digit + path */
-static int rk_vol[32], rk_used[32], reg_writes;
+typedef struct { wchar_t key[200], name[260]; DWORD type, n; BYTE d[16384]; int vol, used; } rval;
+#define NRV 128
+#define NRK 96
+static rval rv[NRV];
+static wchar_t rkey[NRK][200];       /* open handles and existing keys: root digit + path */
+static int rk_vol[NRK], rk_used[NRK], reg_writes;
 
 static int key_find(HKEY root, const wchar_t *path, int add, int vol)
 {
     wchar_t k[200];
     k[0] = (wchar_t)(L'0' + (intptr_t)root);
     lstrcpynW(k + 1, path, 199);
-    for (int i = 0; i < 32; i++) if (rk_used[i] && !wcscasecmp(rkey[i], k)) return i;
-    for (int i = 0; add && i < 32; i++) if (!rk_used[i]) { rk_used[i] = 1; rk_vol[i] = vol; lstrcpyW(rkey[i], k); return i; }
+    for (int i = 0; i < NRK; i++) if (rk_used[i] && !wcscasecmp(rkey[i], k)) return i;
+    for (int i = 0; add && i < NRK; i++) if (!rk_used[i]) { rk_used[i] = 1; rk_vol[i] = vol; lstrcpyW(rkey[i], k); return i; }
     return -1;
 }
 static rval *val_find(int k, const wchar_t *name, int add)
 {
-    for (int i = 0; k >= 0 && i < 64; i++)
+    for (int i = 0; k >= 0 && i < NRV; i++)
         if (rv[i].used && !wcscasecmp(rv[i].key, rkey[k]) && !wcscasecmp(rv[i].name, name)) return &rv[i];
-    for (int i = 0; k >= 0 && add && i < 64; i++)
+    for (int i = 0; k >= 0 && add && i < NRV; i++)
         if (!rv[i].used) { rv[i].used = 1; rv[i].vol = rk_vol[k]; lstrcpyW(rv[i].key, rkey[k]); lstrcpynW(rv[i].name, name, 260); return &rv[i]; }
     return NULL;
 }
@@ -129,7 +144,7 @@ LONG RegDeleteValueW(HKEY k, const wchar_t *name)
     v->used = 0;
     return 0;
 }
-static int vals_in(int k) { int n = 0; for (int i = 0; k >= 0 && i < 64; i++) n += rv[i].used && !wcscasecmp(rv[i].key, rkey[k]); return n; }
+static int vals_in(int k) { int n = 0; for (int i = 0; k >= 0 && i < NRV; i++) n += rv[i].used && !wcscasecmp(rv[i].key, rkey[k]); return n; }
 LONG RegQueryInfoKeyW(HKEY k, wchar_t *c, DWORD *cn, DWORD *r, DWORD *subs, DWORD *a, DWORD *b, DWORD *vals, DWORD *x, DWORD *y, DWORD *z, FILETIME *t)
 {
     *subs = 0;
@@ -140,7 +155,7 @@ LONG RegDeleteKeyW(HKEY root, const wchar_t *path)
 {
     int k = key_find(root, path, 0, 0);
     if (k < 0) return 2;
-    for (int i = 0; i < 64; i++) if (rv[i].used && !wcscasecmp(rv[i].key, rkey[k])) rv[i].used = 0;
+    for (int i = 0; i < NRV; i++) if (rv[i].used && !wcscasecmp(rv[i].key, rkey[k])) rv[i].used = 0;
     rk_used[k] = 0;
     return 0;
 }
@@ -175,26 +190,32 @@ static int journal(void)
 
 /* ---------- a power plan and the power mode ---------- */
 
-static struct { GUID s, g; DWORD v[2]; } pv[64];
+static struct { GUID s, g; DWORD v[2]; int set; } pv[256];
 static int npv, win11, saver;       /* saver: the effective mode is another one than the one set */
 static GUID mode[2], plan = { 0x381b4222, 0, 0, { 0 } };
 static const GUID EFF = { 0x961cc777, 0x2547, 0x4f9d, { 0x81, 0x74, 0x7d, 0x86, 0x18, 0x1b, 0x8a, 0x7a } };
 
+static const DWORD own_epp = 0x36687f9e;     /* the one setting that the power modes have a value for */
+static int is_mode_guid(const GUID *s) { return s->Data1 == 0x961cc777 || s->Data1 == 0xded574b5; }
+static int deaf;                              /* the power modes take no other value */
+
 static DWORD *pws(const GUID *s, const GUID *g)
 {
+    if (is_mode_guid(s) && g->Data1 != own_epp) s = &plan;      /* not set there: the plan's */
     for (int i = 0; i < npv; i++) if (IsEqualGUID(&pv[i].s, s) && IsEqualGUID(&pv[i].g, g)) return pv[i].v;
     pv[npv].s = *s;
     pv[npv].g = *g;
-    pv[npv].v[0] = pv[npv].v[1] = g->Data1 == 0x0cc5b647 ? 10 : g->Data1 == 0x36687f9e ? 33 : g->Data1 == 0xea062031 ? 100 : 0;
+    pv[npv].v[0] = pv[npv].v[1] = g->Data1 == 0x0cc5b647 ? 10 : g->Data1 == 0x36687f9e ? is_mode_guid(s) ? 70 : 33 : g->Data1 == 0xea062031 ? 100 : 0;
     return pv[npv++].v;
 }
 static DWORD *pw(const GUID *g) { return pws(&plan, g); }
 DWORD PowerGetActiveScheme(HKEY r, GUID **g) { *g = malloc(sizeof plan); **g = plan; return 0; }
-DWORD PowerSetActiveScheme(HKEY r, const GUID *g) { return 0; }
+static int plan_sets;
+DWORD PowerSetActiveScheme(HKEY r, const GUID *g) { plan_sets++; return 0; }
 DWORD PowerReadACValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD *v) { *v = pws(s, g)[0]; return 0; }
 DWORD PowerReadDCValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD *v) { *v = pws(s, g)[1]; return 0; }
-DWORD PowerWriteACValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD v) { pws(s, g)[0] = v; return 0; }
-DWORD PowerWriteDCValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD v) { pws(s, g)[1] = v; return 0; }
+DWORD PowerWriteACValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD v) { if (!deaf || !is_mode_guid(s)) pws(s, g)[0] = v; return 0; }
+DWORD PowerWriteDCValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD v) { if (!deaf || !is_mode_guid(s)) pws(s, g)[1] = v; return 0; }
 BOOLEAN GetPwrCapabilities(SYSTEM_POWER_CAPABILITIES *c) { memset(c, 1, sizeof *c); return TRUE; }
 /* the old calls work on the source in use; this machine's ABI passes a GUID by value differently
    from x64 Windows, where both kinds get a pointer */
@@ -239,6 +260,7 @@ int smu_init(void) { return 0; }
 static int smu_new;                 /* also the fixed iGPU clock and Curve Optimizer */
 int smu_has(int s)
 {
+    if (s == S_POWER_SAVING || s == S_MAX_PERF) return smu_new;
     if (s >= S_GFX_CLK) return smu_new && s != S_VRMGFX_CUR;
     return s != S_MAX_GFXCLK && s != S_MIN_GFXCLK && s < S_POWER_SAVING;
 }
@@ -263,6 +285,19 @@ int smu_pm_get(int f, float *v)
     return 0;
 }
 static uint64_t hwcr = 0x0100, cstate = 0x404040;
+/* CPPC of 8 threads: highest 200, nominal 150 = 3300 MHz, lowest nonlinear 70, lowest 20 */
+#define REQ0 0x000014C8ull
+static uint64_t cppc[8] = { REQ0, REQ0, REQ0, REQ0, REQ0, REQ0, REQ0, REQ0 };
+static int cppc_all(int max) { for (int i = 0; i < 8; i++) if ((int)(cppc[i] & 0xFF) != max) return 0; return 1; }
+static int cppc_rd(uint32_t r, int cpu, uint64_t *v)
+{
+    if (r == 0xC00102B0) *v = 0xC8964614;
+    else if (r == 0xC00102B1) *v = 1;
+    else if (r == 0xC00102B3 && cpu < 8) *v = cppc[cpu];
+    else if (r == 0xC0010064) *v = 1ull << 63 | 8 << 8 | 132;
+    else return -1;
+    return 0;
+}
 
 /* the clock registers of a hybrid Intel chip, and its overclocking mailbox */
 #define TURBO0 0x2A2A2C2E2E303030ull    /* 4800 MHz with up to 3 cores busy, 4200 with all */
@@ -301,10 +336,14 @@ int drv_rdmsr_cpu(uint32_t r, int cpu, uint64_t *v)
 {
     if (r == 0xC0010015) *v = hwcr;
     else if (r == 0xC0010296) *v = cstate;
-    else return intel_rd(r, v);
+    else return cppc_rd(r, cpu, v) ? intel_rd(r, v) : 0;
     return 0;
 }
-int drv_wrmsr_cpu(uint32_t r, int cpu, uint64_t v) { return drv_rmw_all(r, ~0ull, v); }
+int drv_wrmsr_cpu(uint32_t r, int cpu, uint64_t v)
+{
+    if (r == 0xC00102B3 && cpu < 8) { cppc[cpu] = v; return 0; }
+    return drv_rmw_all(r, ~0ull, v);
+}
 int drv_rmw_all(uint32_t r, uint64_t m, uint64_t v)
 {
     uint64_t *p = r == 0xC0010015 ? &hwcr : r == 0xC0010296 ? &cstate : NULL;
@@ -333,9 +372,16 @@ static void test_amd(void)
     printf("AMD limits\n");
     memcpy(smu_v, smu_factory, sizeof smu_v);
     CHECK(bk_amd.init() == 0 && smu_n == 0);
-    /* the TDP takes the slow limit along and lifts the fast one, and all of them go back with it */
-    CHECK(set("cpu.tdp", 20000) == 0 && smu_v[S_STAPM_LIMIT] == 20000 && smu_v[S_SLOW_LIMIT] == 20000 && smu_v[S_FAST_LIMIT] == 30000);
-    CHECK(set("cpu.tdp", 40000) == 0 && smu_v[S_FAST_LIMIT] == 40000);
+    /* the TDP is a cap: all four limits take it, and all of them go back with it */
+    CHECK(set("cpu.tdp", 20000) == 0 && smu_v[S_STAPM_LIMIT] == 20000 && smu_v[S_SLOW_LIMIT] == 20000 && smu_v[S_FAST_LIMIT] == 20000 && smu_v[S_APU_SLOW_LIMIT] == 20000);
+    CHECK(set("cpu.tdp", 40000) == 0 && smu_v[S_FAST_LIMIT] == 40000 && smu_v[S_APU_SLOW_LIMIT] == 40000);
+    /* bursts only where the user asks for them, and never less than the TDP */
+    CHECK(set("cpu.tdp", 8000) == 0 && set("cpu.tdpboost", 25000) == 0 && smu_v[S_FAST_LIMIT] == 25000 && smu_v[S_SLOW_LIMIT] == 8000);
+    CHECK(set("cpu.tdpboost", 5000) == 0 && smu_v[S_FAST_LIMIT] == 8000);
+    reset("cpu.tdpboost");
+    CHECK(set("cpu.slow", 12000) == 0 && smu_v[S_FAST_LIMIT] == 12000 && smu_v[S_SLOW_LIMIT] == 12000 && smu_v[S_STAPM_LIMIT] == 8000);
+    reset("cpu.slow");
+    CHECK(smu_v[S_FAST_LIMIT] == 8000 && smu_v[S_SLOW_LIMIT] == 8000);
     reset("cpu.tdp");
     CHECK(smu_clean());
     /* one reset leaves the others */
@@ -421,6 +467,21 @@ static void test_amd_new(void)
     set("gpu.igpufix", 1);
     ph_gpu_clk()->refused(ph_gpu_clk());
     CHECK(!ph_gpu_clk() && !t->active && (r->flags & CF_HIDDEN));
+
+    /* boost off, the temperature limit and the firmware's profile may differ per game and on battery */
+    ph_ctl *m = ph_ctl_find("cpu.smumode");
+    int32_t v;
+    CHECK((m->flags & CF_PROFILE) && (ph_ctl_find("cpu.cpb")->flags & CF_PROFILE) && (ph_ctl_find("cpu.tctl")->flags & CF_PROFILE));
+    g_plat.on_ac = 0;
+    CHECK(m->get(m, &v) == 0 && v == 0);
+    set("cpu.smumode", 0); set("cpu.cpb", 0); set("cpu.tctl", 80);
+    /* plugged in, where all three are at Default (cfg_dc_power) */
+    g_plat.on_ac = 1;
+    smu_v[S_MAX_PERF] = 7;
+    now_ms += 60000;
+    reset("cpu.smumode"); reset("cpu.cpb"); reset("cpu.tctl");
+    CHECK(smu_v[S_MAX_PERF] == 0 && hwcr == 0x0100 && smu_v[S_TCTL_TEMP] == 100 && journal() == 0);
+    CHECK(m->get(m, &v) == 0 && v == 1);
 
     set("cpu.co", -15);
     CHECK(smu_v[S_CO_ALL] == 0xFFFF1 && uv_any());
@@ -545,6 +606,10 @@ static void firmware(int stapm, int fast, int slow)
     smu_v[S_FAST_LIMIT] = fast;
     smu_v[S_SLOW_LIMIT] = slow;
 }
+static int all_limits(int v)
+{
+    return smu_v[S_STAPM_LIMIT] == v && smu_v[S_FAST_LIMIT] == v && smu_v[S_SLOW_LIMIT] == v && smu_v[S_APU_SLOW_LIMIT] == v;
+}
 static int limits(int stapm, int fast, int slow)
 {
     return smu_v[S_STAPM_LIMIT] == stapm && smu_v[S_FAST_LIMIT] == fast && smu_v[S_SLOW_LIMIT] == slow;
@@ -562,7 +627,7 @@ static void test_amd_source(void)
     firmware(28000, 40000, 35000);
     now_ms += 60000;
     set("cpu.tdp", 20000);
-    CHECK(limits(20000, 40000, 20000));
+    CHECK(all_limits(20000));
     now_ms += 60000;
     reset("cpu.tdp");
     CHECK(limits(28000, 40000, 35000));
@@ -574,7 +639,7 @@ static void test_amd_source(void)
     set("cpu.tdp", 9000);
     firmware(28000, 40000, 35000);
     amd_secs(5);
-    CHECK(limits(9000, 40000, 9000));
+    CHECK(all_limits(9000));
     now_ms += 60000;
     reset("cpu.tdp");
     CHECK(limits(28000, 40000, 35000) && journal() == 0);
@@ -585,7 +650,7 @@ static void test_amd_source(void)
     set("cpu.tdp", 28000);
     firmware(15000, 30000, 25000);
     amd_secs(5);
-    CHECK(limits(28000, 30000, 28000));
+    CHECK(all_limits(28000));
     now_ms += 60000;
     bk_amd.shutdown();
     CHECK(limits(15000, 30000, 25000) && journal() == 0);
@@ -625,6 +690,149 @@ static void test_amd_source(void)
     bk_amd.shutdown();
 }
 
+/* ---------- values that somebody else changes, with the menu closed ---------- */
+
+static int front, on_screen;        /* a program is in front, and covers the screen */
+static DWORD input_t;
+static int plan_timer;
+static UINT w_timer;                /* the main window's timer for the watch, 0 = none */
+int ph_fg_app(DWORD *pid, wchar_t *exe, int n) { return front ? FG_APP : FG_SHELL; }
+HWND GetForegroundWindow(void) { return (HWND)2; }
+BOOL GetWindowRect(HWND h, RECT *r) { *r = (RECT){ 0, 0, 1920, on_screen ? 1080 : 700 }; return TRUE; }
+HANDLE MonitorFromWindow(HWND h, DWORD f) { return (HANDLE)3; }
+BOOL GetMonitorInfoW(HANDLE m, MONITORINFO *mi) { mi->rcMonitor = (RECT){ 0, 0, 1920, 1080 }; return TRUE; }
+DWORD GetTickCount(void) { return (DWORD)now_ms; }
+BOOL GetLastInputInfo(LASTINPUTINFO *li) { li->dwTime = input_t; return TRUE; }
+BOOL PostMessageW(HWND h, UINT m, WPARAM w, LPARAM l) { if (m == WM_TIMER && w >= TM_WATCH) ph_watch_tick((int)w - TM_WATCH); return TRUE; }
+UINT SetCoalescableTimer(HWND h, UINT id, UINT ms, void *f, DWORD tol) { if (id == TM_WATCH) w_timer = ms; return id; }
+static void watch_for(int ms) { while (w_timer && ms > 0) { now_ms += w_timer; ms -= (int)w_timer; ph_watch_tick(WT_TIMER); } }
+
+static void test_watch(void)
+{
+    printf("limits that somebody else changes\n");
+    memcpy(smu_v, smu_factory, sizeof smu_v);
+    g_main = (HWND)1;
+    g_plat.on_ac = 1;
+    watch_for(60000);
+    input_t = (DWORD)now_ms;
+    now_ms += 60000;
+    input_t = (DWORD)now_ms;
+    restart(&bk_amd);
+    CHECK(!w_timer);                             /* nothing set: nothing wakes the PC */
+    set("cpu.tdp", 9000);
+    CHECK(w_timer == 5000);
+    firmware(28000, 40000, 35000);
+    watch_for(10000);
+    CHECK(all_limits(9000));
+    /* slower on battery without a game, and when nobody is there */
+    g_plat.on_ac = 0;
+    watch_for(5000);
+    CHECK(w_timer == 30000);
+    front = on_screen = 1;
+    watch_for(30000);
+    CHECK(w_timer == 5000);
+    on_screen = 0;
+    auto_on = 1;
+    watch_for(5000);
+    CHECK(w_timer == 5000);
+    auto_on = front = 0;
+    g_plat.on_ac = 1;
+    watch_for(5000);
+    CHECK(w_timer == 5000);
+    now_ms += 200000;
+    watch_for(5000);
+    CHECK(w_timer == 30000);
+    input_t = (DWORD)now_ms;
+    /* a vendor's tool that insists: three tries, one word to the user, then peace */
+    watch_for(100000);
+    toast[0] = 0;
+    int n = smu_n;
+    for (int i = 0; i < 40; i++) { firmware(28000, 40000, 35000); input_t = (DWORD)now_ms; watch_for(5000); }
+    CHECK(toast[0] && smu_n - n <= 3 * 4 && smu_v[S_STAPM_LIMIT] == 28000);
+    /* tried again a good while later */
+    toast[0] = 0;
+    now_ms += 700000;
+    watch_for(60000);
+    CHECK(all_limits(9000) && !toast[0]);
+    reset("cpu.tdp");
+    watch_for(60000);
+    CHECK(!w_timer);
+    /* the temperature limit too */
+    now_ms += 60000;
+    set("cpu.tctl", 80);
+    CHECK(w_timer);
+    smu_v[S_TCTL_TEMP] = 95;
+    watch_for(30000);
+    CHECK(smu_v[S_TCTL_TEMP] == 80);
+    now_ms += 60000;
+    reset("cpu.tctl");
+    watch_for(60000);
+    CHECK(!w_timer && smu_v[S_TCTL_TEMP] == 95);       /* what the firmware set since is the original */
+    /* a chip without a readable table: sent again now and then */
+    table = 0;
+    restart(&bk_amd);
+    set("cpu.tdp", 8000);
+    firmware(28000, 40000, 35000);
+    watch_for(60000);
+    CHECK(limits(8000, 8000, 8000));
+    bk_amd.shutdown();
+    windows_restarts();
+    table = 1;
+}
+
+/* the TDP as a clock domain, which AutoTDP lowers where there is no GPU clock */
+static void test_tdp_clk(void)
+{
+    ph_ctl *t = ph_ctl_find("cpu.tdp");
+    printf("TDP domain\n");
+    auto_on = 1;
+    memcpy(smu_v, smu_factory, sizeof smu_v);
+    now_ms += 60000;
+    restart(&bk_amd);
+    ph_clk *d = ph_tdp_clk();
+    CHECK(d && d->min_mhz == 3000 && d->max_mhz == 15000 && d->step_mhz == 500 && d->fine_mhz == 250);
+    /* every limit of the chip, and the rows stay as they are */
+    CHECK(d->set_max(d, 9250) == 0 && all_limits(9250) && !t->active);
+    CHECK(d->set_max(d, 40000) == 0 && all_limits(15000));       /* never above the TDP in force */
+    d->set_max(d, 8000);
+    /* the firmware changes them with the power source: AutoTDP's value again, theirs is the original */
+    firmware(12000, 22000, 18000);
+    watch_for(20000);
+    CHECK(all_limits(8000) && d->max_mhz == 12000);
+    now_ms += 60000;
+    CHECK(d->reset(d) == 0 && limits(12000, 22000, 18000) && smu_v[S_APU_SLOW_LIMIT] == 24000 && journal() == 0);
+    /* the user's TDP is the most, also when it changes meanwhile; reset gives it back */
+    set("cpu.tdp", 20000); set("cpu.tdpboost", 25000);
+    CHECK(d->max_mhz == 20000);
+    d->set_max(d, 11000);
+    CHECK(all_limits(11000) && t->val == 20000);
+    CHECK(set("cpu.tdp", 10000) == 0 && d->max_mhz == 10000 && all_limits(10000));
+    d->set_max(d, 7000);
+    CHECK(d->reset(d) == 0 && limits(10000, 25000, 10000));
+    now_ms += 60000;
+    reset("cpu.tdp"); reset("cpu.tdpboost");
+    CHECK(limits(12000, 22000, 18000) && journal() == 0);
+    /* ended while AutoTDP held it: the next run puts it back */
+    d->set_max(d, 6000);
+    restart(&bk_amd);
+    CHECK(limits(12000, 22000, 18000) && smu_v[S_APU_SLOW_LIMIT] == 24000 && journal() == 0);
+    now_ms += 60000;
+    d->set_max(d, 6000);
+    bk_amd.shutdown();
+    CHECK(limits(12000, 22000, 18000) && journal() == 0);
+    /* no TDP known: nothing to lower */
+    table = 0;
+    memcpy(smu_v, smu_factory, sizeof smu_v);
+    restart(&bk_amd);
+    CHECK(!ph_tdp_clk());
+    set("cpu.tdp", 15000);
+    CHECK(ph_tdp_clk() && d->set_max(d, 6000) == 0 && all_limits(6000) && d->reset(d) == 0 && all_limits(15000));
+    auto_on = 0;
+    bk_amd.shutdown();
+    windows_restarts();
+    table = 1;
+}
+
 static const GUID EPP0 = { 0x36687f9e, 0xe3a5, 0x4dbf, { 0xb1, 0xdc, 0x15, 0xeb, 0x38, 0x1c, 0x68, 0x63 } },
                   EPP1 = { 0x36687f9e, 0xe3a5, 0x4dbf, { 0xb1, 0xdc, 0x15, 0xeb, 0x38, 0x1c, 0x68, 0x64 } },
                   MIN0 = { 0x0cc5b647, 0xc1df, 0x4637, { 0x89, 0x1a, 0xde, 0xc3, 0x5c, 0x31, 0x85, 0x83 } },
@@ -632,6 +840,9 @@ static const GUID EPP0 = { 0x36687f9e, 0xe3a5, 0x4dbf, { 0xb1, 0xdc, 0x15, 0xeb,
                   FREQ0 = { 0x75b0ae3f, 0xbce0, 0x45a7, { 0x8c, 0x89, 0xc9, 0x61, 0x1c, 0x25, 0xe1, 0x00 } },
                   FREQ1 = { 0x75b0ae3f, 0xbce0, 0x45a7, { 0x8c, 0x89, 0xc9, 0x61, 0x1c, 0x25, 0xe1, 0x01 } },
                   BOOSTM = { 0xbe337238, 0x0d82, 0x4146, { 0xa9, 0x60, 0x4f, 0x37, 0x49, 0xd4, 0x70, 0xc7 } },
+                  HIBER = { 0x9d7815a6, 0x7ee4, 0x497e, { 0x88, 0x88, 0x51, 0x5a, 0x05, 0xf0, 0x23, 0x64 } },
+                  HINT = { 0x619b7505, 0x003b, 0x4e82, { 0xb7, 0xa6, 0x4d, 0xd2, 0x9c, 0x30, 0x09, 0x71 } },
+                  INCTHR = { 0x06cadf0e, 0x64ed, 0x448a, { 0x89, 0x27, 0xce, 0x7b, 0xf9, 0x0e, 0xb3, 0x5d } },
                   THRMAX = { 0xbc5038f7, 0x23e0, 0x4960, { 0x96, 0xda, 0x33, 0xab, 0xaf, 0x59, 0x35, 0xec } };
 
 typedef struct { GUID scheme, sub, set; DWORD ac, dc; } jrec;       /* as 1.5.0 had it */
@@ -643,9 +854,9 @@ static ph_ctl cpumax = { .key = "auto.cpumax", .type = CT_SLIDER, .max = 6000, .
 /* ended with values in the power plan: the next run has the journal and what Windows holds */
 static void killed(void)
 {
-    static rval r[64];
-    static wchar_t k[32][200];
-    int u[32], n = npv;
+    static rval r[NRV];
+    static wchar_t k[NRK][200];
+    int u[NRK], n = npv;
     GUID m[2] = { mode[0], mode[1] };
     static BYTE p[sizeof pv];
     memcpy(r, rv, sizeof r); memcpy(k, rkey, sizeof k); memcpy(u, rk_used, sizeof u); memcpy(p, pv, sizeof p);
@@ -720,6 +931,166 @@ static void test_plan(void)
     CHECK(pw(&BOOSTM)[0] == 4 && pw(&BOOSTM)[1] == 0 && pw(&THRMAX)[0] == 0 && pw(&MAX0)[0] == 100 && pw(&FREQ0)[0] == 0 && journal() == 0);
 }
 
+/* the power mode's own value counts where it has one, and another plan or mode takes the rows along */
+static void test_moves(void)
+{
+    static const GUID plan_b = { 0xbbbbbbbb, 0, 0, { 0 } }, PERF = { 0xded574b5, 0x45a0, 0x4f42, { 0x87, 0x37, 0x46, 0x34, 0x5c, 0x09, 0xc2, 0x38 } };
+    const GUID plan_a = plan;
+    int32_t v;
+    ph_ctl *e = ph_ctl_find("power.epp");
+    printf("power modes and plans\n");
+    win11 = 1;
+    mode[0] = EFF; mode[1] = (GUID){ 0 };
+    restart(&bk_winpower);
+    ph_watch_plan();                                            /* Windows calls once when it is asked to */
+    pw(&EPP0)[0] = pw(&EPP0)[1] = pw(&EPP1)[0] = pw(&EPP1)[1] = 33;
+    CHECK(e->get(e, &v) == 0 && v == 70);                       /* what counts now, not what the plan has */
+    set("power.epp", 20); set("cpu.cores_e", 2);
+    CHECK(pw(&EPP0)[0] == 20 && pws(&EFF, &EPP0)[0] == 20 && pws(&EFF, &EPP1)[0] == 20 && !e->sub);
+    CHECK(pw(&MAX0)[0] == 50);
+    reset("power.epp");
+    CHECK(pw(&EPP0)[0] == 33 && pws(&EFF, &EPP0)[0] == 70 && pws(&EFF, &EPP0)[1] == 70);
+    /* AutoTDP's writes too */
+    wp_set_epp(-1, 0);
+    CHECK(pw(&EPP0)[0] == 0 && pws(&EFF, &EPP0)[0] == 0);
+    bk_winpower.shutdown();
+    CHECK(pw(&EPP0)[0] == 33 && pws(&EFF, &EPP0)[0] == 70 && pw(&MAX0)[0] == 100 && journal() == 0);
+    /* ended: the next run gives the mode its value back */
+    set("power.epp", 20);
+    killed();
+    CHECK(pws(&EFF, &EPP0)[0] == 20);
+    restart(&bk_winpower);
+    CHECK(pw(&EPP0)[0] == 33 && pws(&EFF, &EPP0)[0] == 70 && journal() == 0);
+    /* another mode is chosen in Windows */
+    set("power.epp", 20);
+    mode[0] = PERF;
+    ph_watch_plan();
+    CHECK(pws(&EFF, &EPP0)[0] == 70 && pws(&PERF, &EPP0)[0] == 20 && pw(&EPP0)[0] == 20);
+    mode[0] = (GUID){ 0 };
+    ph_watch_plan();
+    CHECK(pws(&PERF, &EPP0)[0] == 70 && pw(&EPP0)[0] == 20);
+    /* a mode that keeps its own value: the row says so */
+    deaf = 1;
+    mode[0] = EFF;
+    ph_watch_plan();
+    wp_commit();
+    CHECK(e->sub != NULL);
+    /* Windows calls after each write, too: that must not start another one */
+    int k = plan_sets;
+    ph_watch_plan();
+    wp_commit();
+    CHECK(plan_sets == k);
+    deaf = 0;
+    set("power.epp", 20);
+    CHECK(e->sub == NULL && pws(&EFF, &EPP0)[0] == 20);
+    /* another plan is active: the old one gets its values back */
+    set("power.hibernate", 7200);
+    set("cpu.cores_e", 2);
+    plan = plan_b;
+    ph_watch_plan();
+    CHECK(pws(&plan_a, &EPP0)[0] == 33 && pws(&plan_a, &MAX0)[0] == 100 && pws(&plan_a, &HIBER)[0] == 0);
+    CHECK(pws(&plan_b, &EPP0)[0] == 20 && pws(&plan_b, &MAX0)[0] == 50 && pws(&plan_b, &HIBER)[0] == 7200);
+    plan = plan_a;
+    ph_watch_plan();
+    CHECK(pws(&plan_b, &EPP0)[0] == 33 && pws(&plan_b, &HIBER)[0] == 0 && pw(&EPP0)[0] == 20 && pw(&HIBER)[1] == 7200);
+    reset("cpu.cores_e"); reset("power.hibernate"); reset("power.epp");
+    CHECK(pw(&EPP0)[0] == 33 && journal() == 0);
+    /* what AutoTDP holds is its own to put back first (plan_check, at most 2 s later) */
+    auto_on = auto_epp = 1;
+    wp_set_epp(-1, 0);
+    plan = plan_b;
+    ph_watch_plan();
+    CHECK(pws(&plan_a, &EPP0)[0] == 0 && plan_timer);
+    pws(&plan_a, &EPP0)[0] = pws(&plan_a, &EPP0)[1] = 45;       /* the user's row, as AutoTDP found it at its start */
+    now_ms += 4000;
+    ph_watch_tick(WT_PLAN);
+    CHECK(pws(&plan_a, &EPP0)[0] == 33 && !plan_timer);
+    plan = plan_a;
+    ph_watch_plan();
+    auto_on = auto_epp = 0;
+    wp_write_owned(&GUID_SUB_PROCESSOR_, &EPP0, 33, 33, e);     /* pw_restore: the row's again, which is at Default */
+    wp_write_owned(&GUID_SUB_PROCESSOR_, &EPP1, 33, 33, e);
+    wp_commit();
+    CHECK(pw(&EPP0)[0] == 33 && pws(&EFF, &EPP0)[0] == 70 && journal() == 0);
+    /* input and app starts under AutoTDP */
+    pw(&HINT)[0] = 99;
+    wp_latency_hint(1);
+    CHECK(pw(&HINT)[0] == 0);
+    wp_latency_hint(0);
+    CHECK(pw(&HINT)[0] == 99);
+    set("power.lathint_perf", 50);
+    wp_latency_hint(1);
+    CHECK(pw(&HINT)[0] == 50);
+    wp_latency_hint(0);
+    reset("power.lathint_perf");
+    CHECK(pw(&HINT)[0] == 99 && journal() == 0);
+    /* the calm set: whole, but for what has a row of its own, and gone with one press */
+    pw(&BOOSTM)[0] = pw(&BOOSTM)[1] = 2; pw(&INCTHR)[0] = 30; pw(&INCTHR)[1] = 60;
+    set("power.boost", 4);
+    set("power.calm", 1);
+    CHECK(pw(&BOOSTM)[0] == 4 && pw(&INCTHR)[0] == 90 && pw(&INCTHR)[1] == 90 && pw(&HINT)[0] == 0);
+    reset("power.boost");
+    CHECK(pw(&BOOSTM)[0] == 3);
+    wp_latency_hint(1); wp_latency_hint(0);
+    CHECK(pw(&HINT)[0] == 0);
+    set("power.calm", 0);
+    CHECK(pw(&BOOSTM)[0] == 2 && pw(&INCTHR)[0] == 30 && pw(&INCTHR)[1] == 60 && pw(&HINT)[0] == 99 && journal() == 0);
+    set("power.calm", 1);
+    reset("power.calm");
+    CHECK(pw(&BOOSTM)[0] == 2 && pw(&INCTHR)[1] == 60 && journal() == 0);
+    bk_winpower.shutdown();
+    win11 = 0;
+    mode[0] = mode[1] = (GUID){ 0 };
+}
+
+/* a sleeping PC is unplugged without Phawx ON: both values are in the plan */
+static void test_sources(void)
+{
+    ph_ctl *h = ph_ctl_find("power.hibernate");
+    printf("sleep rows for the charger and the battery\n");
+    restart(&bk_winpower);
+    pw(&HIBER)[0] = 0; pw(&HIBER)[1] = 10800;
+    CHECK((h->flags & CF_PROFILE) && h->two_src);
+    /* a value for the battery only: the charger's stays Windows' own */
+    h->dc = 1; h->dc_val = 3600;
+    wp_sources(h);
+    CHECK(pw(&HIBER)[0] == 0 && pw(&HIBER)[1] == 3600);
+    wp_commit();
+    CHECK(pw(&HIBER)[1] == 3600);
+    set("power.hibernate", 7200);
+    CHECK(pw(&HIBER)[0] == 7200 && pw(&HIBER)[1] == 3600);
+    reset("power.hibernate");
+    wp_sources(h);
+    CHECK(pw(&HIBER)[0] == 0 && pw(&HIBER)[1] == 3600);
+    /* from the settings file, or a game's profile: the tick after ph_apply_all */
+    h->dc_val = 1800;
+    bk_winpower.tick();
+    CHECK(pw(&HIBER)[0] == 0 && pw(&HIBER)[1] == 1800);
+    h->dc = 0;
+    bk_winpower.tick();
+    CHECK(pw(&HIBER)[0] == 0 && pw(&HIBER)[1] == 10800 && journal() == 0);
+    /* the SSD's deeper sleep and its power limit, and the sleep after a wake-up that nobody made */
+    static const struct { const char *key; GUID g; int v; } r[] = {
+        { "power.nvmeidle2", { 0xd3d55efd, 0xc1ff, 0x424e, { 0x9d, 0xc3, 0x44, 0x1b, 0xe7, 0x83, 0x30, 0x10 } }, 500 },
+        { "power.nvmelat2", { 0xdbc9e238, 0x6de9, 0x49e3, { 0x92, 0xcd, 0x8c, 0x2b, 0x49, 0x46, 0xb4, 0x72 } }, 200 },
+        { "power.diskmax", { 0x51dea550, 0xbb38, 0x4bc4, { 0x99, 0x1b, 0xea, 0xcf, 0x37, 0xbe, 0x5e, 0xc8 } }, 50 },
+        { "power.unattend", { 0x7bc4a2f9, 0xd8fc, 0x4469, { 0xb0, 0x7b, 0x33, 0xeb, 0x78, 0x5a, 0xac, 0xa0 } }, 60 },
+        { "power.devidle", { 0x4faab71a, 0x92e5, 0x4726, { 0xb5, 0x31, 0x22, 0x45, 0x59, 0x67, 0x2d, 0x19 } }, 1 },
+    };
+    for (int i = 0; i < PH_ARRAY(r); i++) {
+        DWORD was = pw(&r[i].g)[1];
+        CHECK(set(r[i].key, r[i].v) == 0 && (int)pw(&r[i].g)[0] == r[i].v && (int)pw(&r[i].g)[1] == r[i].v);
+        reset(r[i].key);
+        CHECK(pw(&r[i].g)[1] == was && journal() == 0);
+    }
+    /* one value for both, as before */
+    set("power.hibernate", 7200);
+    CHECK(pw(&HIBER)[0] == 7200 && pw(&HIBER)[1] == 7200);
+    reset("power.hibernate");
+    CHECK(pw(&HIBER)[0] == 0 && pw(&HIBER)[1] == 10800 && journal() == 0);
+    bk_winpower.shutdown();
+}
+
 static void ac(int on) { g_plat.on_ac = on; ph_ctl *c = ph_ctl_find("power.mode"); if (c->active) c->set(c, c->val); wp_commit(); }
 
 static void test_mode(void)
@@ -767,6 +1138,7 @@ static void test_mode(void)
     bk_winpower.shutdown();
 }
 
+#define VKM L"SOFTWARE\\Microsoft\\Input\\Settings\\ControllerProcessor\\ControllerToVKMapping"
 #define GB L"Software\\Microsoft\\GameBar"
 #define MM L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management"
 #define GFX L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers"
@@ -778,6 +1150,19 @@ static void test_tweaks(void)
     g_plat.nlogical = 16;
     reg_set_dword(HKEY_LOCAL_MACHINE, GFX, L"HwSchMode", 1);
     CHECK(bk_tweaks.init() == 0);
+    /* Microsoft says nothing about AMD there; what an earlier version did can still be undone */
+    g_plat.vendor = VENDOR_AMD;
+    CHECK(!ph_ctl_find("sys.nosmt"));
+    reg_set_dword(HKEY_LOCAL_MACHINE, MM, L"FeatureSettingsOverride", 8264);
+    restart(&bk_tweaks);
+    CHECK(ph_ctl_find("sys.nosmt"));
+    reg_del_value(HKEY_LOCAL_MACHINE, MM, L"FeatureSettingsOverride");
+    g_plat.vendor = VENDOR_INTEL;
+    restart(&bk_tweaks);
+    ph_ctl *p = ph_ctl_find("sys.padkeys");
+    CHECK(p && set("sys.padkeys", 0) == 0 && dw(HKEY_LOCAL_MACHINE, VKM, L"Enabled") == 0);
+    reset("sys.padkeys");
+    CHECK(dw(HKEY_LOCAL_MACHINE, VKM, L"Enabled") == -1 && journal() == 0);
     ph_ctl *g = ph_ctl_find("sys.gamemode"), *h = ph_ctl_find("sys.hags");
     /* a value that was not there is removed again */
     CHECK(set("sys.gamemode", 0) == 0 && dw(HKEY_CURRENT_USER, GB, L"AutoGameModeEnabled") == 0);
@@ -808,6 +1193,7 @@ static void test_tweaks(void)
     CHECK(dw(HKEY_CURRENT_USER, GB, L"AutoGameModeEnabled") == 1 && journal() == 0);
     /* SMT: off means as it was, also where somebody has chosen the protections */
     ph_ctl *t = ph_ctl_find("sys.nosmt");
+    CHECK(t && t->desc && wcsstr(t->desc, L"protection"));      /* the question says what comes with it */
     CHECK(t && set("sys.nosmt", 1) == 0 && dw(HKEY_LOCAL_MACHINE, MM, L"FeatureSettingsOverride") == 8264 && dw(HKEY_LOCAL_MACHINE, MM, L"FeatureSettingsOverrideMask") == 3);
     restart(&bk_tweaks);
     CHECK(t->active && t->val == 1);
@@ -822,8 +1208,8 @@ static void test_tweaks(void)
 /* ---------- fans ---------- */
 
 static int f_duty = -1, f_fail, f_temp = 50, timer;     /* f_duty -1 = the firmware has it */
-UINT SetTimer(HWND h, UINT id, UINT ms, void *f) { timer = 1; return id; }
-BOOL KillTimer(HWND h, UINT id) { timer = 0; return TRUE; }
+UINT SetTimer(HWND h, UINT id, UINT ms, void *f) { if (id == TM_WATCH + WT_PLAN) plan_timer = 1; else timer = 1; return id; }
+BOOL KillTimer(HWND h, UINT id) { if (id == TM_WATCH) w_timer = 0; else if (id == TM_WATCH + WT_PLAN) plan_timer = 0; else timer = 0; return TRUE; }
 static int t_duty(ph_fan *f, int pct) { if (f_fail) return -1; f_duty = pct; return 0; }
 static int t_auto(ph_fan *f) { if (f_fail) return -1; f_duty = -1; return 0; }
 static int t_temp(int *c) { *c = f_temp; return f_temp ? 0 : -1; }
@@ -871,17 +1257,52 @@ static void test_fans(void)
     CHECK(f_duty == -1 && !timer);
 }
 
+/* the CPU's limit in the CPPC register, which Windows writes anew with its power settings */
+static void test_cppc(void)
+{
+    printf("AMD CPU clock limit\n");
+    g_plat.vendor = VENDOR_AMD;
+    g_plat.cppc = 1;
+    restart(&bk_amd);
+    ph_clk *c = ph_cpu_clk();
+    watch_for(60000);
+    CHECK(c && c->max_mhz == 4400 && !w_timer);
+    CHECK(c->set_max(c, 2200) == 0 && cppc_all(100) && w_timer);
+    for (int i = 0; i < 8; i++) cppc[i] = REQ0;
+    /* a commit of the power plan says so */
+    set("power.boost", 1);
+    wp_commit();
+    CHECK(w_timer == 400);
+    watch_for(400);
+    CHECK(cppc_all(100) && w_timer >= 5000);
+    cppc[0] = REQ0;                              /* and whenever else */
+    watch_for(5000);
+    CHECK(cppc_all(100));
+    reset("power.boost");
+    CHECK(c->reset(c) == 0 && cppc[3] == REQ0 && journal() == 0);
+    watch_for(60000);
+    CHECK(!w_timer && cppc[0] == REQ0);
+    c->set_max(c, 1000);
+    bk_amd.shutdown();
+    CHECK(cppc[5] == REQ0);
+}
+
 int main(void)
 {
     bk_drv = bk_intel = bk_nvidia = bk_amdgpu = bk_intelgpu = bk_display = bk_devices = bk_hwinfo = bk_plugins = bk_wake = none;
     test_fans();
     test_amd();
     test_amd_source();
+    test_watch();
+    test_tdp_clk();
     test_amd_new();
     test_intel();
     test_plan();
     test_mode();
+    test_moves();
+    test_sources();
     test_tweaks();
+    test_cppc();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }
