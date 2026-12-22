@@ -44,7 +44,7 @@ enum {
     CF_AUTOTDP   = 1 << 7,  /* locked while AutoTDP owns it */
     CF_PROFILE   = 1 << 8,  /* saved per game profile */
     CF_SIGNED    = 1 << 9,  /* display with explicit sign */
-    CF_FLICKER   = 1 << 10, /* screen may flicker when changed */
+    CF_FLICKER   = 1 << 10, /* a screen mode: goes back unless "Keep this mode?" is answered */
     CF_NOPIN     = 1 << 11, /* cannot be pinned to the Quick page */
     CF_CONFIRM   = 1 << 12, /* asks first (message in desc) without being shown as dangerous */
     CF_SECTION   = 1 << 13, /* CT_HEADER: a page section; the plain headers under it are its parts */
@@ -83,8 +83,15 @@ struct ph_ctl {
        other power source's waits here */
     uint8_t            dc;        /* has a value of its own on battery */
     uint8_t            ac_active; /* while the battery value is in force: the plugged-in one */
+    uint8_t            failed : 1;    /* the hardware refused val when it was applied again */
+    /* a CT_CHOICE whose list depends on the monitor: saved by its text, as key@cfg_monitor */
+    uint8_t            by_text : 1;
+    uint8_t            old_index : 1; /* ... and a list position saved by 1.5 still means the same */
+    uint8_t            held : 1;      /* ... and the file has a choice that is not offered now */
+    uint8_t            zero_top : 2;  /* a clock limit (1 CPU, 2 GPU): 0 is "No limit", past the highest value */
     int32_t            ac_val;
     int32_t            dc_val;    /* while plugged in: the battery value */
+    int32_t            ask;       /* values above this ask once (cfg_ask); 0 = never */
 };
 
 /* ---------- clock domains used by AutoTDP ---------- */
@@ -161,6 +168,7 @@ typedef struct ph_drv {
 enum { DRV_MISSING, DRV_STOPPED, DRV_NOMODULES, DRV_OK };
 int  drv_open(void);
 int  drv_ok(void);
+int  drv_came_back(void);              /* there now, not at start: a restart would use it */
 int  drv_state(void);                 /* DRV_OK, or why drv_ok() is false */
 const char *drv_name(void);
 const char *drv_version(void);        /* "2.0", "" if unknown */
@@ -225,6 +233,12 @@ void wp_cfg_loaded(void);                      /* after cfg_load: carry over set
 
 /* ---------- display (sys/display.c) ---------- */
 int  display_refresh(void);                    /* current refresh of the foreground monitor */
+int  display_changed(void);                    /* WM_DISPLAYCHANGE: another primary monitor, or another list of modes */
+void display_use(const wchar_t *exe);          /* ... then put it in force, with the choices saved for it */
+
+/* ---------- the program in front (foreground.c) ---------- */
+enum { FG_NONE, FG_SHELL, FG_APP };            /* Phawx ON or nothing; the desktop, taskbar or File Explorer; a program */
+int  ph_fg_app(DWORD *pid, wchar_t *exe, int n);   /* exe and pid of an FG_APP */
 
 /* ---------- FPS (fps.c) ---------- */
 typedef struct ph_fps {
@@ -307,6 +321,7 @@ int  slog_text(char *b, int n, const ph_slog_row *r, const char *clock, unsigned
 void slog_name(wchar_t *b, int n, int y, int mo, int d, int h, int mi, int s, const wchar_t *exe);
 
 /* ---------- config (config.c) ---------- */
+extern char cfg_monitor[17];                /* maker and model of the primary monitor, for by_text rows */
 void cfg_load(void);
 void cfg_save(void);
 int  cfg_get_int(const char *sec, const char *key, int def);
@@ -316,7 +331,16 @@ int  cfg_set_str(const char *sec, const char *key, const char *v);   /* NULL del
 void cfg_clear(const char *sec);                                    /* delete a whole section */
 const wchar_t *cfg_file(void);
 void cfg_load_profile(const wchar_t *exe);  /* NULL = global */
+void cfg_load_row(ph_ctl *c, const wchar_t *exe);   /* one row again, after cfg_monitor or its choices changed */
 void cfg_save_profile(const wchar_t *exe);
+void cfg_save_all(const wchar_t *exe);      /* everything, while exe's profile (or none) is in force */
+void cfg_save_fresh(void);                  /* after "Revert everything": forget other monitors' choices too */
+typedef struct ph_kept ph_kept;
+ph_kept *cfg_keep(ph_kept *k);              /* remember the per-game rows ... */
+void cfg_save_kept(ph_kept *k);             /* ... and save the global set with them */
+int32_t ph_ask_above(int32_t start, int32_t rated);  /* mW: where a limit starts to ask, clear of the start value */
+int  cfg_ask(ph_ctl *c, int32_t v);         /* v needs a yes first */
+void cfg_ask_yes(ph_ctl *c);                /* it was given: this row never asks again */
 int  cfg_has_profile(const wchar_t *exe);
 void cfg_del_profile(const wchar_t *exe);  /* with its battery values */
 int  cfg_any_profile(void);                 /* any [game:*] section saved */
@@ -334,8 +358,8 @@ void cfg_dc_use(int dc);                           /* put one set in force, hard
 void cfg_dc_power(int dc);                         /* the power source changed: swap, reset what went to Default */
 
 /* ---------- input (input.c) ---------- */
-/* IN_RESET resets at once (Delete key); the pad's X and keyboard R reset only when
-   held, reported through ui_hold. IN_PIN is the pad's Y. */
+/* the pad's X and keyboard R reset only when held, reported through ui_hold. IN_PIN is
+   the pad's Y. IN_AUX and IN_RESET are not used. */
 enum {
     IN_UP, IN_DOWN, IN_LEFT, IN_RIGHT, IN_OK, IN_BACK, IN_TAB_PREV, IN_TAB_NEXT,
     IN_TOGGLE_MENU, IN_AUX, IN_RESET, IN_PIN, IN_NAV_COUNT
@@ -348,6 +372,7 @@ void input_menu_open(int open);         /* raise poll rate while visible */
 void input_shutdown(void);
 void input_capture_combo(void);         /* next held combo becomes the menu combo */
 int  input_capturing(void);
+int  input_has_pad(void);
 void input_on_rawinput(HWND h, LPARAM lp);
 void input_on_timer(void);
 void input_on_devchange(void);
@@ -367,6 +392,8 @@ void ui_hold(int src, int down);        /* HOLD_* source pressed / released */
 void ui_refresh(void);
 HWND ui_hwnd(void);
 void ui_toast(const wchar_t *msg);
+int  ui_mode_trial(void);               /* "Keep this mode?" is open: nothing about it may be saved */
+void ui_mode_revert(void);              /* ... answer it with no */
 
 /* ---------- pins on the Quick page (pins.c) ---------- */
 void pins_load(void);
@@ -379,6 +406,7 @@ int  ph_ctl_pinnable(const ph_ctl *c);
 /* ---------- plugins (plugins.c) ---------- */
 extern ph_backend bk_plugins;
 int  plugins_restart_pending(void);
+void plugins_page_opened(void);              /* look again for a driver that was missing at start */
 void plugins_started(void);                  /* the first ph_apply_all after loading has returned */
 void plugins_update(void *plugin, void *control);  /* WM_PH_UPDATE: host->update from another thread */
 void plugins_crash_note(EXCEPTION_POINTERS *ep);   /* crash filter, on the faulting thread: which plugin faulted */
@@ -393,7 +421,10 @@ void plugins_crash_note(EXCEPTION_POINTERS *ep);   /* crash filter, on the fault
 #define WM_PH_UPDATE   (WM_APP + 7)     /* wParam plugin, lParam its phx_control */
 extern HWND g_main;
 extern HINSTANCE g_inst;
+enum { TOGGLE_ANY, TOGGLE_PAD };        /* wParam of WM_PH_TOGGLE: a gamepad asked for it */
 void app_tray_update(void);
+int  app_menu_key(void);                /* Ctrl+Alt+P is ours */
+const wchar_t *app_profile(void);       /* the game whose profile is in force, "" = global */
 void app_quit(void);
 int  app_restart(void);                 /* relaunch; the new instance waits for this one to exit */
 int  app_autostart_get(void);

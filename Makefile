@@ -76,7 +76,8 @@ sim: $(SIM)
 	$(if $(filter Windows_NT,$(OS)),,WINEDEBUG=-all wine )$(SIM)
 
 # logic that does not need Windows, built and run with the host compiler:
-# tests/logic_test.c (config, registry, session log) against tests/native/windows.h,
+# tests/logic_test.c (config, registry, session log) and tests/settings_test.c (phawx.ini)
+# against tests/native/windows.h,
 # and tests/hidpad_test.c (HID gamepad report parsing)
 HOSTCC ?= gcc
 TEST = build/logic_test
@@ -85,13 +86,20 @@ $(TEST): tests/logic_test.c tests/native/windows.h src/config.c src/registry.c s
 	$(HOSTCC) -O1 -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
 		-Itests/native -Isrc -o $@ $<
 
+SETTEST = build/test/settings_test
+$(SETTEST): tests/settings_test.c tests/logic_test.c tests/native/windows.h src/config.c src/registry.c src/sessionlog.c $(wildcard src/*.h)
+	@mkdir -p build/test
+	$(HOSTCC) -O1 -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-unused-function \
+		-Itests/native -Isrc -o $@ $<
+
 HIDTEST = build/test/hidpad_test
 $(HIDTEST): tests/hidpad_test.c src/hidpad.h
 	@mkdir -p build/test
 	$(HOSTCC) -O2 -std=c11 -Wall -Wextra -o $@ $<
 
-test: $(TEST) $(HIDTEST)
+test: $(TEST) $(SETTEST) $(HIDTEST)
 	$(TEST)
+	$(SETTEST)
 	$(HIDTEST)
 
 # the built exe under wine on made-up hardware (tests/exe/README.md)
