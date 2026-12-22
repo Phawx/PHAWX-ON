@@ -51,9 +51,12 @@ DG(OV_BEST_PERF,     0xded574b5, 0x45a0, 0x4f42, 0x87, 0x37, 0x46, 0x34, 0x5c, 0
 typedef DWORD (WINAPI *pfn_set_ov)(const GUID *);     /* the old one takes a GUID by value: the same call on x64 */
 typedef DWORD (WINAPI *pfn_get_ov)(GUID *);
 
+/* A value of a power plan that was changed. The journal has `now` only for what a row wrote:
+   what AutoTDP writes changes all the time and is put back without a look at it. */
+#define ANY 0xFFFFFFFFu
+typedef struct { GUID scheme, sub, set; DWORD ac, dc, now_ac, now_dc; } jrec;
 typedef struct {
-    GUID scheme, sub, set;
-    DWORD ac, dc;
+    jrec r;
     ph_ctl *owner;
     uint8_t mod;
 } wtouch;
@@ -69,17 +72,17 @@ static uint64_t last_commit;
 #define JVAL L"PowerRestore"
 #define JOV  L"OverlayRestore"
 
-typedef struct { GUID scheme, sub, set; DWORD ac, dc; } jrec;
 static int jdirty;
 
 /* The power mode. Windows keeps one for each power source. Windows 11 has a call for each
    ([0] plugged in, [1] on battery); the undocumented older ones are taken to change only the
    source in use, so the other one's original waits until that source is back, if need be in
-   the next run. */
+   the next run. If Windows does not hold what was written there any more then, the user chose
+   another one since, and that stays. */
 static pfn_set_ov p_set_ov, p_set_src[2];
-static pfn_get_ov p_get_ov, p_get_src[2];
+static pfn_get_ov p_get_ov, p_get_set, p_get_src[2];
 static int ov_resolved;
-static struct { GUID orig[2]; DWORD mod; } ov;      /* mod: a bit for each source that was changed */
+static struct { GUID orig[2], now[2]; DWORD mod; } ov;  /* mod: a bit for each source that was changed */
 static ph_ctl *ov_ctl;
 
 static BOOL CALLBACK lock_init(PINIT_ONCE o, PVOID p, PVOID *ctx)
@@ -121,15 +124,7 @@ static void journal_sync(void)
     jdirty = 0;
     jrec r[MAX_TOUCH];
     int n = 0;
-    for (int i = 0; i < ntt; i++) {
-        if (!tt[i].mod) continue;
-        r[n].scheme = tt[i].scheme;
-        r[n].sub = tt[i].sub;
-        r[n].set = tt[i].set;
-        r[n].ac = tt[i].ac;
-        r[n].dc = tt[i].dc;
-        n++;
-    }
+    for (int i = 0; i < ntt; i++) if (tt[i].mod) r[n++] = tt[i].r;
     jr_put(JR_ANY, JVAL, r, (DWORD)(n * sizeof r[0]));
     jr_put(JR_ANY, JOV, &ov, ov.mod ? sizeof ov : 0);
 }
@@ -137,7 +132,7 @@ static void journal_sync(void)
 static wtouch *find_touch(const GUID *sch, const GUID *sub, const GUID *set)
 {
     for (int i = 0; i < ntt; i++)
-        if (IsEqualGUID(&tt[i].scheme, sch) && IsEqualGUID(&tt[i].sub, sub) && IsEqualGUID(&tt[i].set, set))
+        if (IsEqualGUID(&tt[i].r.scheme, sch) && IsEqualGUID(&tt[i].r.sub, sub) && IsEqualGUID(&tt[i].r.set, set))
             return &tt[i];
     return NULL;
 }
@@ -179,18 +174,19 @@ static int write_ex(const GUID *sub, const GUID *set, DWORD ac, DWORD dc, ph_ctl
     if (!t) {
         if (ntt >= MAX_TOUCH) goto out;
         t = &tt[ntt++];
-        t->scheme = sch;
-        t->sub = *sub;
-        t->set = *set;
+        t->r = (jrec){ .scheme = sch, .sub = *sub, .set = *set };
         t->mod = 0;
     }
     if (!t->mod) {
-        t->ac = cac;
-        t->dc = cdc;
+        t->r.ac = cac;
+        t->r.dc = cdc;
     }
     if (cac != ac || cdc != dc) {
-        if (!t->mod) {
+        DWORD nac = owner ? ac : ANY, ndc = owner ? dc : ANY;
+        if (!t->mod || t->r.now_ac != nac || t->r.now_dc != ndc) {
             t->mod = 1;
+            t->r.now_ac = nac;
+            t->r.now_dc = ndc;
             jdirty = 1;
             journal_sync();
         }
@@ -208,11 +204,11 @@ out:
 static void restore_touch(wtouch *t, const GUID *act)
 {
     if (!t->mod) return;
-    write_pair(&t->scheme, &t->sub, &t->set, t->ac, t->dc);
+    write_pair(&t->r.scheme, &t->r.sub, &t->r.set, t->r.ac, t->r.dc);
     t->mod = 0;
     t->owner = NULL;
     jdirty = 1;
-    if (act && IsEqualGUID(&t->scheme, act)) pending = 1;
+    if (act && IsEqualGUID(&t->r.scheme, act)) pending = 1;
 }
 
 static void resolve_ov(void)
@@ -224,7 +220,8 @@ static void resolve_ov(void)
     if (!m) return;
     p_set_ov = (pfn_set_ov)(void *)GetProcAddress(m, "PowerSetActiveOverlayScheme");
     p_get_ov = (pfn_get_ov)(void *)GetProcAddress(m, "PowerGetEffectiveOverlayScheme");
-    if (!p_get_ov) p_get_ov = (pfn_get_ov)(void *)GetProcAddress(m, "PowerGetActualOverlayScheme");
+    p_get_set = (pfn_get_ov)(void *)GetProcAddress(m, "PowerGetActualOverlayScheme");
+    if (!p_get_ov) p_get_ov = p_get_set;
     p_set_src[0] = (pfn_set_ov)(void *)GetProcAddress(m, "PowerSetUserConfiguredACPowerMode");
     p_set_src[1] = (pfn_set_ov)(void *)GetProcAddress(m, "PowerSetUserConfiguredDCPowerMode");
     p_get_src[0] = (pfn_get_ov)(void *)GetProcAddress(m, "PowerGetUserConfiguredACPowerMode");
@@ -241,6 +238,15 @@ static int ov_get(int src, GUID *g)
 {
     if (p_get_src[src] && p_get_src[src](g) == ERROR_SUCCESS) return 0;
     return src == !platform_on_ac() && p_get_ov && p_get_ov(g) == ERROR_SUCCESS ? 0 : -1;
+}
+
+/* The user's own choice since. The effective mode can be another one than was set (battery
+   saver), so both ways to read it have to say so. */
+static int ov_theirs(int src)
+{
+    GUID g;
+    if (ov_get(src, &g) || IsEqualGUID(&g, &ov.now[src])) return 0;
+    return !p_get_set || p_get_set(&g) != ERROR_SUCCESS || !IsEqualGUID(&g, &ov.now[src]);
 }
 
 /* every original that can be put back now */
@@ -351,12 +357,21 @@ enum { A_HYB = 1, A_EPP = 2, A_OV = 4, A_FLAT = 8 };   /* A_FLAT: only on CPUs w
 
 static void reapply_shared(const ph_ctl *c);
 
+/* the EPP of all cores leaves out a kind of core whose own row is set */
+static int own_epp(int cls)
+{
+    const ph_ctl *k = ph_ctl_find(cls ? "cpu.epp_p" : "cpu.epp_e");
+    return k && k->active && !(k->flags & CF_HIDDEN);
+}
+
 static int gen_set(ph_ctl *c, int32_t v)
 {
-    const wpm *m = c->ctx;
+    const GUID *const *g = c->ctx;
     DWORD d = (DWORD)(v < 0 ? 0 : v);
-    if (write_ex(SUBP, m->g0, d, d, c)) return -1;
-    if (m->g1) write_ex(SUBP, m->g1, d, d, c);
+    for (int i = 0; i < 2; i++) {
+        if (!g[i] || (c->ctx == &M_EPP && own_epp(i))) continue;
+        if (write_ex(SUBP, g[i], d, d, c) && !i) return -1;
+    }
     return 0;
 }
 
@@ -417,12 +432,16 @@ static int mode_set(ph_ctl *c, int32_t v)
     DWORD bit = 1u << src;
     if (v < 0 || v >= PH_ARRAY(ov_list)) return -1;
     LK();
-    if (!(ov.mod & bit) && ov_get(src, &ov.orig[src]) == 0) {
-        ov.mod |= bit;
-        jdirty = 1;
-        journal_sync();
+    int had = (ov.mod & bit) != 0;
+    if (!had && ov_get(src, &ov.orig[src]) == 0) ov.mod |= bit;
+    if (ov.mod & bit) {
+        if (!had || !IsEqualGUID(&ov.now[src], ov_list[v])) {
+            ov.now[src] = *ov_list[v];
+            jdirty = 1;
+            journal_sync();
+        }
+        r = ov_set(src, ov_list[v]);
     }
-    if (ov.mod & bit) r = ov_set(src, ov_list[v]);
     UL();
     return r;
 }
@@ -541,6 +560,8 @@ static ph_ctl ctls[] = {
     SL("power.perfcheck", L"Perf check interval", PG_SYSTEM, 27, ADV, 5, 100, 5, 30, NULL, fmt_ms, M_PCHK, 0),
 };
 
+static ph_clk winclk;
+
 static void reapply_shared(const ph_ctl *c)
 {
     const GUID *hit[8], *const *g = c->ctx;     /* wpm and wcores both start with two settings */
@@ -548,6 +569,12 @@ static void reapply_shared(const ph_ctl *c)
     if (!g) return;
     hit[n++] = g[0];
     hit[n++] = g[1];
+    /* the CPU max clock may work through both frequency caps; it comes before their own rows */
+    ph_ctl *x = g[0] == &G_FREQMAX || g[0] == &G_FREQMAX1 ? ph_ctl_find("auto.cpumax") : NULL;
+    if (x && x->active && x->val > 0 && ph_cpu_clk() == &winclk && !autotdp_owns(x) && !x->set(x, x->val)) {
+        hit[n++] = &G_FREQMAX;
+        hit[n++] = &G_FREQMAX1;
+    }
     /* in the order ph_apply_all has them: a row that is set again can cover a later one */
     for (int i = 0; i < PH_ARRAY(ctls); i++) {
         ph_ctl *k = &ctls[i];
@@ -586,18 +613,18 @@ static int clk_set_max(ph_clk *d, int mhz)
     return wp_set_freq_cap(-1, mhz);
 }
 
+/* in every plan that was active meanwhile; what a row of its own set there stays */
 static void restore_setting(const GUID *set)
 {
-    GUID sch;
+    GUID act;
     LK();
-    if (active_scheme(&sch) == 0) {
-        wtouch *t = find_touch(&sch, SUBP, set);
-        if (t && t->mod) {
-            restore_touch(t, &sch);
-            journal_sync();
-            arm_commit();
-        }
+    int has = active_scheme(&act) == 0;
+    for (int i = 0; i < ntt; i++) {
+        wtouch *t = &tt[i];
+        if (IsEqualGUID(&t->r.set, set) && !(t->owner && t->owner->active)) restore_touch(t, has ? &act : NULL);
     }
+    journal_sync();
+    if (pending) arm_commit();
     UL();
 }
 
@@ -608,8 +635,8 @@ static int clk_reset(ph_clk *d)
         ph_ctl *c = &ctls[i];
         const wpm *m = c->ctx;
         if (m != &M_FREQ0 && m != &M_FREQ1) continue;
+        restore_setting(m->g0);
         if (c->active && !(c->flags & CF_HIDDEN)) gen_set(c, c->val);
-        else restore_setting(m->g0);
     }
     return 0;
 }
@@ -668,14 +695,20 @@ static int known(const jrec *r)
 static int take_over(jrec *r)
 {
     static const wchar_t *const old = L"Software\\PhawxON";
-    DWORD sz = MAX_TOUCH * sizeof *r, g = sizeof ov.orig[0], n = 0;
+    BYTE b[MAX_TOUCH * offsetof(jrec, now_ac)];         /* it had no `now` */
+    DWORD sz = sizeof b, g = sizeof ov.orig[0], n = 0;
     if (cfg_get_int("global", "app.hklm", 0)) return 0;
     cfg_set_int("global", "app.hklm", 1);
-    if (RegGetValueW(HKEY_CURRENT_USER, old, JVAL, RRF_RT_REG_BINARY, NULL, r, &sz) == ERROR_SUCCESS)
-        for (DWORD i = 0; i < sz / sizeof *r; i++) if (known(&r[i])) r[n++] = r[i];
+    if (RegGetValueW(HKEY_CURRENT_USER, old, JVAL, RRF_RT_REG_BINARY, NULL, b, &sz) == ERROR_SUCCESS)
+        for (DWORD i = 0; i < sz / offsetof(jrec, now_ac); i++) {
+            memcpy(&r[n], b + i * offsetof(jrec, now_ac), offsetof(jrec, now_ac));
+            r[n].now_ac = r[n].now_dc = ANY;
+            if (known(&r[n])) n++;
+        }
     if (RegGetValueW(HKEY_CURRENT_USER, old, JOV, RRF_RT_REG_BINARY, NULL, &ov.orig[!g_plat.on_ac], &g) == ERROR_SUCCESS)
         for (int i = 0; i < PH_ARRAY(ov_list); i++)
-            if (IsEqualGUID(&ov.orig[!g_plat.on_ac], ov_list[i])) ov.mod = 1u << !g_plat.on_ac;
+            if (IsEqualGUID(&ov.orig[!g_plat.on_ac], ov_list[i]) && !ov_get(!g_plat.on_ac, &ov.now[!g_plat.on_ac]))
+                ov.mod = 1u << !g_plat.on_ac;
     reg_del_value(HKEY_CURRENT_USER, old, JVAL);
     reg_del_value(HKEY_CURRENT_USER, old, JOV);
     RegDeleteKeyW(HKEY_CURRENT_USER, old);      /* nothing else was ever in it */
@@ -691,10 +724,15 @@ static void journal_recover(void)
     if (jr_get(JR_ANY, JOV, &ov, sizeof ov) != sizeof ov) ov.mod = 0;
     if (!n && !ov.mod) n = take_over(r);
     for (int i = 0; i < n; i++) {
-        write_pair(&r[i].scheme, &r[i].sub, &r[i].set, r[i].ac, r[i].dc);
+        DWORD ac, dc;
+        /* a value that somebody else has changed since is theirs */
+        if (read_pair(&r[i].scheme, &r[i].sub, &r[i].set, &ac, &dc)) continue;
+        write_pair(&r[i].scheme, &r[i].sub, &r[i].set, r[i].now_ac == ANY || ac == r[i].now_ac ? r[i].ac : ac,
+                   r[i].now_dc == ANY || dc == r[i].now_dc ? r[i].dc : dc);
         if (has && IsEqualGUID(&r[i].scheme, &act)) hit = 1;
     }
     if (n) ph_log("winpower: restored %d settings left by an unclean exit", n);
+    for (int i = 0; i < 2; i++) if (ov_theirs(i)) ov.mod &= ~(1u << i);
     ov_back();
     if (hit) PowerSetActiveScheme(NULL, &act);
     jdirty = 1;

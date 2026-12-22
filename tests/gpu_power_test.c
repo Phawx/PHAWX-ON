@@ -6,7 +6,7 @@
 
 #include "phawx.h"
 
-extern int test_busy_mw;                /* what the card draws */
+extern int test_busy_mw, test_load;     /* what the card draws; its load in %, -1 = not told */
 
 #if PART
 static HMODULE t_load(const wchar_t *n, HANDLE f, DWORD fl);
@@ -76,6 +76,7 @@ static int a_log(ADL_CONTEXT_HANDLE h, int i, ADLPMLogDataOutput *o)
 {
     (void)h; (void)i;
     o->sensors[ADL_PMLOG_BOARD_POWER] = (ADLSingleSensorData){ 1, test_busy_mw / 1000 };
+    o->sensors[ADL_PMLOG_INFO_ACTIVITY_GFX] = (ADLSingleSensorData){ test_load >= 0, test_load };
     return ADL_OK;
 }
 static HMODULE t_load(const wchar_t *n, HANDLE f, DWORD fl) { (void)f; (void)fl; return wcsstr(n, L"atiadlxx") ? (HMODULE)1 : NULL; }
@@ -94,7 +95,7 @@ static FARPROC t_sym(HMODULE m, const char *n)
 #include <stdlib.h>
 
 ph_platform g_plat;
-int test_busy_mw;
+int test_busy_mw, test_load = -1;
 static uint64_t now = 1000000;
 uint64_t ph_ms(void) { return now; }
 void ph_log(const char *f, ...) { (void)f; }
@@ -139,12 +140,20 @@ static int check(const char *name, ph_backend *b)
     ph_power p;
     test_busy_mw = 5000;
     if (b->probe()) b->init();
-    for (int w = 40000; w >= 25000; w -= 15000) {
-        test_busy_mw = w;
+    static const int draw[] = { 40000, 25000, 0 };      /* 0: asleep, while the game runs on the integrated graphics */
+    for (int k = 0; k < 3; k++) {
+        int w = test_busy_mw = draw[k];
         /* the energy counter needs two readings at the new draw */
         for (int i = 0; i < 3; i++) { now += 250; ph_power_read(&p); }
         printf("  %s: the card draws %d.0 W: GPU %d, CPU + GPU %d mW\n", name, w / 1000, p.gpu_mw, p.parts_mw);
         if (abs(p.gpu_mw - w) > 500 || abs(p.parts_mw - 9000 - w) > 500) bad = 1;
+    }
+    if (b == &bk_amdgpu) {              /* 0 W at work is no reading */
+        test_load = 90;
+        now += 250;
+        ph_power_read(&p);
+        if (p.gpu_mw != -1 || p.parts_mw != -1) bad = 1;
+        test_load = -1;
     }
     b->shutdown();
     now += 250;

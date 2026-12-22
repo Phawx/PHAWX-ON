@@ -14,7 +14,9 @@
 #define GFX_LO 200
 
 static int fam = AF_UNKNOWN;
+#define LAG_MS 3000                            /* the power table shows a new limit by then */
 static int32_t orig[S_COUNT], now[S_COUNT];    /* from before the first write, -1 = cannot be read; last sent, 0 = none */
+static int32_t other[S_COUNT];                 /* what the last check found in place of ours, 0 = ours */
 static uint32_t wrote;                         /* the chip may not hold the original of these */
 static uint64_t sent_ms;
 static int redo;
@@ -55,10 +57,12 @@ static int smu_apply(int s, int32_t v)
     int32_t o = now[s];
     wrote |= 1u << s;
     /* AutoTDP moves the clocks all the time: that they were written is enough */
-    if (s != S_MAX_GFXCLK && s != S_MIN_GFXCLK) now[s] = v;
+    if (s != S_MAX_GFXCLK && s != S_MIN_GFXCLK) {
+        now[s] = v;
+        sent_ms = ph_ms();
+    }
     if (wrote != w || now[s] != o) journal();
     int r = smu_set(s, (uint32_t)v);
-    sent_ms = ph_ms();
     if (r) {
         wrote = w;
         now[s] = o;
@@ -102,12 +106,41 @@ static int pm_limit(int s, int32_t *out)
     return 0;
 }
 
-/* what was sent last, since the table lags behind it; amd_tick compares the two */
+/* what was sent last while it counts, since the table lags behind it; amd_tick compares the two */
 static int get_limit(ph_ctl *c, int32_t *out)
 {
-    if (now[c->arg] <= 0) return pm_limit(c->arg, out);
+    if (now[c->arg] <= 0 || (!(wrote & (1u << c->arg)) && ph_ms() - sent_ms >= LAG_MS)) {
+        smu_pm_refresh();
+        return pm_limit(c->arg, out);
+    }
     *out = now[c->arg];
     return 0;
+}
+
+static int same(int s, int32_t a, int32_t b)
+{
+    int32_t d = a - b, tol = s == S_TCTL_TEMP ? 1 : 1000;
+    return d >= -tol && d <= tol;
+}
+
+/* Firmware changes the limits with the power source, so the original is not simply the value
+   from the start: a limit that is not ours now is read again before it is written, and one that
+   had been changed under us goes back to that value, once ours is seen to hold again. */
+static void learn(void)
+{
+    int32_t v;
+    int ch = 0;
+    if (ph_ms() - sent_ms < LAG_MS || smu_pm_refresh()) return;
+    for (int s = 0; s < S_COUNT; s++) {
+        if (orig[s] <= 0) continue;
+        if (!(wrote & (1u << s))) pm_limit(s, &orig[s]);
+        else if (other[s] && !pm_limit(s, &v) && same(s, v, now[s])) {
+            orig[s] = other[s];
+            other[s] = 0;
+            ch = 1;
+        }
+    }
+    if (ch) journal();
 }
 
 /* A limit as the rows want it: its own row, else what the TDP asks of it, else the original.
@@ -120,13 +153,20 @@ static int32_t want(int s)
     return s == S_FAST_LIMIT && v < tdp ? tdp : v;
 }
 
-static int send(int s, int force)
+/* a row asks for this limit: then it is watched, also where it equals the original */
+static int asked(int s)
+{
+    return s == S_FAST_LIMIT ? ctls[C_BOOST].active : s == S_SLOW_LIMIT ? ctls[C_SLOW].active || ctls[C_TDP].active :
+           s == S_STAPM_LIMIT && ctls[C_TDP].active;
+}
+
+static int send(int s)
 {
     int32_t v = want(s);
     if (v <= 0) return -1;
-    if (!smu_has(s) || (!force && !(wrote & (1u << s)) && v == orig[s])) return 0;
+    if (!smu_has(s) || (!asked(s) && !(wrote & (1u << s)) && v == orig[s])) return 0;
     int r = smu_apply(s, v);
-    if (!r && v == orig[s]) smu_done(s);
+    if (!r && !asked(s) && v == orig[s]) smu_done(s);
     return r;
 }
 
@@ -135,13 +175,14 @@ static int set_limit(ph_ctl *c, int32_t mw)
     int32_t ov = c->val;
     uint8_t oa = c->active;
     redo = 0;
+    learn();
     c->val = mw;
     c->active = 1;
     if (c->arg == S_STAPM_LIMIT) {
-        send(S_FAST_LIMIT, 0);
-        send(S_SLOW_LIMIT, 0);
+        send(S_FAST_LIMIT);
+        send(S_SLOW_LIMIT);
     }
-    int r = send(c->arg, 1);
+    int r = send(c->arg);
     if (r) {
         c->val = ov;
         c->active = oa;
@@ -151,6 +192,7 @@ static int set_limit(ph_ctl *c, int32_t mw)
 
 static int set_smu(ph_ctl *c, int32_t v)
 {
+    learn();
     return fail(c, smu_apply(c->arg, v));
 }
 
@@ -159,9 +201,10 @@ static void release_smu(ph_ctl *c)
 {
     static const uint8_t tdp_set[] = { S_FAST_LIMIT, S_SLOW_LIMIT, S_STAPM_LIMIT };
     int tdp = c->arg == S_STAPM_LIMIT;
+    learn();
     for (int i = 0; i < (tdp ? 3 : 1); i++) {
         int s = tdp ? tdp_set[i] : c->arg;
-        if ((wrote & (1u << s)) && send(s, 0)) c->flags |= CF_KEPT;
+        if ((wrote & (1u << s)) && send(s)) c->flags |= CF_KEPT;
     }
 }
 
@@ -171,20 +214,26 @@ static int sub_kept(const ph_ctl *c, wchar_t *b, int n)
     return TONE_DIM;
 }
 
-/* firmware and vendor tools send limits too, often a moment after plugging in */
+/* Firmware and vendor tools send limits too, often a moment after plugging in. What is still
+   there after two more tries counts as what the chip holds: it may just not take more. */
 static void check_limits(void)
 {
     int32_t v;
     int off = 0;
-    if (redo >= 3 || ph_ms() - sent_ms < 3000 || !smu_pm_ok()) return;
+    if (!wrote || redo >= 3 || ph_ms() - sent_ms < LAG_MS || !smu_pm_ok()) return;
+    if (redo) learn();
     for (int s = 0; s < S_COUNT; s++) {
-        if (!(wrote & (1u << s)) || orig[s] <= 0 || pm_limit(s, &v)) continue;
-        int32_t d = v - now[s];
-        if (d < 0) d = -d;
-        if (d <= (s == S_TCTL_TEMP ? 1 : 1000)) continue;
-        ph_log("amd: limit %d was changed to %d, setting %d again", s, (int)v, (int)now[s]);
-        smu_apply(s, now[s]);
+        if (!(wrote & (1u << s)) || orig[s] <= 0 || pm_limit(s, &v) || same(s, v, now[s])) continue;
         off = 1;
+        if (redo == 2) {
+            now[s] = v;
+            other[s] = 0;
+            journal();
+            continue;
+        }
+        ph_log("amd: limit %d was changed to %d, setting %d again", s, (int)v, (int)now[s]);
+        other[s] = v;
+        smu_apply(s, now[s]);
     }
     if (!off) redo = 0;
     else if (++redo == 3) ui_toast(L"TDP does not stay at the set value");
@@ -560,16 +609,16 @@ static void hide(int i) { ctls[i].flags |= CF_HIDDEN; }
    back in, unless the chip has been given another value since. */
 static int limit_init(int s, const saved *j, int32_t *out)
 {
-    int32_t v, d;
+    int32_t v;
     int left = (j->wrote >> s) & 1;
     if (!smu_has(s)) return -1;
     if (pm_limit(s, &v)) {
         if (left) { wrote |= 1u << s; now[s] = j->now[s]; }
         return -1;
     }
-    d = v - j->now[s];
-    if (left && j->orig[s] > 0 && d >= -1000 && d <= 1000 && !smu_set(s, (uint32_t)j->orig[s])) {
+    if (left && j->orig[s] > 0 && same(s, v, j->now[s]) && !smu_set(s, (uint32_t)j->orig[s])) {
         now[s] = v = j->orig[s];
+        sent_ms = ph_ms();
         ph_log("amd: restored limit %d left by an unclean exit", s);
     }
     orig[s] = *out = v;
@@ -662,7 +711,7 @@ static int amd_probe(void) { return g_plat.vendor == VENDOR_AMD; }
 
 static int amd_init(void)
 {
-    for (int i = 0; i < S_COUNT; i++) { orig[i] = -1; now[i] = 0; }
+    for (int i = 0; i < S_COUNT; i++) { orig[i] = -1; now[i] = other[i] = 0; }
     saved j;
     if (jr_get(JR_BOOT, L"Smu", &j, sizeof j) != sizeof j) j = (saved){ .cc6 = ~0ull, .cpb = -1 };
     wrote = 0;
@@ -695,6 +744,7 @@ static int amd_init(void)
 
 static void amd_shutdown(void)
 {
+    learn();
     put_back();
     if (cores) cppc_apply(-1);
     cpb_restore();

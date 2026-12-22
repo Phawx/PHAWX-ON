@@ -20,3 +20,6 @@ radeon card; card() { echo "$(get_hw adl_1 600)-$(get_hw adl_0 2000) $(get_hw ad
 ini "[global]" "app.migrated=1" "amdgpu.maxclk=1500" "amdgpu.power=5"
 start; is "set" "$(card)" "600-1500 5"; quit; is "after exit" "$(card)" "600-2000 10"
 start; kill_app; is "ended" "$(card)" "600-1500 5"; ini "[global]" "app.migrated=1"; start; is "at the next start" "$(card)" "600-2000 10"; quit; is "journal keys left" "$(journal)" 0
+echo "tuned anew after a kill"
+ini "[global]" "app.migrated=1" "amdgpu.maxclk=1500"; start; kill_app; set_hw adl_0 708; set_hw adl_1 2bc; ini "[global]" "app.migrated=1"
+start; is "the user's new tuning" "$(card)" "700-1800 10"; quit; is "after exit" "$(card)" "700-1800 10"; is "journal keys left" "$(journal)" 0
