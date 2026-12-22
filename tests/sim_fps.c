@@ -169,9 +169,12 @@ static BOOL f_image(HANDLE h, DWORD fl, wchar_t *b, DWORD *n)
 }
 static BOOL f_rect(HWND w, RECT *r)
 {
-    static const RECT full = { 0, 0, 1920, 1080 }, win = { 200, 100, 1500, 900 }, zoom = { -8, -8, 1928, 1088 };
-    int k = sim_apps[(intptr_t)w - 1].kind;
-    *r = k == SIM_FULL ? full : k == SIM_ZOOMED ? zoom : win;
+    static const RECT at[] = {
+        [SIM_FULL] = { 0, 0, 1920, 1200 }, [SIM_WINDOW] = { 200, 100, 1500, 900 }, [SIM_ZOOMED] = { -8, -8, 1928, 1208 },
+        [SIM_BARS] = { 0, 60, 1920, 1140 }, [SIM_LINE] = { 0, 0, 1920, 1199 }, [SIM_WORK] = { 0, 0, 1920, 1152 },
+        [SIM_WIDE] = { 0, 60, 1920, 1140 }
+    };
+    *r = at[sim_apps[(intptr_t)w - 1].kind];
     return TRUE;
 }
 static BOOL f_zoomed(HWND w) { return sim_apps[(intptr_t)w - 1].kind == SIM_ZOOMED; }
@@ -179,14 +182,15 @@ static HMONITOR f_mon(HWND w, DWORD fl) { (void)w; (void)fl; return (HMONITOR)1;
 static BOOL f_moninfo(HMONITOR m, MONITORINFO *i)
 {
     (void)m;
-    i->rcMonitor = (RECT){ 0, 0, 1920, 1080 };
-    i->rcWork = (RECT){ 0, 0, 1920, 1032 };
+    i->rcMonitor = (RECT){ 0, 0, 1920, 1200 };
+    i->rcWork = (RECT){ 0, 0, 1920, 1152 };
     return TRUE;
 }
 static LONG_PTR f_style(HWND w, int i)
 {
     (void)i;
-    return sim_apps[(intptr_t)w - 1].kind == SIM_FULL ? (LONG_PTR)WS_POPUP : (LONG_PTR)WS_OVERLAPPEDWINDOW;
+    int k = sim_apps[(intptr_t)w - 1].kind;
+    return k == SIM_WINDOW || k == SIM_ZOOMED || k == SIM_WIDE ? (LONG_PTR)WS_OVERLAPPEDWINDOW : (LONG_PTR)WS_POPUP;
 }
 
 /* ---------- PresentMon ---------- */
