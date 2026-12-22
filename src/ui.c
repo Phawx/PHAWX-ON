@@ -828,7 +828,7 @@ static void join(wchar_t *b, int n, const wchar_t *part)
 {
     if (!part[0]) return;
     int l = lstrlenW(b);
-    if (l) ph_swprintf(b + l, n - l, L"  \x00B7  %s", part);
+    if (l) ph_swprintf(b + l, n - l, L" \x00B7 %s", part);
     else lstrcpynW(b, part, n);
 }
 
@@ -847,32 +847,35 @@ static void update_live(void)
     wchar_t t[48];
     int cpu = 0, gpu = 0, run = autotdp_running();
     live[0] = 0;
+    if (run) autotdp_state(&st);
     if (fps_sample(&f) && f.fps > 0.5f) {
-        if (f.low1 > 0.5f) ph_swprintf(t, PH_ARRAY(t), L"%d FPS (1%% %d)", (int)(f.fps + 0.5f), (int)(f.low1 + 0.5f));
+        if (run && st.target > 0) ph_swprintf(t, PH_ARRAY(t), L"%d/%d FPS", (int)(f.fps + 0.5f), st.target);
+        else if (f.low1 > 0.5f) ph_swprintf(t, PH_ARRAY(t), L"%d FPS (1%% %d)", (int)(f.fps + 0.5f), (int)(f.low1 + 0.5f));
         else ph_swprintf(t, PH_ARRAY(t), L"%d FPS", (int)(f.fps + 0.5f));
         join(live, PH_ARRAY(live), t);
     }
     if (run) {
-        autotdp_state(&st);
-        cpu = st.cpu_mhz;
-        gpu = st.gpu_mhz;
+        /* what it reaches of the target, what that draws, and its limits: all of it on one line */
+        if (st.power_mw > 0) {
+            ph_swprintf(t, PH_ARRAY(t), L"%d.%d W", st.power_mw / 1000, st.power_mw % 1000 / 100);
+            join(live, PH_ARRAY(live), t);
+        }
+        static const wchar_t *const tag[] = { L"CPU", L"GPU" };
+        for (int i = 0; i < 2; i++) {
+            int mhz = i ? st.gpu_mhz : st.cpu_mhz;
+            if (mhz <= 0) continue;
+            ph_swprintf(t, PH_ARRAY(t), L"%s \x2264%d.%d%s", tag[i], mhz / 1000, mhz % 1000 / 100,
+                        i || st.gpu_mhz <= 0 ? L" GHz" : L"");
+            join(live, PH_ARRAY(live), t);
+        }
     } else {
         ph_clk *d = ph_cpu_clk();
         if (d && d->cur && d->cur(d, &cpu)) cpu = 0;
         d = ph_gpu_clk();
         if (d && d->cur && d->cur(d, &gpu)) gpu = 0;
-    }
-    /* AutoTDP's limits while it runs, the measured clocks otherwise */
-    fmt_clock(t, PH_ARRAY(t), run ? L"CPU \x2264" : L"CPU ", cpu);
-    join(live, PH_ARRAY(live), t);
-    fmt_clock(t, PH_ARRAY(t), run ? L"GPU \x2264" : L"GPU ", gpu);
-    join(live, PH_ARRAY(live), t);
-    if (run && st.target > 0) {
-        ph_swprintf(t, PH_ARRAY(t), L"Target %d", st.target);
+        fmt_clock(t, PH_ARRAY(t), L"CPU ", cpu);
         join(live, PH_ARRAY(live), t);
-    }
-    if (run && st.power_mw > 0) {
-        ph_swprintf(t, PH_ARRAY(t), L"%d.%d W", st.power_mw / 1000, st.power_mw % 1000 / 100);
+        fmt_clock(t, PH_ARRAY(t), L"GPU ", gpu);
         join(live, PH_ARRAY(live), t);
     }
     if (!live[0]) lstrcpynW(live, !fps_status() ? L"No frame rate without PresentMon" : run ? L"AutoTDP waiting for a game" :

@@ -412,7 +412,7 @@ static int sub_autostart(const ph_ctl *c, wchar_t *b, int n)
 static int act_secure(ph_ctl *c, int32_t v)
 {
     (void)c; (void)v;
-    if (ph_exe_secure()) { ui_toast(L"Not possible. Delete the folder and extract the zip again"); return -1; }
+    if (ph_exe_secure()) { ui_toast(L"Failed. Delete the folder, extract the zip again"); return -1; }
     return app_restart();
 }
 static int act_combo(ph_ctl *c, int32_t v) { (void)c; (void)v; input_capture_combo(); ui_toast(L"Hold the new button combo..."); return 0; }

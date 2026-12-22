@@ -265,7 +265,7 @@ static int fan_checking(ph_fan *f)
 static int sub_check(const ph_ctl *c, wchar_t *b, int n)
 {
     (void)c;
-    lstrcpynW(b, L"The first use runs the fan up for a moment to check it", n);
+    lstrcpynW(b, L"First use runs the fan up briefly", n);
     return TONE_DIM;
 }
 
