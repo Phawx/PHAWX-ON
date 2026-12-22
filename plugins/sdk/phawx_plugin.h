@@ -356,7 +356,8 @@ typedef struct phx_host {
 /* ---------- the one export ----------
  * Point *info at your static phx_info and return PHX_OK, PHX_UNSUPPORTED or an
  * error. On any other return than PHX_OK, undo whatever you did first (stop your
- * threads): the host drops your registrations and unloads the DLL.
+ * threads): the host drops your registrations. The DLL stays loaded but is not
+ * called again (hosts up to Phawx ON 1.5 unload it).
  * The declaration gives it C linkage in C++ (an undecorated export) and makes a
  * definition with another signature an error: at compile time in C, at link time
  * in C++ (where other parameters would make a separate, mangled overload). Code

@@ -8,8 +8,9 @@
    export phx_plugin_init are listed on the Plugins page. A plugin runs only after
    the user turns it on, and turning one on or off takes effect at the next start:
    plugins register controls and clock domains that the rest of the app keeps
-   pointers to, so they are loaded before AutoTDP builds its domain list and are
-   never unloaded once running. */
+   pointers to, so they are loaded before AutoTDP builds its domain list. A DLL whose
+   phx_plugin_init ran is never unloaded, also when it failed: a thread it started may
+   still be in it, and would come back to code that is gone. */
 
 #define MAX_PLUGINS 16
 #define MAX_PCTL    48
@@ -894,12 +895,28 @@ static int loadable(phx_plugin *p)
     return 1;
 }
 
+/* A jump to an address with no code behind it (a DLL that was unloaded, a bad pointer).
+   Without unwind data the search for a handler may never reach the crash filter, and
+   nothing would be restored, so it is called from here. */
+static LPTOP_LEVEL_EXCEPTION_FILTER filt;
+
+static LONG CALLBACK lost_code(EXCEPTION_POINTERS *ep)
+{
+    const EXCEPTION_RECORD *er = ep->ExceptionRecord;
+    if (filt && er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters && er->ExceptionInformation[0] == 8)
+        filt(ep);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static void load(phx_plugin *p)
 {
-    /* the start marker names it until its DLL is loaded, or unloaded again */
+    /* the start marker names it until its init has returned */
     if (!enter(p)) return;
-    LPTOP_LEVEL_EXCEPTION_FILTER filt = SetUnhandledExceptionFilter(NULL);
-    SetUnhandledExceptionFilter(filt);
+    if (!filt) {
+        filt = SetUnhandledExceptionFilter(NULL);
+        SetUnhandledExceptionFilter(filt);
+        AddVectoredExceptionHandler(0, lost_code);
+    }
     int rc = PHX_ERROR;
     /* dependencies from the plugin's folder and System32 only, never PATH or the cwd */
     HMODULE h = LoadLibraryExW(p->path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -912,6 +929,7 @@ static void load(phx_plugin *p)
     } else if (!init) {
         lstrcpynW(p->status, L"not a Phawx ON plugin", PH_ARRAY(p->status));
     } else {
+        p->h = h;                       /* from here on it stays loaded */
         p->initing = 1;
         rc = init(&host, p, &info);
         p->initing = 0;
@@ -926,7 +944,6 @@ static void load(phx_plugin *p)
     }
 
     if (rc == PHX_OK) {
-        p->h = h;
         if (p->info.name && p->info.name[0]) lstrcpynW(p->name, p->info.name, PH_ARRAY(p->name));
         if (p->info.version && p->info.version[0]) lstrcpynW(p->ver, p->info.version, PH_ARRAY(p->ver));
         if (commit(p) == 0) {
@@ -945,7 +962,7 @@ static void load(phx_plugin *p)
         return;
     }
     discard(p);
-    if (h) FreeLibrary(h);
+    if (h && !init) FreeLibrary(h);
     p->state = rc == PHX_UNSUPPORTED ? PS_UNSUPPORTED : PS_FAILED;
     if (rc == PHX_UNSUPPORTED && !p->note[0]) lstrcpynW(p->status, L"not for this device", PH_ARRAY(p->status));
     else if (rc == PHX_E_VERSION) lstrcpynW(p->status, L"needs a newer Phawx ON", PH_ARRAY(p->status));
@@ -1365,9 +1382,21 @@ static phx_plugin *walk(const CONTEXT *ctx)
     return p;
 }
 
-/* From the crash filter, on the faulting thread: the plugin whose DLL faulted,
-   that the thread was calling, or whose code is up the stack is not called
-   again, and the marker turns it off at the next start. */
+/* the plugin whose code this thread was started with: that is known even when the
+   stack leads nowhere */
+static phx_plugin *thread_owner(void)
+{
+    typedef LONG (NTAPI *query)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    query q = nt ? (query)(void *)GetProcAddress(nt, "NtQueryInformationThread") : NULL;
+    void *start = NULL;
+    return q && q(GetCurrentThread(), 9 /* ThreadQuerySetWin32StartAddress */, &start, sizeof start, NULL) >= 0 ?
+           owner_of(start, 1) : NULL;
+}
+
+/* From the crash filter, on the faulting thread: the plugin whose DLL faulted, that
+   the thread was calling, whose code is up the stack or that started the thread is
+   not called again, and the marker turns it off at the next start. */
 void plugins_crash_note(EXCEPTION_POINTERS *ep)
 {
     int first = !InterlockedExchange(&crash_mode, 1);
@@ -1377,6 +1406,13 @@ void plugins_crash_note(EXCEPTION_POINTERS *ep)
     phx_plugin *p = er ? owner_of(er->ExceptionAddress, !tight) : NULL;
     if (!p && tls != TLS_OUT_OF_INDEXES) p = TlsGetValue(tls);
     if (!p && !tight) p = walk(ep->ContextRecord);
+    if (!p && !tight) p = thread_owner();
+    /* in no module at all while a plugin was starting: more likely that plugin than us */
+    HMODULE m;
+    if (!p && first && starting && marked && !tight &&
+        !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)er->ExceptionAddress, &m))
+        p = marked;
     if (p) {
         p->dead = 1;
         if (!in_list(faulted, p->id) && lstrlenA(faulted) + lstrlenA(p->id) + 2 <= (int)sizeof faulted) {

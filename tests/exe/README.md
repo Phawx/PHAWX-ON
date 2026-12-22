@@ -5,6 +5,7 @@
 - `pawnio.c`: `PawnIOLib.dll` with Intel power limits (15 / 25 W at start), temperatures and an ACPI EC
 - `powrprof.c`: `powrprof.dll` with two power plans, the power mode, battery or charger, and a list of screen modes
 - `presentmon.c`: `PresentMonAPI2.dll` with frames for whatever window is in front
+- `plug.c`: a plugin that hangs or crashes the way its file name says (copied from `C:\fakes` by the cases that want it)
 - `nvml.c`: an NVIDIA card (copied into `system32` only by the cases that want one)
 
 The "hardware" is `C:\hw\state.txt` (`key value`, hex). Every write to it is logged in `C:\hw\log.txt`.
