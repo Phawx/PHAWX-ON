@@ -48,7 +48,8 @@ enum {
     CF_NOPIN     = 1 << 11, /* cannot be pinned to the Quick page */
     CF_CONFIRM   = 1 << 12, /* asks first (message in desc) without being shown as dangerous */
     CF_SECTION   = 1 << 13, /* CT_HEADER: a page section; the plain headers under it are its parts */
-    CF_TABLE     = 1 << 14  /* CT_INFO: a compact line of the Hardware info table */
+    CF_TABLE     = 1 << 14, /* CT_INFO: a compact line of the Hardware info table */
+    CF_KEPT      = 1 << 15  /* set by release: the old value could not be put back, the change stays until Windows restarts */
 };
 
 typedef struct ph_ctl ph_ctl;
@@ -140,6 +141,27 @@ void     ph_backends_shutdown(void);  /* also from the crash handler: only backe
 void     ph_backends_resume(void);
 void     ph_backends_tick(void);
 extern ph_backend *const ph_backends[];
+
+/* ---------- putting things back (restore.c) ---------- */
+enum { JR_ANY, JR_BOOT };              /* how long an original counts: always, or until Windows restarts */
+int  jr_get(int boot, const wchar_t *name, void *d, DWORD n);         /* bytes read, 0 = no such entry or a longer one */
+void jr_put(int boot, const wchar_t *name, const void *d, DWORD n);   /* n 0 removes it */
+#define RV_NONE 0xFFFFFFFFu            /* the value is not there */
+#define RV_NAME 200
+typedef struct ph_rv {                 /* a registry value a row changes */
+    HKEY root;
+    const wchar_t *path, *name;
+    int  bin, id;                      /* REG_BINARY instead of a DWORD; for same() */
+    int  (*same)(int id, DWORD a, DWORD b);   /* optional: two ways to write one setting */
+} ph_rv;
+int  rv_set(const ph_rv *r, DWORD v);          /* write it, the original goes into the journal first */
+int  rv_held(const ph_rv *r);                  /* it still holds what rv_set wrote, also in an earlier run */
+int  rv_back(const ph_rv *r, DWORD *was);      /* 1 = the original is back, 0 = nothing to put back, -1 = failed */
+extern volatile DWORD ph_restore_tid;          /* the crash path's thread */
+extern volatile LONG ph_force;                 /* go on without a shared mutex somebody does not give back */
+int  ph_restoring(void);                       /* called on the crash path */
+void ph_lock(CRITICAL_SECTION *c);
+int  ph_take(HANDLE mutex);                    /* 0 = go on; ReleaseMutex afterwards either way */
 
 /* ---------- low level hardware access (hw/drv.c) ---------- */
 typedef struct ph_drv {
