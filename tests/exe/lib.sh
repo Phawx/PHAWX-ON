@@ -33,6 +33,7 @@ ok() { CHECKS=$((CHECKS + 1)); local n="$1"; shift; if "$@"; then echo "  ok   $
 shot() { import -window root "${SHOTS:-$HW}/$CASE-$1.png" 2>/dev/null; }
 intel() { grep -qi genuineintel /proc/cpuinfo; }
 stay_up() { wineserver -p; sleep 0.3; }   # one Windows session for the whole case: volatile registry keys live as long
+intelgpu() { cp "$WINEPREFIX/drive_c/fakes/ControlLib.dll" "$WINEPREFIX/drive_c/windows/system32/"; }   # an Intel GPU whose driver has IGCL
 nvidia() { cp "$WINEPREFIX/drive_c/fakes/nvml.dll" "$WINEPREFIX/drive_c/windows/system32/"; }   # an NVIDIA card in this machine
 radeon() {   # a Radeon driver's key ($R) and, with "card", a graphics card
     R='HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0007'

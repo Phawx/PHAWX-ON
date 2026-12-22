@@ -205,10 +205,15 @@ static BOOL WINAPI my_edd(LPCWSTR d, DWORD i, DISPLAY_DEVICEW *o, DWORD f)
 }
 static LONG WINAPI my_qdc(UINT32 fl, UINT32 *np, DISPLAYCONFIG_PATH_INFO *p, UINT32 *nm, DISPLAYCONFIG_MODE_INFO *m, void *t)
 {
-    *np = 1;
+    unsigned long long two = 0;
+    st_get("two", &two); /* a second screen beside it */
+    if (*np < 1 + (two != 0)) return ERROR_INSUFFICIENT_BUFFER;
+    *np = 1 + (two != 0);
     *nm = 0;
-    memset(p, 0, sizeof *p);
+    memset(p, 0, *np * sizeof *p);
+    p->targetInfo.id = tv() ? 2 : 1;
     p->targetInfo.outputTechnology = tv() ? 5 : 0x80000000; /* HDMI, internal */
+    if (two) p[1].targetInfo.id = 3;
     return 0;
 }
 static void curm(int *w, int *h, int *z)

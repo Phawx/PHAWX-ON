@@ -11,6 +11,8 @@
 - `plug.c`: a plugin that hangs or crashes the way its file name says (copied from `C:\fakes` by the cases that want it)
 - `nvml.c`: an NVIDIA card (copied into `system32` only by the cases that want one)
 - `inpoutx64.c`, `winring0x64.c`: the two drivers of the Intel extras plugin (copied into its folder by its case)
+- `controllib.c`: an Intel GPU with the built-in screen and, with `two 1`, one more (likewise): scaling, retro scaling, the variable refresh
+  rate and added resolutions
 - `atiadlxx.c`: a Radeon card that the user has tuned in Adrenalin (likewise)
 
 The "hardware" is `C:\hw\state.txt` (`key value`, hex). Every write to it is logged in `C:\hw\log.txt`.
