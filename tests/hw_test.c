@@ -168,29 +168,32 @@ static int journal(void)
 
 /* ---------- a power plan and the power mode ---------- */
 
-static struct { GUID g; DWORD v[2]; } pv[64];
-static int npv, win11;
+static struct { GUID s, g; DWORD v[2]; } pv[64];
+static int npv, win11, saver;       /* saver: the effective mode is another one than the one set */
 static GUID mode[2], plan = { 0x381b4222, 0, 0, { 0 } };
 static const GUID EFF = { 0x961cc777, 0x2547, 0x4f9d, { 0x81, 0x74, 0x7d, 0x86, 0x18, 0x1b, 0x8a, 0x7a } };
 
-static DWORD *pw(const GUID *g)
+static DWORD *pws(const GUID *s, const GUID *g)
 {
-    for (int i = 0; i < npv; i++) if (IsEqualGUID(&pv[i].g, g)) return pv[i].v;
+    for (int i = 0; i < npv; i++) if (IsEqualGUID(&pv[i].s, s) && IsEqualGUID(&pv[i].g, g)) return pv[i].v;
+    pv[npv].s = *s;
     pv[npv].g = *g;
     pv[npv].v[0] = pv[npv].v[1] = g->Data1 == 0x0cc5b647 ? 10 : g->Data1 == 0x36687f9e ? 33 : g->Data1 == 0xea062031 ? 100 : 0;
     return pv[npv++].v;
 }
+static DWORD *pw(const GUID *g) { return pws(&plan, g); }
 DWORD PowerGetActiveScheme(HKEY r, GUID **g) { *g = malloc(sizeof plan); **g = plan; return 0; }
 DWORD PowerSetActiveScheme(HKEY r, const GUID *g) { return 0; }
-DWORD PowerReadACValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD *v) { *v = pw(g)[0]; return 0; }
-DWORD PowerReadDCValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD *v) { *v = pw(g)[1]; return 0; }
-DWORD PowerWriteACValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD v) { pw(g)[0] = v; return 0; }
-DWORD PowerWriteDCValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD v) { pw(g)[1] = v; return 0; }
+DWORD PowerReadACValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD *v) { *v = pws(s, g)[0]; return 0; }
+DWORD PowerReadDCValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD *v) { *v = pws(s, g)[1]; return 0; }
+DWORD PowerWriteACValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD v) { pws(s, g)[0] = v; return 0; }
+DWORD PowerWriteDCValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD v) { pws(s, g)[1] = v; return 0; }
 BOOLEAN GetPwrCapabilities(SYSTEM_POWER_CAPABILITIES *c) { memset(c, 1, sizeof *c); return TRUE; }
 /* the old calls work on the source in use; this machine's ABI passes a GUID by value differently
    from x64 Windows, where both kinds get a pointer */
 static DWORD m_set(const GUID *g) { mode[!g_plat.on_ac] = *g; return 0; }
-static DWORD m_get(GUID *g) { *g = mode[!g_plat.on_ac]; return 0; }
+static DWORD m_get(GUID *g) { *g = saver ? EFF : mode[!g_plat.on_ac]; return 0; }
+static DWORD m_actual(GUID *g) { *g = mode[!g_plat.on_ac]; return 0; }
 static DWORD s0(const GUID *g) { mode[0] = *g; return 0; }
 static DWORD s1(const GUID *g) { mode[1] = *g; return 0; }
 static DWORD g0(GUID *g) { *g = mode[0]; return 0; }
@@ -199,6 +202,7 @@ FARPROC GetProcAddress(HMODULE m, const char *n)
 {
     if (!strcmp(n, "PowerSetActiveOverlayScheme")) return (FARPROC)m_set;
     if (!strcmp(n, "PowerGetEffectiveOverlayScheme")) return (FARPROC)m_get;
+    if (!strcmp(n, "PowerGetActualOverlayScheme")) return (FARPROC)m_actual;
     if (!win11) return NULL;
     if (!strcmp(n, "PowerSetUserConfiguredACPowerMode")) return (FARPROC)s0;
     if (!strcmp(n, "PowerSetUserConfiguredDCPowerMode")) return (FARPROC)s1;
@@ -410,9 +414,31 @@ static const GUID EPP0 = { 0x36687f9e, 0xe3a5, 0x4dbf, { 0xb1, 0xdc, 0x15, 0xeb,
                   EPP1 = { 0x36687f9e, 0xe3a5, 0x4dbf, { 0xb1, 0xdc, 0x15, 0xeb, 0x38, 0x1c, 0x68, 0x64 } },
                   MIN0 = { 0x0cc5b647, 0xc1df, 0x4637, { 0x89, 0x1a, 0xde, 0xc3, 0x5c, 0x31, 0x85, 0x83 } },
                   MAX0 = { 0xea062031, 0x0e34, 0x4ff1, { 0x9b, 0x6d, 0xeb, 0x10, 0x59, 0x33, 0x40, 0x28 } },
-                  FREQ0 = { 0x75b0ae3f, 0xbce0, 0x45a7, { 0x8c, 0x89, 0xc9, 0x61, 0x1c, 0x25, 0xe1, 0x00 } };
+                  FREQ0 = { 0x75b0ae3f, 0xbce0, 0x45a7, { 0x8c, 0x89, 0xc9, 0x61, 0x1c, 0x25, 0xe1, 0x00 } },
+                  FREQ1 = { 0x75b0ae3f, 0xbce0, 0x45a7, { 0x8c, 0x89, 0xc9, 0x61, 0x1c, 0x25, 0xe1, 0x01 } },
+                  BOOSTM = { 0xbe337238, 0x0d82, 0x4146, { 0xa9, 0x60, 0x4f, 0x37, 0x49, 0xd4, 0x70, 0xc7 } },
+                  THRMAX = { 0xbc5038f7, 0x23e0, 0x4960, { 0x96, 0xda, 0x33, 0xab, 0xaf, 0x59, 0x35, 0xec } };
 
-typedef struct { GUID scheme, sub, set; DWORD ac, dc; } jrec;
+typedef struct { GUID scheme, sub, set; DWORD ac, dc; } jrec;       /* as 1.5.0 had it */
+
+/* the CPU max clock row of autotdp.c */
+static int set_cpumax(ph_ctl *c, int32_t v) { ph_clk *d = ph_cpu_clk(); return v > 0 ? d->set_max(d, v) : d->reset(d); }
+static ph_ctl cpumax = { .key = "auto.cpumax", .type = CT_SLIDER, .max = 6000, .step = 100, .set = set_cpumax };
+
+/* ended with values in the power plan: the next run has the journal and what Windows holds */
+static void killed(void)
+{
+    static rval r[64];
+    static wchar_t k[32][200];
+    int u[32], n = npv;
+    GUID m[2] = { mode[0], mode[1] };
+    static BYTE p[sizeof pv];
+    memcpy(r, rv, sizeof r); memcpy(k, rkey, sizeof k); memcpy(u, rk_used, sizeof u); memcpy(p, pv, sizeof p);
+    bk_winpower.shutdown();
+    memcpy(rv, r, sizeof r); memcpy(rkey, k, sizeof k); memcpy(rk_used, u, sizeof u); memcpy(pv, p, sizeof p);
+    npv = n;
+    memcpy(mode, m, sizeof m);
+}
 
 static void test_plan(void)
 {
@@ -426,7 +452,7 @@ static void test_plan(void)
     CHECK(pw(&EPP0)[0] == 40 && pw(&EPP0)[1] == 60 && pw(&bad)[0] == 0 && pw(&MAX0)[1] == 100);
     CHECK(key_find(HKEY_CURRENT_USER, L"Software\\PhawxON", 0, 0) < 0 && journal() == 0);
     /* the EPP of all cores is still set after that of the P-cores went back, and the E-cores keep theirs */
-    set("power.epp", 80); set("cpu.epp_p", 20); set("cpu.epp_e", 60);
+    set("cpu.epp_p", 20); set("cpu.epp_e", 60); set("power.epp", 80);
     CHECK(pw(&EPP0)[0] == 60 && pw(&EPP1)[0] == 20);
     reset("cpu.epp_p");
     CHECK(pw(&EPP1)[0] == 80 && pw(&EPP0)[0] == 60);
@@ -447,6 +473,36 @@ static void test_plan(void)
     CHECK(pw(&FREQ0)[0] == 0 && pw(&MAX0)[0] == 75);
     reset("cpu.cores_e"); reset("cpu.parkmin");
     CHECK(pw(&MAX0)[0] == 100 && pw(&MIN0)[0] == 10 && journal() == 0);
+    /* the CPU max clock is still in force after a row on the same setting went back */
+    ph_register_ctl(&cpumax);
+    set("auto.cpumax", 2000); set("cpu.freqcap_p", 2500); set("cpu.freqcap", 3000);
+    reset("cpu.freqcap");
+    CHECK(pw(&FREQ0)[0] == 2000 && pw(&FREQ1)[0] == 2500);
+    reset("cpu.freqcap_p");
+    CHECK(pw(&FREQ1)[0] == 2000);
+    reset("auto.cpumax");
+    CHECK(pw(&FREQ0)[0] == 0 && pw(&FREQ1)[0] == 0 && journal() == 0);
+    /* the plan is switched under a clock cap: it leaves every plan, but not what a row set in one */
+    static const GUID plan_b = { 0xbbbbbbbb, 0, 0, { 0 } };
+    const GUID plan_a = plan;
+    set("cpu.freqcap_p", 2500);
+    d->set_max(d, 1500);
+    plan = plan_b;
+    d->set_max(d, 1500);
+    d->reset(d);
+    CHECK(pws(&plan_a, &FREQ0)[0] == 0 && pws(&plan_b, &FREQ0)[0] == 0 && pws(&plan_b, &FREQ1)[0] == 2500);
+    d->reset(d);
+    plan = plan_a;
+    reset("cpu.freqcap_p");
+    CHECK(pws(&plan_a, &FREQ1)[0] == 0 && pws(&plan_b, &FREQ1)[0] == 0 && journal() == 0);
+    /* ended, and the user changes one of the values in Windows: only that one is theirs */
+    set("power.boost", 3); set("power.maxstate", 50); set("cpu.cores_e", 2);
+    d->set_max(d, 1500);
+    d->set_max(d, 1400);
+    killed();
+    pw(&BOOSTM)[0] = 4;
+    restart(&bk_winpower);
+    CHECK(pw(&BOOSTM)[0] == 4 && pw(&BOOSTM)[1] == 0 && pw(&THRMAX)[0] == 0 && pw(&MAX0)[0] == 100 && pw(&FREQ0)[0] == 0 && journal() == 0);
 }
 
 static void ac(int on) { g_plat.on_ac = on; ph_ctl *c = ph_ctl_find("power.mode"); if (c->active) c->set(c, c->val); wp_commit(); }
@@ -477,6 +533,22 @@ static void test_mode(void)
     g_plat.on_ac = 1;
     restart(&bk_winpower);
     CHECK(mode[0].Data1 == 0 && IsEqualGUID(&mode[1], &EFF) && journal() == 0);
+    /* the same, but the user picks another plugged-in mode before that run */
+    set("power.mode", 2);
+    ac(0);
+    bk_winpower.shutdown();
+    g_plat.on_ac = 1;
+    mode[0] = EFF;
+    restart(&bk_winpower);
+    CHECK(IsEqualGUID(&mode[0], &EFF) && journal() == 0);
+    /* battery saver shows another mode than the one that is set: that is no choice */
+    mode[0] = (GUID){ 0 };
+    set("power.mode", 2);
+    killed();
+    saver = 1;
+    restart(&bk_winpower);
+    saver = 0;
+    CHECK(mode[0].Data1 == 0 && journal() == 0);
     bk_winpower.shutdown();
 }
 
