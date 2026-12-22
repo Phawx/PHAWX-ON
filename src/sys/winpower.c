@@ -290,6 +290,7 @@ static void commit_locked(void)
     if (!pending) return;
     GUID sch;
     if (active_scheme(&sch) == 0) PowerSetActiveScheme(NULL, &sch);
+    ph_watch_soon();        /* Windows writes the CPU's clock limit anew (CPPC) */
     pending = 0;
     last_commit = ph_ms();
 }

@@ -34,6 +34,21 @@ static inline BOOL TryEnterCriticalSection(CRITICAL_SECTION *c) { (void)c; retur
 static inline DWORD GetCurrentThreadId(void) { return 1; }
 static inline void Sleep(DWORD ms) { (void)ms; }
 
+/* watch.c: what is in front, the last input, the timer of the main window */
+typedef struct { LONG left, top, right, bottom; } RECT;
+typedef struct { DWORD cbSize; RECT rcMonitor, rcWork; DWORD dwFlags; } MONITORINFO;
+typedef struct { UINT cbSize; DWORD dwTime; } LASTINPUTINFO;
+#define WM_TIMER 0x113
+#define MONITOR_DEFAULTTONEAREST 2
+HWND GetForegroundWindow(void);
+BOOL GetWindowRect(HWND h, RECT *r);
+HANDLE MonitorFromWindow(HWND h, DWORD f);
+BOOL GetMonitorInfoW(HANDLE m, MONITORINFO *mi);
+BOOL GetLastInputInfo(LASTINPUTINFO *li);
+DWORD GetTickCount(void);
+BOOL PostMessageW(HWND h, UINT m, WPARAM w, LPARAM l);
+UINT SetCoalescableTimer(HWND h, UINT id, UINT ms, void *f, DWORD tol);
+
 /* in hw_test.c */
 LONG RegGetValueW(HKEY root, const wchar_t *path, const wchar_t *name, DWORD fl, DWORD *type, void *d, DWORD *sz);
 LONG RegCreateKeyExW(HKEY root, const wchar_t *path, DWORD r, wchar_t *cls, DWORD opt, DWORD sam, void *sa, HKEY *k, DWORD *disp);

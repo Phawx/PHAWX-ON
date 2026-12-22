@@ -147,6 +147,11 @@ void     ph_apply_all(int reapply_only);
 /* the uncore, ring and memory controller: lowered like the cores and EPP, one trial at a time */
 void     ph_register_unc_clk(ph_clk *d);
 ph_clk  *ph_unc_clk(void);
+/* the power limit as a clock domain in mW, for AutoTDP where there is no GPU clock: set_max holds
+   every limit of the chip there, reset gives them back to the rows. max_mhz is the TDP in force and
+   follows the user, the profile and the power source; NULL while that is not known */
+void     ph_register_tdp_clk(ph_clk *d);
+ph_clk  *ph_tdp_clk(void);
 /* the integrated GPU's clock (MHz) and load (%), -1 where the driver does not say */
 void     ph_set_igpu_reader(int (*fn)(int *mhz, int *pct));
 int      ph_igpu_read(int *mhz, int *pct);
@@ -183,6 +188,13 @@ extern volatile LONG ph_force;                 /* go on without a shared mutex s
 int  ph_restoring(void);                       /* called on the crash path */
 void ph_lock(CRITICAL_SECTION *c);
 int  ph_take(HANDLE mutex);                    /* 0 = go on; ReleaseMutex afterwards either way */
+
+/* ---------- values that firmware, a vendor's tool or Windows may change (watch.c) ---------- */
+#define TM_WATCH 30                    /* timer of g_main; another thread posts it with one of these added: */
+enum { WT_TIMER, WT_START, WT_SOON, WT_PLAN };
+void ph_watch(void (*look)(void), int on);     /* look every few seconds while on; any thread */
+void ph_watch_soon(void);              /* a power setting became active: look as soon as Windows is done with it */
+void ph_watch_tick(int why);           /* main thread */
 
 /* ---------- undervolting (undervolt.c) ---------- */
 /* Less voltage at the same clock. Too little of it stops Windows, hours later or at once, so

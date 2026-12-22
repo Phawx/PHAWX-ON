@@ -248,7 +248,12 @@ void ph_set_power_reader(int k, int (*fn)(int *)) {}
 int ph_core_cpu(int k) { return -1; }
 int ph_core_aperf(int *m, int max) { return -1; }
 double ph_qpc_ms(void) { return 0; }
-void ui_toast(const wchar_t *m) {}
+static uint64_t now_ms = 1000000;
+uint64_t ph_ms(void) { return now_ms; }
+void ph_lock(CRITICAL_SECTION *c) {}
+static int watched, toasts;
+void ph_watch(void (*look)(void), int on) { watched = on; }
+void ui_toast(const wchar_t *m) { toasts++; }
 void fmt_watts_mw(const ph_ctl *c, int32_t v, wchar_t *b, int n) {}
 int jr_get(int boot, const wchar_t *name, void *d, DWORD n) { return 0; }
 void jr_put(int boot, const wchar_t *name, const void *d, DWORD n) {}
@@ -421,21 +426,30 @@ static void test_limits(void)
     printf("power limits\n");
     ctl_fresh();
     g_plat.on_ac = 1;
-    /* the boost TDP comes up with the TDP, and goes back with it */
+    /* the TDP is a cap: the boost TDP is the same, and goes back with it */
+    CHECK(!watched);
     ph_ctl_apply(tdp, 30000);
-    CHECK(hw_tdp == 30000 && hw_boost == 30000);
+    CHECK(hw_tdp == 30000 && hw_boost == 30000 && watched);
+    ph_ctl_apply(tdp, 8000);
+    CHECK(hw_tdp == 8000 && hw_boost == 8000);
+    /* bursts only where the user asks for them, and never less than the TDP */
+    ph_ctl_apply(boost, 25000);
+    CHECK(hw_tdp == 8000 && hw_boost == 25000);
+    ph_ctl_apply(boost, 6000);
+    CHECK(hw_tdp == 8000 && hw_boost == 8000);
+    ph_ctl_reset(boost);
     ph_ctl_apply(tdp, 20000);
-    CHECK(hw_tdp == 20000 && hw_boost == 25000);
+    CHECK(hw_tdp == 20000 && hw_boost == 20000);
     /* one row reset leaves the others */
-    ph_ctl_apply(boost, 18000);
+    ph_ctl_apply(boost, 28000);
     ph_ctl_apply(t1, 0);
     uint64_t all = msr;
     ph_ctl_reset(boost);
-    CHECK(hw_tdp == 20000 && hw_boost == 25000 && get_tw(t1, &v) == 0 && v == 0);
-    ph_ctl_apply(boost, 18000);
+    CHECK(hw_tdp == 20000 && hw_boost == 20000 && get_tw(t1, &v) == 0 && v == 0);
+    ph_ctl_apply(boost, 28000);
     CHECK(msr == all);
     ph_ctl_reset(tdp);
-    CHECK(hw_tdp == FACTORY_W && hw_boost == 18000);
+    CHECK(hw_tdp == FACTORY_W && hw_boost == 28000);
     ph_ctl_reset(t1);
     ph_ctl_reset(boost);
     CHECK(msr == FACTORY);
@@ -446,23 +460,78 @@ static void test_limits(void)
     ph_ctl_apply(tdp, 9000);
     msr = 0x00DD80A000DD8050ull;            /* 10 W, 20 W */
     bk_intel.tick();
-    CHECK(hw_tdp == 9000 && hw_boost == 20000);
+    CHECK(hw_tdp == 9000 && hw_boost == 9000);
     ph_ctl_reset(tdp);
-    CHECK(msr == 0x00DD80A000DD8050ull);
-    /* something that never gives in is not fought for ever */
+    CHECK(msr == 0x00DD80A000DD8050ull && !watched);
+    /* something that never gives in is not fought for ever, and the user is told once */
     ph_ctl_apply(tdp, 9000);
-    for (int i = 0; i < 10; i++) { msr = 0x00DD80A000DD8050ull; bk_intel.tick(); }
-    CHECK(hw_tdp == 10000);
+    toasts = 0;
+    for (int i = 0; i < 10; i++) { msr = 0x00DD80A000DD8050ull; now_ms += 1000; bk_intel.tick(); }
+    CHECK(hw_tdp == 10000 && toasts == 1);
+    /* also where it takes a while each time: ours held for a moment is no peace */
+    for (int i = 0; i < 40; i++) { now_ms += 5000; bk_intel.tick(); now_ms += 5000; msr = 0x00DD80A000DD8050ull; bk_intel.tick(); }
+    CHECK(hw_tdp == 10000 && toasts == 1);
+    /* a while later it is tried again, without another word */
+    now_ms += 700000;
+    bk_intel.tick();
+    CHECK(hw_tdp == 9000 && toasts == 1);
+    ctl_fresh();
+    msr = FACTORY;
+    /* now and then, for hours: always set again */
+    ph_ctl_apply(tdp, 9000);
+    for (int i = 0; i < 20; i++) {
+        for (int k = 0; k < 20; k++) { now_ms += 5000; bk_intel.tick(); }
+        msr = 0x00DD80A000DD8050ull;
+        now_ms += 5000;
+        bk_intel.tick();
+        CHECK(hw_tdp == 9000);
+    }
     ctl_fresh();
     /* a TDP that equals what the chip had is kept as well */
     ph_ctl_apply(tdp, 14000);
     ph_ctl_apply(tdp, FACTORY_W);
     msr = 0x00DD80F000DD80E0ull;            /* 28 W, 30 W */
     bk_intel.tick();
-    CHECK(hw_tdp == FACTORY_W && hw_boost == 30000);
+    CHECK(hw_tdp == FACTORY_W && hw_boost == FACTORY_W);
     ph_ctl_reset(tdp);
     CHECK(msr == 0x00DD80F000DD80E0ull);
     ctl_fresh();
+}
+
+/* the TDP as a clock domain, which AutoTDP lowers where there is no GPU clock */
+static void test_tdp_clk(void)
+{
+    printf("TDP domain\n");
+    ctl_fresh();
+    g_plat.on_ac = 1;
+    bk_intel.tick();
+    ph_clk *d = ph_tdp_clk();
+    CHECK(d && d->min_mhz == 3000 && d->max_mhz == FACTORY_W && d->step_mhz == 500 && d->fine_mhz == 250);
+    /* both limits, and the rows stay as they are */
+    CHECK(d->set_max(d, 9250) == 0 && hw_tdp == 9250 && hw_boost == 9250 && !tdp->active && !boost->active && watched);
+    CHECK(d->set_max(d, 40000) == 0 && hw_tdp == FACTORY_W);     /* never above the TDP in force */
+    /* somebody else changes it: AutoTDP's value again, and what they set is the original */
+    d->set_max(d, 8000);
+    msr = 0x00DD80A000DD8060ull;            /* 12 W, 20 W */
+    now_ms += 5000;
+    bk_intel.tick();
+    CHECK(hw_tdp == 8000 && hw_boost == 8000 && d->max_mhz == 12000);
+    CHECK(d->reset(d) == 0 && msr == 0x00DD80A000DD8060ull && !watched);
+    /* the user's TDP is the most, also when it changes meanwhile */
+    ctl_fresh();
+    ph_ctl_apply(tdp, 20000);
+    ph_ctl_apply(boost, 30000);
+    CHECK(d->max_mhz == 20000);
+    d->set_max(d, 11000);
+    CHECK(hw_tdp == 11000 && hw_boost == 11000);
+    CHECK(ph_ctl_apply(tdp, 10000) == 0 && d->max_mhz == 10000 && hw_tdp == 10000 && hw_boost == 10000);
+    d->set_max(d, 7000);
+    CHECK(d->reset(d) == 0 && hw_tdp == 10000 && hw_boost == 30000);
+    ph_ctl_reset(tdp); ph_ctl_reset(boost);
+    CHECK(msr == FACTORY);
+    d->set_max(d, 5000);
+    bk_intel.shutdown();
+    CHECK(msr == FACTORY && !watched);
 }
 
 /* ---------- hotkey steps ---------- */
@@ -547,6 +616,7 @@ int main(void)
     g_plat.vendor = VENDOR_INTEL;
     test_dc();
     test_limits();
+    test_tdp_clk();
     test_step();
     test_slog();
     printf("%d checks, %d failed\n", checks, fails);

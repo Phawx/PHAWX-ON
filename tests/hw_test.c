@@ -35,7 +35,8 @@ static int uv_wait, saves;         /* the one setting these files keep */
 int cfg_get_int(const char *s, const char *k, int def) { return strcmp(k, "uv.wait") ? def : uv_wait; }
 void cfg_mark_dirty(void) {}
 void cfg_save(void) { saves++; }
-int autotdp_running(void) { return 0; }
+static int auto_on;
+int autotdp_running(void) { return auto_on; }
 static int clks_changed;
 void autotdp_clks_changed(void) { clks_changed++; }
 int32_t ph_ask_above(int32_t start, int32_t rated) { return start; }
@@ -263,6 +264,19 @@ int smu_pm_get(int f, float *v)
     return 0;
 }
 static uint64_t hwcr = 0x0100, cstate = 0x404040;
+/* CPPC of 8 threads: highest 200, nominal 150 = 3300 MHz, lowest nonlinear 70, lowest 20 */
+#define REQ0 0x000014C8ull
+static uint64_t cppc[8] = { REQ0, REQ0, REQ0, REQ0, REQ0, REQ0, REQ0, REQ0 };
+static int cppc_all(int max) { for (int i = 0; i < 8; i++) if ((int)(cppc[i] & 0xFF) != max) return 0; return 1; }
+static int cppc_rd(uint32_t r, int cpu, uint64_t *v)
+{
+    if (r == 0xC00102B0) *v = 0xC8964614;
+    else if (r == 0xC00102B1) *v = 1;
+    else if (r == 0xC00102B3 && cpu < 8) *v = cppc[cpu];
+    else if (r == 0xC0010064) *v = 1ull << 63 | 8 << 8 | 132;
+    else return -1;
+    return 0;
+}
 
 /* the clock registers of a hybrid Intel chip, and its overclocking mailbox */
 #define TURBO0 0x2A2A2C2E2E303030ull    /* 4800 MHz with up to 3 cores busy, 4200 with all */
@@ -301,10 +315,14 @@ int drv_rdmsr_cpu(uint32_t r, int cpu, uint64_t *v)
 {
     if (r == 0xC0010015) *v = hwcr;
     else if (r == 0xC0010296) *v = cstate;
-    else return intel_rd(r, v);
+    else return cppc_rd(r, cpu, v) ? intel_rd(r, v) : 0;
     return 0;
 }
-int drv_wrmsr_cpu(uint32_t r, int cpu, uint64_t v) { return drv_rmw_all(r, ~0ull, v); }
+int drv_wrmsr_cpu(uint32_t r, int cpu, uint64_t v)
+{
+    if (r == 0xC00102B3 && cpu < 8) { cppc[cpu] = v; return 0; }
+    return drv_rmw_all(r, ~0ull, v);
+}
 int drv_rmw_all(uint32_t r, uint64_t m, uint64_t v)
 {
     uint64_t *p = r == 0xC0010015 ? &hwcr : r == 0xC0010296 ? &cstate : NULL;
@@ -333,9 +351,16 @@ static void test_amd(void)
     printf("AMD limits\n");
     memcpy(smu_v, smu_factory, sizeof smu_v);
     CHECK(bk_amd.init() == 0 && smu_n == 0);
-    /* the TDP takes the slow limit along and lifts the fast one, and all of them go back with it */
-    CHECK(set("cpu.tdp", 20000) == 0 && smu_v[S_STAPM_LIMIT] == 20000 && smu_v[S_SLOW_LIMIT] == 20000 && smu_v[S_FAST_LIMIT] == 30000);
-    CHECK(set("cpu.tdp", 40000) == 0 && smu_v[S_FAST_LIMIT] == 40000);
+    /* the TDP is a cap: all four limits take it, and all of them go back with it */
+    CHECK(set("cpu.tdp", 20000) == 0 && smu_v[S_STAPM_LIMIT] == 20000 && smu_v[S_SLOW_LIMIT] == 20000 && smu_v[S_FAST_LIMIT] == 20000 && smu_v[S_APU_SLOW_LIMIT] == 20000);
+    CHECK(set("cpu.tdp", 40000) == 0 && smu_v[S_FAST_LIMIT] == 40000 && smu_v[S_APU_SLOW_LIMIT] == 40000);
+    /* bursts only where the user asks for them, and never less than the TDP */
+    CHECK(set("cpu.tdp", 8000) == 0 && set("cpu.tdpboost", 25000) == 0 && smu_v[S_FAST_LIMIT] == 25000 && smu_v[S_SLOW_LIMIT] == 8000);
+    CHECK(set("cpu.tdpboost", 5000) == 0 && smu_v[S_FAST_LIMIT] == 8000);
+    reset("cpu.tdpboost");
+    CHECK(set("cpu.slow", 12000) == 0 && smu_v[S_FAST_LIMIT] == 12000 && smu_v[S_SLOW_LIMIT] == 12000 && smu_v[S_STAPM_LIMIT] == 8000);
+    reset("cpu.slow");
+    CHECK(smu_v[S_FAST_LIMIT] == 8000 && smu_v[S_SLOW_LIMIT] == 8000);
     reset("cpu.tdp");
     CHECK(smu_clean());
     /* one reset leaves the others */
@@ -545,6 +570,10 @@ static void firmware(int stapm, int fast, int slow)
     smu_v[S_FAST_LIMIT] = fast;
     smu_v[S_SLOW_LIMIT] = slow;
 }
+static int all_limits(int v)
+{
+    return smu_v[S_STAPM_LIMIT] == v && smu_v[S_FAST_LIMIT] == v && smu_v[S_SLOW_LIMIT] == v && smu_v[S_APU_SLOW_LIMIT] == v;
+}
 static int limits(int stapm, int fast, int slow)
 {
     return smu_v[S_STAPM_LIMIT] == stapm && smu_v[S_FAST_LIMIT] == fast && smu_v[S_SLOW_LIMIT] == slow;
@@ -562,7 +591,7 @@ static void test_amd_source(void)
     firmware(28000, 40000, 35000);
     now_ms += 60000;
     set("cpu.tdp", 20000);
-    CHECK(limits(20000, 40000, 20000));
+    CHECK(all_limits(20000));
     now_ms += 60000;
     reset("cpu.tdp");
     CHECK(limits(28000, 40000, 35000));
@@ -574,7 +603,7 @@ static void test_amd_source(void)
     set("cpu.tdp", 9000);
     firmware(28000, 40000, 35000);
     amd_secs(5);
-    CHECK(limits(9000, 40000, 9000));
+    CHECK(all_limits(9000));
     now_ms += 60000;
     reset("cpu.tdp");
     CHECK(limits(28000, 40000, 35000) && journal() == 0);
@@ -585,7 +614,7 @@ static void test_amd_source(void)
     set("cpu.tdp", 28000);
     firmware(15000, 30000, 25000);
     amd_secs(5);
-    CHECK(limits(28000, 30000, 28000));
+    CHECK(all_limits(28000));
     now_ms += 60000;
     bk_amd.shutdown();
     CHECK(limits(15000, 30000, 25000) && journal() == 0);
@@ -623,6 +652,137 @@ static void test_amd_source(void)
     CHECK(limits(15000, 30000, 25000) && journal() == 0);
     smu_most = 1 << 30;
     bk_amd.shutdown();
+}
+
+/* ---------- values that somebody else changes, with the menu closed ---------- */
+
+static int front, on_screen;        /* a program is in front, and covers the screen */
+static DWORD input_t;
+static UINT w_timer;                /* the main window's timer for the watch, 0 = none */
+int ph_fg_app(DWORD *pid, wchar_t *exe, int n) { return front ? FG_APP : FG_SHELL; }
+HWND GetForegroundWindow(void) { return (HWND)2; }
+BOOL GetWindowRect(HWND h, RECT *r) { *r = (RECT){ 0, 0, 1920, on_screen ? 1080 : 700 }; return TRUE; }
+HANDLE MonitorFromWindow(HWND h, DWORD f) { return (HANDLE)3; }
+BOOL GetMonitorInfoW(HANDLE m, MONITORINFO *mi) { mi->rcMonitor = (RECT){ 0, 0, 1920, 1080 }; return TRUE; }
+DWORD GetTickCount(void) { return (DWORD)now_ms; }
+BOOL GetLastInputInfo(LASTINPUTINFO *li) { li->dwTime = input_t; return TRUE; }
+BOOL PostMessageW(HWND h, UINT m, WPARAM w, LPARAM l) { if (m == WM_TIMER && w >= TM_WATCH) ph_watch_tick((int)w - TM_WATCH); return TRUE; }
+UINT SetCoalescableTimer(HWND h, UINT id, UINT ms, void *f, DWORD tol) { if (id == TM_WATCH) w_timer = ms; return id; }
+static void watch_for(int ms) { while (w_timer && ms > 0) { now_ms += w_timer; ms -= (int)w_timer; ph_watch_tick(WT_TIMER); } }
+
+static void test_watch(void)
+{
+    printf("limits that somebody else changes\n");
+    memcpy(smu_v, smu_factory, sizeof smu_v);
+    g_main = (HWND)1;
+    g_plat.on_ac = 1;
+    watch_for(60000);
+    input_t = (DWORD)now_ms;
+    now_ms += 60000;
+    input_t = (DWORD)now_ms;
+    restart(&bk_amd);
+    CHECK(!w_timer);                             /* nothing set: nothing wakes the PC */
+    set("cpu.tdp", 9000);
+    CHECK(w_timer == 5000);
+    firmware(28000, 40000, 35000);
+    watch_for(10000);
+    CHECK(all_limits(9000));
+    /* slower on battery without a game, and when nobody is there */
+    g_plat.on_ac = 0;
+    watch_for(5000);
+    CHECK(w_timer == 30000);
+    front = on_screen = 1;
+    watch_for(30000);
+    CHECK(w_timer == 5000);
+    on_screen = 0;
+    auto_on = 1;
+    watch_for(5000);
+    CHECK(w_timer == 5000);
+    auto_on = front = 0;
+    g_plat.on_ac = 1;
+    watch_for(5000);
+    CHECK(w_timer == 5000);
+    now_ms += 200000;
+    watch_for(5000);
+    CHECK(w_timer == 30000);
+    input_t = (DWORD)now_ms;
+    /* a vendor's tool that insists: three tries, one word to the user, then peace */
+    watch_for(100000);
+    toast[0] = 0;
+    int n = smu_n;
+    for (int i = 0; i < 40; i++) { firmware(28000, 40000, 35000); input_t = (DWORD)now_ms; watch_for(5000); }
+    CHECK(toast[0] && smu_n - n <= 3 * 4 && smu_v[S_STAPM_LIMIT] == 28000);
+    /* tried again a good while later */
+    toast[0] = 0;
+    now_ms += 700000;
+    watch_for(60000);
+    CHECK(all_limits(9000) && !toast[0]);
+    reset("cpu.tdp");
+    watch_for(60000);
+    CHECK(!w_timer);
+    /* a chip without a readable table: sent again now and then */
+    table = 0;
+    restart(&bk_amd);
+    set("cpu.tdp", 8000);
+    firmware(28000, 40000, 35000);
+    watch_for(60000);
+    CHECK(limits(8000, 8000, 8000));
+    bk_amd.shutdown();
+    windows_restarts();
+    table = 1;
+}
+
+/* the TDP as a clock domain, which AutoTDP lowers where there is no GPU clock */
+static void test_tdp_clk(void)
+{
+    ph_ctl *t = ph_ctl_find("cpu.tdp");
+    printf("TDP domain\n");
+    auto_on = 1;
+    memcpy(smu_v, smu_factory, sizeof smu_v);
+    now_ms += 60000;
+    restart(&bk_amd);
+    ph_clk *d = ph_tdp_clk();
+    CHECK(d && d->min_mhz == 3000 && d->max_mhz == 15000 && d->step_mhz == 500 && d->fine_mhz == 250);
+    /* every limit of the chip, and the rows stay as they are */
+    CHECK(d->set_max(d, 9250) == 0 && all_limits(9250) && !t->active);
+    CHECK(d->set_max(d, 40000) == 0 && all_limits(15000));       /* never above the TDP in force */
+    d->set_max(d, 8000);
+    /* the firmware changes them with the power source: AutoTDP's value again, theirs is the original */
+    firmware(12000, 22000, 18000);
+    watch_for(20000);
+    CHECK(all_limits(8000) && d->max_mhz == 12000);
+    now_ms += 60000;
+    CHECK(d->reset(d) == 0 && limits(12000, 22000, 18000) && smu_v[S_APU_SLOW_LIMIT] == 24000 && journal() == 0);
+    /* the user's TDP is the most, also when it changes meanwhile; reset gives it back */
+    set("cpu.tdp", 20000); set("cpu.tdpboost", 25000);
+    CHECK(d->max_mhz == 20000);
+    d->set_max(d, 11000);
+    CHECK(all_limits(11000) && t->val == 20000);
+    CHECK(set("cpu.tdp", 10000) == 0 && d->max_mhz == 10000 && all_limits(10000));
+    d->set_max(d, 7000);
+    CHECK(d->reset(d) == 0 && limits(10000, 25000, 10000));
+    now_ms += 60000;
+    reset("cpu.tdp"); reset("cpu.tdpboost");
+    CHECK(limits(12000, 22000, 18000) && journal() == 0);
+    /* ended while AutoTDP held it: the next run puts it back */
+    d->set_max(d, 6000);
+    restart(&bk_amd);
+    CHECK(limits(12000, 22000, 18000) && smu_v[S_APU_SLOW_LIMIT] == 24000 && journal() == 0);
+    now_ms += 60000;
+    d->set_max(d, 6000);
+    bk_amd.shutdown();
+    CHECK(limits(12000, 22000, 18000) && journal() == 0);
+    /* no TDP known: nothing to lower */
+    table = 0;
+    memcpy(smu_v, smu_factory, sizeof smu_v);
+    restart(&bk_amd);
+    CHECK(!ph_tdp_clk());
+    set("cpu.tdp", 15000);
+    CHECK(ph_tdp_clk() && d->set_max(d, 6000) == 0 && all_limits(6000) && d->reset(d) == 0 && all_limits(15000));
+    auto_on = 0;
+    bk_amd.shutdown();
+    windows_restarts();
+    table = 1;
 }
 
 static const GUID EPP0 = { 0x36687f9e, 0xe3a5, 0x4dbf, { 0xb1, 0xdc, 0x15, 0xeb, 0x38, 0x1c, 0x68, 0x63 } },
@@ -823,7 +983,7 @@ static void test_tweaks(void)
 
 static int f_duty = -1, f_fail, f_temp = 50, timer;     /* f_duty -1 = the firmware has it */
 UINT SetTimer(HWND h, UINT id, UINT ms, void *f) { timer = 1; return id; }
-BOOL KillTimer(HWND h, UINT id) { timer = 0; return TRUE; }
+BOOL KillTimer(HWND h, UINT id) { if (id == TM_WATCH) w_timer = 0; else timer = 0; return TRUE; }
 static int t_duty(ph_fan *f, int pct) { if (f_fail) return -1; f_duty = pct; return 0; }
 static int t_auto(ph_fan *f) { if (f_fail) return -1; f_duty = -1; return 0; }
 static int t_temp(int *c) { *c = f_temp; return f_temp ? 0 : -1; }
@@ -871,17 +1031,50 @@ static void test_fans(void)
     CHECK(f_duty == -1 && !timer);
 }
 
+/* the CPU's limit in the CPPC register, which Windows writes anew with its power settings */
+static void test_cppc(void)
+{
+    printf("AMD CPU clock limit\n");
+    g_plat.vendor = VENDOR_AMD;
+    g_plat.cppc = 1;
+    restart(&bk_amd);
+    ph_clk *c = ph_cpu_clk();
+    watch_for(60000);
+    CHECK(c && c->max_mhz == 4400 && !w_timer);
+    CHECK(c->set_max(c, 2200) == 0 && cppc_all(100) && w_timer);
+    for (int i = 0; i < 8; i++) cppc[i] = REQ0;
+    /* a commit of the power plan says so */
+    set("power.boost", 1);
+    wp_commit();
+    CHECK(w_timer == 400);
+    watch_for(400);
+    CHECK(cppc_all(100) && w_timer >= 5000);
+    cppc[0] = REQ0;                              /* and whenever else */
+    watch_for(5000);
+    CHECK(cppc_all(100));
+    reset("power.boost");
+    CHECK(c->reset(c) == 0 && cppc[3] == REQ0 && journal() == 0);
+    watch_for(60000);
+    CHECK(!w_timer && cppc[0] == REQ0);
+    c->set_max(c, 1000);
+    bk_amd.shutdown();
+    CHECK(cppc[5] == REQ0);
+}
+
 int main(void)
 {
     bk_drv = bk_intel = bk_nvidia = bk_amdgpu = bk_intelgpu = bk_display = bk_devices = bk_hwinfo = bk_plugins = bk_wake = none;
     test_fans();
     test_amd();
     test_amd_source();
+    test_watch();
+    test_tdp_clk();
     test_amd_new();
     test_intel();
     test_plan();
     test_mode();
     test_tweaks();
+    test_cppc();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

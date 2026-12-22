@@ -27,6 +27,8 @@ See [docs/FEATURES.md](docs/FEATURES.md) in the repository for the full feature 
 - **TDP.**
   - Intel: PL1/PL2 and their time windows, through MSR 0x610 with the real power units.
   - AMD Ryzen APUs (Raven through Strix Halo): sustained, boost, slow and APU slow limits, time constants and temperature limit, through the SMU.
+  - The TDP is a cap: while **Boost TDP** is at Default it is the same, so an 8 W preset means 8 W. For the short bursts the firmware allows, set Boost TDP higher. The TDP at Default gives the firmware's own limits back.
+  - When the maker's software or the firmware sets other limits, Phawx ON puts yours back within seconds, also with the menu closed. If something insists, it stops after three tries and says so.
   - Three presets of your own on the CPU page, picked on the Quick page or with a hotkey.
 - **Undervolting**, where the hardware allows it: Intel chips with an open voltage control, AMD Ryzen APUs with Curve Optimizer, Radeon, NVIDIA and Arc cards. Many newer Intel chips lock it, and Phawx ON then shows no such row.
 - **EPP.** Windows energy performance preference, set separately for P-cores and E-cores on hybrid CPUs. There a P-core or E-core value counts for its cores, whatever the general one says.
@@ -172,7 +174,7 @@ Under **CPU → AutoTDP tuning** (advanced):
 - **EPP while active**: *Tune for power* (the default) starts at 0 and looks for a higher EPP. *0 (fastest)* keeps EPP at 0 while AutoTDP runs, as 1.2 did. *Windows* leaves EPP alone.
 - Floors, ceilings, aggressiveness and settle time are there too.
 
-AutoTDP works on clocks, not power limits. Set a TDP ceiling on the Quick page if you also want a hard power cap.
+AutoTDP works on clocks, not power limits. Set a TDP on the Quick page if you also want a hard power cap: the chip then draws no more than that, not for a moment either, unless you allow it with *Boost TDP*.
 
 `make sim` runs AutoTDP and the frame rate code against a simulated handheld (`tests/autotdp_sim.c`, under wine off Windows), frame by frame: GPU-bound and CPU-bound games, stutters, loading, a power limit, no GPU clock, other programs in front, frame limiters and more. It does not show how a real chip shares its power limit, heat, or how generated frames are really timed. It checks that the frame rate holds, that the power ends close to the best any setting could reach, and that every setting is restored.
 

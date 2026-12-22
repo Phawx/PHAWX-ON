@@ -684,6 +684,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         else if (w == TM_FANS) fans_tick();
         else if (w == TM_HOTKEY) hotkeys_tick();
         else if (w == TM_HWINFO) hwinfo_tick();
+        else if (w >= TM_WATCH && w <= TM_WATCH + WT_PLAN) ph_watch_tick((int)w - TM_WATCH);
         else if (w == TM_CHECK) { KillTimer(h, TM_CHECK); ph_backends_tick(); }
         else input_on_timer();
         return 0;

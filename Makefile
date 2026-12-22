@@ -135,7 +135,7 @@ $(TEST): tests/logic_test.c tests/native/windows.h src/config.c src/registry.c s
 
 # tests/hw_test.c: the rows of these files, unchanged, on a registry, power plan and SMU in memory
 HWTEST = build/hw_test
-HWSRC = src/registry.c src/restore.c src/undervolt.c src/fans.c src/cpu/amd.c src/cpu/intel_tune.c src/sys/winpower.c src/sys/tweaks.c
+HWSRC = src/registry.c src/restore.c src/watch.c src/undervolt.c src/fans.c src/cpu/amd.c src/cpu/intel_tune.c src/sys/winpower.c src/sys/tweaks.c
 $(HWTEST): tests/hw_test.c $(HWSRC) $(wildcard tests/native/*.h src/*.h src/cpu/*.h)
 	@mkdir -p build
 	$(HOSTCC) -O1 -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
