@@ -27,3 +27,16 @@ is() { CHECKS=$((CHECKS + 1)); if [ "$2" = "$3" ]; then echo "  ok   $1 ($2)"; e
 ok() { CHECKS=$((CHECKS + 1)); local n="$1"; shift; if "$@"; then echo "  ok   $n"; else FAILS=$((FAILS + 1)); echo "  FAIL $n"; fi; }
 shot() { import -window root "${SHOTS:-$HW}/$CASE-$1.png" 2>/dev/null; }
 intel() { grep -qi genuineintel /proc/cpuinfo; }
+stay_up() { wineserver -p; sleep 0.3; }   # one Windows session for the whole case: volatile registry keys live as long
+nvidia() { cp "$WINEPREFIX/drive_c/fakes/nvml.dll" "$WINEPREFIX/drive_c/windows/system32/"; }   # an NVIDIA card in this machine
+radeon() {   # a Radeon driver's key ($R) and, with "card", a graphics card
+    R='HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0007'
+    wine reg add "$R" /v MatchingDeviceId /d 'PCI\VEN_1002&DEV_15BF' /f >/dev/null 2>&1
+    [ "$1" = card ] && cp "$WINEPREFIX/drive_c/fakes/atiadlxx.dll" "$WINEPREFIX/drive_c/windows/system32/"
+}
+gpd() { stay_up; for k in "SystemManufacturer GPD" "SystemProductName G1617-01"; do wine reg add 'HKLM\HARDWARE\DESCRIPTION\System\BIOS' /v ${k% *} /d ${k#* } /f >/dev/null 2>&1; done; }   # a GPD Win Mini
+reg_get() { wine reg query "$1" /v "$2" 2>/dev/null | tr -d '\r' | awk 'NF>=3 && /REG_/{print $NF}'; }   # reg_get 'HKLM\...' name, empty if not there
+reg_set() { wine reg add "$1" /v "$2" /t REG_DWORD /d "$3" /f >/dev/null 2>&1; }
+journal() { { wine reg query 'HKLM\Software\PhawxON'; wine reg query 'HKLM\Software\PhawxON.Boot'; } 2>/dev/null | grep -c HKEY; }   # journal keys left
+reset_page() { for i in $(seq ${1:-14}); do ctl hold 700; sleep 0.1; ctl nav 1; done; }   # hold-to-reset on every row of the page shown
+gone() { for i in $(seq 60); do [ -z "$(apppid)" ] && return 0; sleep 0.25; done; return 1; }   # wait until it has ended

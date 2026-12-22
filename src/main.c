@@ -23,8 +23,9 @@ static volatile LONG cleaned, hw_restored;
 #define HK_TDP_UP 2         /* ... HK_GPU_DN: the step hotkeys, in step_keys order */
 #define HK_GPU_DN 5
 
-enum { TM_SAVE = 10, TM_PROFILE = 11, TM_TRAY = 12, TM_FANS = 13 };
+enum { TM_SAVE = 10, TM_PROFILE = 11, TM_TRAY = 12, TM_CHECK = 14 };   /* 13 is TM_FANS */
 #define WM_PH_DIRTY (WM_APP + 20)
+#define FIRMWARE_MS 5000    /* after resume or a new power source, firmware sets its own limits a moment later */
 
 static void tray_add(void)
 {
@@ -332,15 +333,17 @@ static int act_reset_all(ph_ctl *c, int32_t v)
 {
     (void)c; (void)v;
     if (autotdp_running()) autotdp_stop();
+    int kept = 0;
     for (int i = 0, n = ph_ctl_count(); i < n; i++) {
         ph_ctl *k = ph_ctl_at(i);
         if (k->key && k->active && k->type != CT_ACTION) ph_ctl_reset(k);
+        kept |= k->flags & CF_KEPT;
     }
     /* and no battery values: both sets are at Default now */
     for (int i = 0, n = ph_ctl_count(); i < n; i++) ph_ctl_at(i)->dc = 0;
     wp_commit();
     app_save();
-    ui_toast(L"All settings reverted to defaults");
+    ui_toast(kept ? L"Reverted, but some limits stay until Windows restarts" : L"All settings reverted to defaults");
     return 0;
 }
 
@@ -437,6 +440,7 @@ static void app_cleanup(void)
         KillTimer(m, TM_PROFILE);
         KillTimer(m, TM_TRAY);
         KillTimer(m, TM_FANS);
+        KillTimer(m, TM_CHECK);
         UnregisterHotKey(m, HK_MENU);
         for (int i = HK_TDP_UP; i <= HK_GPU_DN; i++) UnregisterHotKey(m, i);
     }
@@ -455,8 +459,7 @@ static void app_cleanup(void)
 }
 
 static DWORD crash_tid;
-static volatile LONG crashed, respawns;
-static volatile DWORD restore_tid;
+static volatile LONG crashed;
 static HANDLE restore_done;
 
 /* also when a fault stopped app_cleanup halfway: ph_backends_shutdown then only
@@ -464,6 +467,7 @@ static HANDLE restore_done;
 static DWORD WINAPI crash_restore(LPVOID p)
 {
     (void)p;
+    ph_restore_tid = GetCurrentThreadId();
     fans_stop();
     autotdp_crash_release(crash_tid);
     ph_backends_shutdown();
@@ -473,12 +477,19 @@ static DWORD WINAPI crash_restore(LPVOID p)
     return 0;
 }
 
+/* The thread that crashed sees to it that the restore gets to its end. A step that takes
+   more than a second hangs in a library that the crash left locked, or has crashed as well:
+   it is left behind, and a fresh thread goes on with the next one. */
 static void run_restore(void)
 {
-    HANDLE t = CreateThread(NULL, 0, crash_restore, NULL, 0, NULL);
-    if (!t) return;
-    restore_tid = GetThreadId(t);
-    CloseHandle(t);
+    LONG at;
+    for (int i = 0; i < 8; i++) {
+        HANDLE t = CreateThread(NULL, 0, crash_restore, NULL, 0, NULL);
+        do {
+            at = ph_shutdown_n;
+            if (!t || WaitForSingleObject(t, 1000) == WAIT_OBJECT_0) return;
+        } while (ph_shutdown_n != at);
+    }
 }
 
 static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep)
@@ -489,11 +500,9 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep)
         g_main = NULL;
         crash_tid = GetCurrentThreadId();
         run_restore();
-    } else if (GetCurrentThreadId() == restore_tid) {
-        /* a second fault inside the restore: carry on from a fresh thread */
-        if (InterlockedIncrement(&respawns) <= 4) run_restore();
+    } else if (restore_done) {
+        WaitForSingleObject(restore_done, 15000);
     }
-    if (restore_done) WaitForSingleObject(restore_done, 4000);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -524,9 +533,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         else if (w == TM_TRAY) { KillTimer(h, TM_TRAY); tray_add(); }
         else if (w == TM_PROFILE) { KillTimer(h, TM_PROFILE); profile_check(); }
         else if (w == TM_FANS) fans_tick();
+        else if (w == TM_CHECK) { KillTimer(h, TM_CHECK); ph_backends_tick(); }
         else input_on_timer();
         return 0;
     case WM_POWERBROADCAST:
+        if (cleaned) return TRUE;       /* logging off: everything is back already */
         if (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) {
             static uint64_t last;
             if (ph_ms() - last > 3000) {
@@ -536,6 +547,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
                 int ac = platform_on_ac();
                 if (ac != g_plat.on_ac) { g_plat.on_ac = ac; cfg_dc_power(!ac); }
                 ph_apply_all(0);
+                SetTimer(h, TM_CHECK, FIRMWARE_MS, NULL);
             }
         } else if (w == PBT_APMPOWERSTATUSCHANGE) {
             int ac = platform_on_ac();
@@ -543,6 +555,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
                 g_plat.on_ac = ac;
                 cfg_dc_power(!ac);      /* the other set of values, if any differ */
                 ph_apply_all(0);
+                SetTimer(h, TM_CHECK, FIRMWARE_MS, NULL);
                 ui_refresh();
             }
         }
@@ -643,7 +656,6 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     if (auto_on) aon->active = 0;
     ph_apply_all(0);
     plugins_started();
-    SetTimer(g_main, TM_FANS, 1000, NULL);
 
     ui_init(hi);
     input_init(g_main);
@@ -668,7 +680,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
 
     app_cleanup();
     /* a fault on another thread may be restoring right now: do not exit under it */
-    if (crashed && restore_done) WaitForSingleObject(restore_done, 5000);
+    if (crashed && restore_done) WaitForSingleObject(restore_done, 15000);
     if (ui_hwnd()) DestroyWindow(ui_hwnd());
     if (tray_icon) DestroyIcon(tray_icon);
     if (mtx) { ReleaseMutex(mtx); CloseHandle(mtx); }

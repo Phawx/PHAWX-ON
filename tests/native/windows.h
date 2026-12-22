@@ -94,4 +94,5 @@ BOOL WritePrivateProfileStringW(const wchar_t *sec, const wchar_t *key, const wc
 DWORD GetPrivateProfileSectionW(const wchar_t *sec, wchar_t *out, DWORD n, const wchar_t *file);
 BOOL WritePrivateProfileSectionW(const wchar_t *sec, const wchar_t *data, const wchar_t *file);
 DWORD GetPrivateProfileSectionNamesW(wchar_t *out, DWORD n, const wchar_t *file);
+#include "win_hw.h"
 #endif

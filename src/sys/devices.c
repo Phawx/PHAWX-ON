@@ -24,8 +24,7 @@ static int ec_lock(const ec_bus *b)
 {
     HANDLE h = ec_mutex(b);
     if (!h) return 0;
-    DWORD w = WaitForSingleObject(h, 500);
-    return (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED) ? 0 : -1;
+    return ph_take(h);
 }
 
 static void ec_unlock(const ec_bus *b)
@@ -50,18 +49,25 @@ static int acpi_wait(uint8_t mask, uint8_t want)
     return -1;
 }
 
+/* Windows' own EC driver does not take the mutex. A byte still waiting is most likely its
+   answer: give it time to fetch that, and only then clear it out of the way of ours. */
+static int acpi_cmd(uint8_t cmd)
+{
+    uint8_t stale;
+    if (acpi_wait(OBF | IBF, 0) && drv_io_rd8(ACPI_DATA, &stale)) return -1;
+    return acpi_wait(IBF, 0) || drv_io_wr8(ACPI_CMD, cmd) || acpi_wait(IBF, 0) ? -1 : 0;
+}
+
 static int acpi_rd(uint8_t addr, uint8_t *v)
 {
-    if (acpi_wait(IBF, 0) || drv_io_wr8(ACPI_CMD, 0x80) || acpi_wait(IBF, 0) ||
-        drv_io_wr8(ACPI_DATA, addr) || acpi_wait(OBF, OBF))
+    if (acpi_cmd(0x80) || drv_io_wr8(ACPI_DATA, addr) || acpi_wait(OBF, OBF))
         return -1;
     return drv_io_rd8(ACPI_DATA, v);
 }
 
 static int acpi_wr(uint8_t addr, uint8_t v)
 {
-    if (acpi_wait(IBF, 0) || drv_io_wr8(ACPI_CMD, 0x81) || acpi_wait(IBF, 0) ||
-        drv_io_wr8(ACPI_DATA, addr) || acpi_wait(IBF, 0) || drv_io_wr8(ACPI_DATA, v))
+    if (acpi_cmd(0x81) || drv_io_wr8(ACPI_DATA, addr) || acpi_wait(IBF, 0) || drv_io_wr8(ACPI_DATA, v))
         return -1;
     return acpi_wait(IBF, 0);
 }
@@ -138,6 +144,7 @@ typedef struct fan_def {
     uint16_t reg_en;                  /* 0 = pwm value 0 means automatic */
     uint8_t  en_manual, en_auto;
     uint8_t  pwm_max;
+    uint8_t  unproven;                /* a guess: see fan_check */
 } fan_def;
 
 static const fan_def fan_gpd_mini_ite = {
@@ -145,80 +152,150 @@ static const fan_def fan_gpd_mini_ite = {
 };
 
 static const fan_def fan_gpd_mini_acpi = {
-    { EC_ACPI, ACPI_CMD, ACPI_DATA }, 0x7A, 0x78, 0x79, 0, 0, 0, 244
+    { EC_ACPI, ACPI_CMD, ACPI_DATA }, 0x7A, 0x78, 0x79, 0, 0, 0, 244, 1
 };
 
 static const fan_def *fan;
-static int fan_touched;
+static int fan_touched, fan_ok;       /* fan_ok: the register is known to drive the fan */
 
-/* Curve is last so saved modes from before it keep their meaning */
-enum { FM_AUTO, FM_MANUAL, FM_FULL, FM_CURVE };
 static const wchar_t *const fan_modes[] = { L"Auto", L"Manual", L"Full speed", L"Curve", NULL };
 static ph_fan curve;
 
 enum { F_HDR, F_MODE, F_SPEED, F_RPM, F_N };
 static ph_ctl fan_ctls[F_N];
 
-static int fan_write_auto(void)
+static uint64_t chk_ms;               /* checking since */
+static int chk_rpm;                   /* the fan before */
+static uint8_t chk_old;               /* the register before */
+
+#define CHECK_MS 8000
+
+static int read_rpm(void)
 {
-    if (fan->reg_en) return ec_wr(&fan->bus, fan->reg_en, fan->en_auto);
-    return ec_wr(&fan->bus, fan->reg_pwm, 0);
+    uint8_t hi, lo;
+    if (!fan->reg_rpm_hi || ec_rd(&fan->bus, fan->reg_rpm_hi, &hi) || ec_rd(&fan->bus, fan->reg_rpm_lo, &lo)) return -1;
+    return (hi << 8) | lo;
 }
 
-static int fan_write_duty(int pct)
+/* the next run hands the fan back if this one is ended */
+static void fan_took(void)
 {
-    int d = (pct * fan->pwm_max + 50) / 100;
-    d = PH_CLAMP(d, 1, fan->pwm_max);
-    if (fan->reg_en && ec_wr(&fan->bus, fan->reg_en, fan->en_manual)) return -1;
-    if (ec_wr(&fan->bus, fan->reg_pwm, (uint8_t)d)) return -1;
+    uint8_t j[2] = { chk_old, (uint8_t)fan_ok };
+    if (fan_touched) return;
     fan_touched = 1;
+    jr_put(JR_BOOT, L"Fan", j, sizeof j);
+}
+
+/* written only when it does not hold the value already, and once more if the write got lost */
+static int fan_put(uint8_t d)
+{
+    uint8_t v;
+    for (int i = 0; i < 2; i++) {
+        if (ec_rd(&fan->bus, fan->reg_pwm, &v) == 0 && v == d) return 0;
+        if (ec_wr(&fan->bus, fan->reg_pwm, d)) return -1;
+    }
+    return ec_rd(&fan->bus, fan->reg_pwm, &v) || v == d ? 0 : 1;
+}
+
+/* to the firmware; a register that may not be the fan's gets back what was in it */
+static int fan_write_auto(void)
+{
+    if (!fan_touched) return 0;
+    if (fan->reg_en ? ec_wr(&fan->bus, fan->reg_en, fan->en_auto) : ec_wr(&fan->bus, fan->reg_pwm, fan_ok ? 0 : chk_old))
+        return -1;
+    fan_touched = 0;
+    chk_ms = 0;
+    jr_put(JR_BOOT, L"Fan", NULL, 0);
     return 0;
 }
 
-static int fan_apply(int mode, int pct)
+static void fan_refuted(const char *why)
 {
-    if (mode == FM_AUTO) {
-        int rc = fan_write_auto();
-        if (!rc) fan_touched = 0;
-        return rc;
+    ph_log("device: the fan does not follow (%s), fan control is off", why);
+    for (int i = 0; i < 4 && fan_write_auto(); i++) {}
+    for (int i = 0; i < F_N; i++) fan_ctls[i].flags |= CF_HIDDEN;
+    curve.row.flags |= CF_HIDDEN;
+    curve.on = 0;
+    fan_ctls[F_MODE].active = 0;
+    cfg_mark_dirty();
+    ui_toast(L"Fan control does not work on this device");
+    ui_refresh();
+}
+
+/* The first use of a register that is only believed to be the fan's: full speed for a few
+   seconds, never slower, and the fan must speed up. Then it gets the speed asked for. */
+static int fan_check(void)
+{
+    if (chk_ms) return 0;
+    chk_rpm = read_rpm();
+    if (chk_rpm < 0 || ec_rd(&fan->bus, fan->reg_pwm, &chk_old)) return -1;
+    fan_took();
+    int r = fan_put(fan->pwm_max);
+    if (r > 0) fan_refuted("the register does not keep the value");
+    if (r) { fan_write_auto(); return -1; }
+    chk_ms = ph_ms();
+    return 0;
+}
+
+static int fan_checking(ph_fan *f)
+{
+    if (!chk_ms) return 0;
+    int rpm = read_rpm();
+    if (rpm >= chk_rpm + chk_rpm / 4 && rpm >= chk_rpm + 300) {
+        ph_log("device: the fan follows, %d to %d RPM", chk_rpm, rpm);
+        chk_ms = 0;
+        chk_old = 0;
+        fan_ok = 1;
+        fan_touched = 0;
+        fan_took();
+        cfg_set_int("global", "dev.fanok", 1);
+        fan_ctls[F_MODE].sub = NULL;
+        f->busy = NULL;
+        f->cur = -1;
+        ui_refresh();
+        return 0;
     }
-    return fan_write_duty(mode == FM_FULL ? 100 : pct);
+    if (ph_ms() - chk_ms >= CHECK_MS) {
+        fan_refuted("its speed did not rise");
+        return 1;
+    }
+    return 1;
 }
 
-static int curve_duty(ph_fan *f, int pct) { (void)f; return fan_write_duty(pct); }
-static int curve_auto(ph_fan *f) { (void)f; return fan_apply(FM_AUTO, 0); }
-
-static int set_mode(ph_ctl *c, int32_t v)
+static int sub_check(const ph_ctl *c, wchar_t *b, int n)
 {
     (void)c;
-    fan_curve_use(&curve, v == FM_CURVE);
-    if (v == FM_CURVE) return 0;      /* fans_tick sets the duty from here on */
-    return fan_apply(v, fan_ctls[F_SPEED].val);
+    lstrcpynW(b, L"The first use runs the fan up for a moment to check it", n);
+    return TONE_DIM;
 }
 
-/* back at Default: hand the fan to the firmware now, not on the next tick */
-static void release_mode(ph_ctl *c)
+static int fan_duty(ph_fan *f, int pct)
 {
-    (void)c;
-    fan_curve_use(&curve, 0);
-    if (fan && fan_touched) fan_apply(FM_AUTO, 0);
+    (void)f;
+    if (!fan_ok) return fan_check();
+    int d = (pct * fan->pwm_max + 50) / 100;
+    if (fan->reg_en && ec_wr(&fan->bus, fan->reg_en, fan->en_manual)) return -1;
+    fan_took();
+    return fan_put((uint8_t)PH_CLAMP(d, 1, fan->pwm_max)) < 0 ? -1 : 0;
 }
+
+static int fan_auto(ph_fan *f) { (void)f; return fan_write_auto(); }
+
+static int set_mode(ph_ctl *c, int32_t v) { (void)c; return fan_use(&curve, v, fan_ctls[F_SPEED].val); }
+static void release_mode(ph_ctl *c) { (void)c; fan_release(&curve); }
 
 static int set_speed(ph_ctl *c, int32_t v)
 {
     (void)c;
     ph_ctl *m = &fan_ctls[F_MODE];
-    if (m->active && m->val == FM_MANUAL) return fan_write_duty(v);
-    return 0;
+    return m->active && m->val == FM_MANUAL ? fan_use(&curve, FM_MANUAL, v) : 0;
 }
 
 static int get_rpm(ph_ctl *c, int32_t *out)
 {
     (void)c;
-    uint8_t hi, lo;
-    if (!fan->reg_rpm_hi || ec_rd(&fan->bus, fan->reg_rpm_hi, &hi) || ec_rd(&fan->bus, fan->reg_rpm_lo, &lo)) return -1;
-    *out = (hi << 8) | lo;
-    return 0;
+    *out = read_rpm();
+    return *out < 0 ? -1 : 0;
 }
 
 static int fan_init(const dev_def *d)
@@ -230,11 +307,20 @@ static int fan_init(const dev_def *d)
         if (ec_rd(&fan->bus, fan->reg_rpm_hi, &a) || ec_rd(&fan->bus, fan->reg_rpm_lo, &b)) return -1;
         if (a == 0xFF && b == 0xFF) return -1;
     }
+    uint8_t j[2];
+    if (jr_get(JR_BOOT, L"Fan", j, sizeof j) == sizeof j) {
+        chk_old = j[0];
+        fan_ok = j[1];
+        fan_touched = 1;
+        if (!fan_write_auto()) ph_log("device: handed back the fan that an unclean exit left");
+    }
+    fan_ok = !fan->unproven || cfg_get_int("global", "dev.fanok", 0) == 1;
     uint16_t fl = CF_OPTIONAL | CF_REAPPLY | CF_PROFILE | d->flags;
     /* the first fan of the Fan control section (100) */
     fan_ctls[F_HDR] = (ph_ctl){ .key = NULL, .label = d->name, .type = CT_HEADER, .page = PG_SYSTEM, .order = 110, .flags = d->flags };
     fan_ctls[F_MODE] = (ph_ctl){ .key = "dev.fanmode", .label = L"Fan mode", .type = CT_CHOICE, .page = PG_SYSTEM,
-                                 .order = 111, .flags = fl, .choices = fan_modes, .set = set_mode, .release = release_mode };
+                                 .order = 111, .flags = fl, .choices = fan_modes, .set = set_mode, .release = release_mode,
+                                 .sub = fan_ok ? NULL : sub_check };
     fan_ctls[F_SPEED] = (ph_ctl){ .key = "dev.fanspeed", .label = L"Manual fan speed", .type = CT_SLIDER, .page = PG_SYSTEM,
                                   .order = 112, .flags = (uint16_t)(CF_PROFILE | d->flags), .min = 10, .max = 100, .step = 5,
                                   .def = 50, .unit = L"%", .fmt = fmt_pct, .set = set_speed };
@@ -242,22 +328,25 @@ static int fan_init(const dev_def *d)
                                 .flags = d->flags, .unit = L"RPM", .get = get_rpm };
     if (!fan->reg_rpm_hi) fan_ctls[F_RPM].flags |= CF_HIDDEN;
     ph_register_ctls(fan_ctls, F_N);
-    curve = (ph_fan){ .name = d->name, .min_pct = 10, .duty = curve_duty, .autom = curve_auto };
+    curve = (ph_fan){ .name = d->name, .min_pct = 10, .duty = fan_duty, .autom = fan_auto,
+                      .busy = fan_ok ? NULL : fan_checking };
     fan_curve_add(&curve, "dev.fancurve", 113, d->flags);
     return 0;
 }
 
+/* Left in manual nothing controls the fan any more, so this one insists. Whoever holds the
+   shared mutex for two seconds is stuck and not in the middle of a transaction. */
 static void fan_shutdown(void)
 {
-    if (fan && fan_touched) fan_apply(FM_AUTO, 0);
+    for (int i = 0; i < 4 && fan_touched; i++) fan_write_auto();
+    if (!fan_touched) return;
+    InterlockedExchange(&ph_force, 1);
+    fan_write_auto();
+    InterlockedExchange(&ph_force, 0);
+    ph_log("device: the fan controller was busy, the fan is %s", fan_touched ? "NOT handed back" : "handed back now");
 }
 
-static void fan_tick(void)
-{
-    if (fan && fan_touched && !fan_ctls[F_MODE].active) fan_apply(FM_AUTO, 0);
-}
-
-static const dev_ops ec_fan_ops = { fan_init, fan_shutdown, NULL, fan_tick };
+static const dev_ops ec_fan_ops = { fan_init, fan_shutdown, NULL, NULL };
 
 static const dev_def devs[] = {
     { L"GPD", L"G1617-", NULL, L"GPD Win Mini", &ec_fan_ops, &fan_gpd_mini_ite, 0 },

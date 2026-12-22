@@ -53,7 +53,7 @@ static wchar_t dev_name[64];
 static int hw_min = 210, hw_max;
 static int user_min, user_max, clk_min, clk_max;
 static int lock_min, lock_max, locked;
-static unsigned int orig_plimit;
+static unsigned int orig_plimit, now_plimit;
 static int plimit_written;
 static CRITICAL_SECTION cs;
 
@@ -62,8 +62,17 @@ static uint64_t s_ms;
 static int a_load = -1;
 static uint64_t a_ms;
 
-static void lk(void) { EnterCriticalSection(&cs); }
+static void lk(void) { ph_lock(&cs); }
 static void ulk(void) { LeaveCriticalSection(&cs); }
+
+/* NVML has no way to ask for a clock lock, so a run that is ended leaves word of its own */
+typedef struct { uint32_t locked, plimit, now; } saved;
+
+static void journal(void)
+{
+    saved j = { (uint32_t)locked, plimit_written ? orig_plimit : 0, now_plimit };
+    jr_put(JR_BOOT, L"Nvidia", &j, locked || plimit_written ? sizeof j : 0);
+}
 
 static int apply_lock(void)
 {
@@ -76,6 +85,7 @@ static int apply_lock(void)
         if (nv.resetlock(dev) != NVML_SUCCESS) return -1;
         locked = 0;
         lock_min = lock_max = 0;
+        journal();
         return 0;
     }
     if (!mx) mx = hw_max;
@@ -83,8 +93,14 @@ static int apply_lock(void)
     mx = PH_CLAMP(mx, hw_min, hw_max);
     mn = PH_CLAMP(mn, hw_min, mx);
     if (locked && mn == lock_min && mx == lock_max) return 0;
-    if (nv.setlock(dev, (unsigned)mn, (unsigned)mx) != NVML_SUCCESS) return -1;
+    int was = locked;
     locked = 1;
+    if (!was) journal();
+    if (nv.setlock(dev, (unsigned)mn, (unsigned)mx) != NVML_SUCCESS) {
+        locked = was;
+        if (!was) journal();
+        return -1;
+    }
     lock_min = mn;
     lock_max = mx;
     return 0;
@@ -154,10 +170,28 @@ static int get_plimit(ph_ctl *c, int32_t *o)
 
 static int set_plimit(ph_ctl *c, int32_t v)
 {
-    if (nv.setplimit(dev, (unsigned)v) != NVML_SUCCESS) return -1;
+    int was = plimit_written;
+    unsigned int now = now_plimit;
+    if (!was && nv.plimit(dev, &orig_plimit) != NVML_SUCCESS) return -1;
     plimit_written = 1;
-    return 0;
+    now_plimit = (unsigned)v;
+    journal();
+    if (nv.setplimit(dev, (unsigned)v) == NVML_SUCCESS) return 0;
+    plimit_written = was;
+    now_plimit = now;
+    journal();
+    return -1;
 }
+
+static void plimit_back(void)
+{
+    if (!plimit_written || nv.setplimit(dev, orig_plimit) != NVML_SUCCESS) return;
+    plimit_written = 0;
+    journal();
+}
+
+static void nv_tick(void);
+static void release(ph_ctl *c) { nv_tick(); }     /* at once, so the row reads the old value again */
 
 #define NVF (CF_OPTIONAL | CF_PROFILE)
 
@@ -173,13 +207,13 @@ static ph_ctl ctls[] = {
     { .key = NULL, .label = L"GPU temperature", .type = CT_INFO, .page = PG_GPU,
       .get = get_temp, .fmt = fmt_temp, .order = 205 },
     { .key = "nvidia.maxclk", .label = L"Max GPU clock", .type = CT_SLIDER, .page = PG_GPU,
-      .flags = NVF | CF_AUTOTDP, .step = 15, .unit = L"MHz", .set = set_clk, .fmt = fmt_mhz,
+      .flags = NVF | CF_AUTOTDP, .step = 15, .unit = L"MHz", .set = set_clk, .release = release, .fmt = fmt_mhz,
       .arg = 1, .order = 206 },
     { .key = "nvidia.minclk", .label = L"Min GPU clock", .type = CT_SLIDER, .page = PG_GPU,
-      .flags = NVF | CF_AUTOTDP | CF_ADVANCED, .step = 15, .unit = L"MHz", .set = set_clk,
+      .flags = NVF | CF_AUTOTDP | CF_ADVANCED, .step = 15, .unit = L"MHz", .set = set_clk, .release = release,
       .fmt = fmt_mhz, .arg = 0, .order = 207 },
     { .key = "nvidia.power", .label = L"GPU power limit", .type = CT_SLIDER, .page = PG_GPU,
-      .flags = NVF, .step = 1000, .unit = L"W", .get = get_plimit, .set = set_plimit,
+      .flags = NVF, .step = 1000, .unit = L"W", .get = get_plimit, .set = set_plimit, .release = release,
       .fmt = fmt_watts_mw, .order = 208 },
 };
 
@@ -254,6 +288,7 @@ static HMODULE load_nvml(void)
 
 static void unload(void)
 {
+    if (ph_restoring()) return;     /* the thread that crashed may be inside it */
     ph_set_power_reader(PWR_GPU, NULL);
     nv.power = NULL;
     if (inited && nv.shutdown) nv.shutdown();
@@ -348,6 +383,15 @@ static int nv_init(void)
     }
 
     unsigned int pmin = 0, pmax = 0, pcur = 0;
+    /* left by a run that was ended */
+    saved j;
+    if (jr_get(JR_BOOT, L"Nvidia", &j, sizeof j) == sizeof j) {
+        if (j.locked && nv.resetlock) nv.resetlock(dev);
+        if (j.plimit && nv.plimit && nv.setplimit && nv.plimit(dev, &pcur) == NVML_SUCCESS && pcur == j.now)
+            nv.setplimit(dev, j.plimit);
+        ph_log("nvidia: released what an unclean exit left");
+    }
+    journal();
     if (nv.plimit && nv.pconstraints && nv.setplimit &&
         nv.pconstraints(dev, &pmin, &pmax) == NVML_SUCCESS && pmax > pmin + 1000 &&
         nv.plimit(dev, &pcur) == NVML_SUCCESS) {
@@ -377,11 +421,9 @@ static void nv_shutdown(void)
 {
     if (!inited) { unload(); return; }
     lk();
-    if (locked) nv.resetlock(dev);
-    locked = 0;
     user_min = user_max = clk_min = clk_max = 0;
-    if (plimit_written) nv.setplimit(dev, orig_plimit);
-    plimit_written = 0;
+    apply_lock();
+    plimit_back();
     ulk();
     unload();
 }
@@ -392,7 +434,7 @@ static void nv_resume(void)
     s_ms = a_ms = 0;
     lk();
     if (locked) {
-        locked = 0;
+        lock_max = 0;       /* sleep may have dropped it: set it again */
         apply_lock();
     }
     ulk();
@@ -408,8 +450,7 @@ static void nv_tick(void)
     if (user_min && !ctls[C_MIN].active) { user_min = 0; changed = 1; }
     if (changed) apply_lock();
     ulk();
-    if (plimit_written && !ctls[C_PLIM].active && nv.setplimit(dev, orig_plimit) == NVML_SUCCESS)
-        plimit_written = 0;
+    if (!ctls[C_PLIM].active) plimit_back();
 }
 
 ph_backend bk_nvidia = {

@@ -110,11 +110,8 @@ static int smn_wr(uint32_t a, uint32_t v)
 static int lock(void)
 {
     if (!cs_ready) return -1;
-    EnterCriticalSection(&cs);
-    if (mx) {
-        DWORD w = WaitForSingleObject(mx, 500);
-        if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) { LeaveCriticalSection(&cs); return -1; }
-    }
+    ph_lock(&cs);
+    if (mx && ph_take(mx)) { LeaveCriticalSection(&cs); return -1; }
     return 0;
 }
 

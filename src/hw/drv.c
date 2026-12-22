@@ -26,11 +26,8 @@ static int lock(int kind)
 {
     if (!cs_ready || !g_drv) return -1;
     HANDLE m = lock_mutex(kind);
-    if (m) {
-        DWORD w = WaitForSingleObject(m, 500);
-        if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) return -1;
-    }
-    EnterCriticalSection(&cs);
+    if (m && ph_take(m)) return -1;
+    ph_lock(&cs);
     if (!g_drv) {
         LeaveCriticalSection(&cs);
         if (m) ReleaseMutex(m);
@@ -93,7 +90,7 @@ const char *drv_name(void)
 void drv_close(void)
 {
     if (!cs_ready) return;
-    EnterCriticalSection(&cs);
+    ph_lock(&cs);
     if (g_drv) { g_drv->close(); g_drv = NULL; }
     LeaveCriticalSection(&cs);
 }

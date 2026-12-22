@@ -48,7 +48,8 @@ enum {
     CF_NOPIN     = 1 << 11, /* cannot be pinned to the Quick page */
     CF_CONFIRM   = 1 << 12, /* asks first (message in desc) without being shown as dangerous */
     CF_SECTION   = 1 << 13, /* CT_HEADER: a page section; the plain headers under it are its parts */
-    CF_TABLE     = 1 << 14  /* CT_INFO: a compact line of the Hardware info table */
+    CF_TABLE     = 1 << 14, /* CT_INFO: a compact line of the Hardware info table */
+    CF_KEPT      = 1 << 15  /* set by release: the old value could not be put back, the change stays until Windows restarts */
 };
 
 typedef struct ph_ctl ph_ctl;
@@ -137,9 +138,31 @@ int      ph_gpu_clk_count(void);
 void     ph_select_gpu_clk(int i);
 void     ph_backends_init(void);
 void     ph_backends_shutdown(void);  /* also from the crash handler: only backends still alive */
+extern volatile LONG ph_shutdown_n;   /* steps begun by it */
 void     ph_backends_resume(void);
 void     ph_backends_tick(void);
 extern ph_backend *const ph_backends[];
+
+/* ---------- putting things back (restore.c) ---------- */
+enum { JR_ANY, JR_BOOT };              /* how long an original counts: always, or until Windows restarts */
+int  jr_get(int boot, const wchar_t *name, void *d, DWORD n);         /* bytes read, 0 = no such entry or a longer one */
+void jr_put(int boot, const wchar_t *name, const void *d, DWORD n);   /* n 0 removes it */
+#define RV_NONE 0xFFFFFFFFu            /* the value is not there */
+#define RV_NAME 200
+typedef struct ph_rv {                 /* a registry value a row changes */
+    HKEY root;
+    const wchar_t *path, *name;
+    int  bin, id;                      /* REG_BINARY instead of a DWORD; for same() */
+    int  (*same)(int id, DWORD a, DWORD b);   /* optional: two ways to write one setting */
+} ph_rv;
+int  rv_set(const ph_rv *r, DWORD v);          /* write it, the original goes into the journal first */
+int  rv_held(const ph_rv *r);                  /* it still holds what rv_set wrote, also in an earlier run */
+int  rv_back(const ph_rv *r, DWORD *was);      /* 1 = the original is back, 0 = nothing to put back, -1 = failed */
+extern volatile DWORD ph_restore_tid;          /* the crash path's thread */
+extern volatile LONG ph_force;                 /* go on without a shared mutex somebody does not give back */
+int  ph_restoring(void);                       /* called on the crash path */
+void ph_lock(CRITICAL_SECTION *c);
+int  ph_take(HANDLE mutex);                    /* 0 = go on; ReleaseMutex afterwards either way */
 
 /* ---------- low level hardware access (hw/drv.c) ---------- */
 typedef struct ph_drv {
@@ -214,8 +237,8 @@ int  wp_write(const GUID *sub, const GUID *set, DWORD ac, DWORD dc);
 int  wp_write_both(const GUID *sub, const GUID *set, DWORD v);
 int  wp_write_owned(const GUID *sub, const GUID *set, DWORD ac, DWORD dc, ph_ctl *owner); /* put back when owner goes to Default */
 void wp_commit(void);                 /* PowerSetActiveScheme(current) once after batch */
-int  wp_set_overlay(const GUID *ov);  /* power mode slider */
-extern const GUID GUID_SUB_PROCESSOR_, GUID_SUB_NONE_;
+void wp_release(ph_ctl *c);           /* release of a row that owns power settings */
+extern const GUID GUID_SUB_PROCESSOR_, GUID_SUB_NONE_, GUID_SUB_IGFX_;
 int  wp_set_epp(int cls, int pct);             /* cls 0 = base (E or all), 1 = "...1" (P), -1 = both */
 int  wp_get_epp(int cls);                      /* -1 unknown */
 int  wp_set_cores(int cls, int min_pct, int max_pct); /* core parking CPMIN/CPMAXCORES(1) */
@@ -391,6 +414,7 @@ void plugins_crash_note(EXCEPTION_POINTERS *ep);   /* crash filter, on the fault
 #define WM_PH_FGCHANGE (WM_APP + 5)
 #define WM_PH_HOLD     (WM_APP + 6)     /* wParam HOLD_* source, lParam 1 down / 0 up */
 #define WM_PH_UPDATE   (WM_APP + 7)     /* wParam plugin, lParam its phx_control */
+#define TM_FANS        13               /* timer of g_main, run by fans.c */
 extern HWND g_main;
 extern HINSTANCE g_inst;
 void app_tray_update(void);
@@ -436,10 +460,12 @@ int  ph_power_read(ph_power *p);                /* 0 if anything was read */
 int  ph_battery_mw(void);                       /* the battery's discharge rate alone, -1 on AC */
 int  ph_power_total(const ph_power *p, int *src);   /* battery, else package + GPU; -1 */
 
-/* ---------- fan curves (fans.c) ---------- */
-/* A fan whose owner (the GPD backend, the plugin host) offers a "Curve" mode. The
-   curve sets the duty from the CPU temperature about once a second on the main
-   thread; it hands the fan back to the firmware when the temperature cannot be read. */
+/* ---------- fans (fans.c) ---------- */
+/* The Fan mode of the GPD backend and of plugin fans. A curve sets the duty from the CPU
+   temperature about once a second on the main thread; it hands the fan back to the firmware
+   when the temperature cannot be read. A manual speed gives way to 100 % while the CPU is
+   too hot. Curve is last so saved modes from before it keep their meaning. */
+enum { FM_AUTO, FM_MANUAL, FM_FULL, FM_CURVE };
 #define FAN_PTS 7                           /* curve points at 30, 40 ... 90 °C */
 typedef struct ph_fan ph_fan;
 struct ph_fan {
@@ -448,21 +474,23 @@ struct ph_fan {
     int   min_pct;
     int  (*duty)(ph_fan *f, int pct);       /* manual duty; 0 = ok */
     int  (*autom)(ph_fan *f);               /* back to the firmware */
+    int  (*busy)(ph_fan *f);                /* optional, once a second: 1 = leave the fan alone now */
     void *ctx;
     /* fans.c */
     char     cfg_key[80];                   /* [global] key holding the curve, "20,25,..." */
     uint8_t  pt[FAN_PTS];                   /* duty % at each point */
-    int      on, cur, fails, firmware, temp;
+    int      on, fixed, hot, cur, fails, firmware, temp;
     uint64_t last_set;
     ph_ctl   row;                           /* the CT_CURVE row, shown in Curve mode */
 };
+int  fan_use(ph_fan *f, int mode, int pct); /* set of a Fan mode row; pct for Manual */
+void fan_release(ph_fan *f);                /* its release */
 int  fan_point_temp(int i);                 /* °C of point i */
 void fan_curve_add(ph_fan *f, const char *cfg_key, int16_t order, uint16_t flags);  /* registers f->row */
-void fan_curve_use(ph_fan *f, int on);      /* the owner's Fan mode went to Curve (1) or away (0) */
 int  fan_curve_eval(const ph_fan *f, int temp);
 void fan_curve_point(ph_fan *f, int i, int pct, int save);   /* an edit from the UI */
-void fans_tick(void);                       /* about once a second, main thread */
-void fans_stop(void);                       /* exit and crash: the curves never touch a fan again */
+void fans_tick(void);                       /* TM_FANS, about once a second while a fan needs it, main thread */
+void fans_stop(void);                       /* exit and crash: nothing here touches a fan again */
 void ph_set_cpu_temp_reader(int (*fn)(int *celsius));        /* by the CPU backend that can read it */
 int  ph_cpu_temp(int *celsius);             /* 0 = ok */
 

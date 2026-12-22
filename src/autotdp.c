@@ -1258,17 +1258,13 @@ void autotdp_stop(void)
 
 /* Crash path. autotdp_stop would wait forever if the worker is the thread that
    crashed (it sits in the crash filter), and it re-applies user values through
-   callbacks that may be what crashed. Only take the caps off, and only built-in
-   ones: the plugin host resets plugin domains itself, without calling a plugin
-   that crashed or waiting on a lock the crashed thread holds. */
+   callbacks that may be what crashed. The worker only has to stop: the backends
+   take off its caps with everything else they changed. */
 void autotdp_crash_release(DWORD crashed_tid)
 {
     if (!running) return;
     if (stop_ev) SetEvent(stop_ev);
-    if (thr && GetThreadId(thr) != crashed_tid) WaitForSingleObject(thr, 1000);
-    if (dc.d && !dc.d->plugin) dom_release(&dc);
-    if (dg.d && !dg.d->plugin) dom_release(&dg);
-    kn_restore();
+    if (thr && GetThreadId(thr) != crashed_tid) WaitForSingleObject(thr, 500);
     InterlockedExchange(&running, 0);
 }
 

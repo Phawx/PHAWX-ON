@@ -1,5 +1,6 @@
 /* ctl.exe <command>: does to a running Phawx ON what Windows, a pad or a user would.
-   power | resume | endsession | profile | toggle | quit | hk <2..5> | nav <IN_*> | hold <ms> | fg <title> | msg <n> <w> <l> */
+   power | resume | endsession | profile | toggle | quit | hk <2..5> | nav <IN_*> | hold <ms> | fg <title> | msg <n> <w> <l>
+   crash: a thread of it that runs into a bad address | holdec <ms>: another program holds the fan controller's mutex */
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,7 +19,20 @@ int main(int c, char **v)
         Sleep(200);
         return GetForegroundWindow() == g ? 0 : 1;
     }
+    if (IS("holdec")) {
+        HANDLE m = CreateMutexW(NULL, FALSE, L"Global\\Access_EC");
+        WaitForSingleObject(m, 5000);
+        Sleep(ARG(2));
+        ReleaseMutex(m);
+        return 0;
+    }
     if (!w) { puts("not running"); return 1; }
+    if (IS("crash")) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(w, &pid);
+        HANDLE p = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
+        return CreateRemoteThread(p, NULL, 0, (LPTHREAD_START_ROUTINE)(ULONG_PTR)16, NULL, 0, NULL) ? 0 : 1;
+    }
     if (IS("power")) SendMessageW(w, WM_POWERBROADCAST, PBT_APMPOWERSTATUSCHANGE, 0);
     else if (IS("resume")) SendMessageW(w, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC, 0);
     else if (IS("endsession")) SendMessageW(w, WM_ENDSESSION, 1, 0);

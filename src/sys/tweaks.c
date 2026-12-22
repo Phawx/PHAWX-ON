@@ -1,7 +1,7 @@
 #include "phawx.h"
 #include <powrprof.h>
 
-#define DEL 0xFFFFFFFFu
+#define DEL RV_NONE
 #define UNK 0xFFFFFFFEu
 
 typedef struct { HKEY root; const wchar_t *path, *name; } regval;
@@ -90,23 +90,47 @@ static int t_get(ph_ctl *c, int32_t *out)
     return -1;
 }
 
+/* the originals are in the journal (restore.c), also across runs */
+static int each(const tweak *t, int (*fn)(const ph_rv *r))
+{
+    int n = 0;
+    for (int i = 0; i < 2 && t->rv[i].name; i++) {
+        ph_rv r = { t->rv[i].root, t->rv[i].path, t->rv[i].name, 0, 0, NULL };
+        int k = fn(&r);
+        if (k < 0) return -1;
+        n += k;
+    }
+    return n;
+}
+
+static int back(const ph_rv *r) { return rv_back(r, NULL); }
+
+static DWORD to_set;
+static int put(const ph_rv *r) { return rv_set(r, to_set); }
+
 static int t_set(ph_ctl *c, int32_t pos)
 {
     const tweak *t = c->ctx;
     if (pos < 0 || pos >= npos(t)) return -1;
     int32_t old = -1;
     t_get(c, &old);
-    DWORD v = t->vals[pos], cur;
-    for (int i = 0; i < 2 && t->rv[i].name; i++) {
-        const regval *r = &t->rv[i];
-        if (v == DEL) {
-            if (reg_del_value(r->root, r->path, r->name) && !reg_get_dword(r->root, r->path, r->name, &cur)) return -1;
-        } else if (reg_set_dword(r->root, r->path, r->name, v)) {
-            return -1;
-        }
-    }
+    to_set = t->vals[pos];
+    if (each(t, put)) return -1;
     if (old != pos && t->reboot) ui_toast(L"Restart Windows to apply");
     return 0;
+}
+
+static void t_release(ph_ctl *c)
+{
+    const tweak *t = c->ctx;
+    if (each(t, back) > 0 && t->reboot) ui_toast(L"Restart Windows to apply");
+}
+
+static int sub_reboot(const ph_ctl *c, wchar_t *b, int n)
+{
+    (void)c;
+    lstrcpynW(b, L"Stays after exit, needs a Windows restart", n);
+    return TONE_DIM;
 }
 
 static int t_probe(void) { return 1; }
@@ -121,16 +145,30 @@ static int t_init(void)
         if (t->build_min && build && build < t->build_min) continue;
         if (t->build_max && (!build || build > t->build_max)) continue;
         if (t->avail && !t->avail()) continue;
+        /* left by a run that was ended */
+        if (!t->reboot) each(t, back);
         ctls[n] = (ph_ctl){
             .key = t->key, .label = t->label, .type = t->choices ? CT_CHOICE : CT_TOGGLE,
             .page = PG_SYSTEM, .order = (int16_t)(3001 + i),
-            .flags = (uint16_t)(CF_OPTIONAL | CF_NOSAVE | t->flags),
-            .choices = t->choices, .get = t_get, .set = t_set, .ctx = (void *)t,
+            .flags = (uint16_t)(CF_OPTIONAL | (t->reboot ? CF_NOSAVE : 0) | t->flags), .sub = t->reboot ? sub_reboot : NULL,
+            .choices = t->choices, .get = t_get, .set = t_set, .release = t_release, .ctx = (void *)t,
         };
+        /* it stays between runs, so an earlier run's change still is this row's: Default can undo it */
+        if (t->reboot && each(t, rv_held) > 0 && t_get(&ctls[n], &ctls[n].val) == 0) ctls[n].active = 1;
         n++;
     }
     if (n > 1) ph_register_ctls(ctls, n);
     return 0;
+}
+
+/* what works at once goes back on exit and is set again at the next start; what needs a
+   restart to work would never take effect that way, so it stays */
+static void t_shutdown(void)
+{
+    for (int i = 0; i < NT + 1; i++) {
+        const tweak *t = ctls[i].ctx;
+        if (t && !t->reboot) each(t, back);
+    }
 }
 
 ph_backend bk_tweaks = {
@@ -139,7 +177,7 @@ ph_backend bk_tweaks = {
     BK_SYS,
     t_probe,
     t_init,
-    NULL,
+    t_shutdown,
     NULL,
     NULL,
     0

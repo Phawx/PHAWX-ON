@@ -80,6 +80,10 @@ X int nvmlDeviceSetGpuLockedClocks(void *d, u a, u b)
 }
 X int nvmlDeviceResetGpuLockedClocks(void *d)
 {
+    if (st1("hang_nv")) { /* a library that its own crash left locked */
+        hlog("HANG in nvml");
+        Sleep(INFINITE);
+    }
     st_set("nv_max", 0);
     hlog("NV lock released");
     return 0;

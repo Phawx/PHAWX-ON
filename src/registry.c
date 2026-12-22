@@ -101,6 +101,7 @@ void ph_ctl_reset(ph_ctl *c)
     c->active = 0;
     c->val = c->def;
     c->dirty = 1;
+    c->flags &= (uint16_t)~CF_KEPT;
     if (!(c->flags & CF_OPTIONAL) && c->set) {
         L();
         c->set(c, c->def);
@@ -177,18 +178,22 @@ void ph_backends_init(void)
     }
 }
 
-/* Built-in hardware first, so a plugin that faults cannot stop it, then plugins
-   while PawnIO is still open, then the driver. The crash handler runs this again
-   for whatever a fault interrupted: a built-in is never called twice, the plugin
-   host skips plugins that are done or that crashed. */
+/* First what matters most and needs only PawnIO or Windows (the fan, the CPU's limits, the
+   power plan), then what calls into a graphics driver, then the plugins while PawnIO is
+   still open, then the driver. After a crash this runs again for whatever a fault or a hang
+   interrupted: a built-in is never called twice, the plugin host skips plugins that are
+   done or that crashed. ph_shutdown_n tells the crash handler that it still gets on. */
+volatile LONG ph_shutdown_n;
+
 void ph_backends_shutdown(void)
 {
-    for (int pass = 0; pass < 3; pass++)
+    static const uint8_t pass_of[BK_PLUGIN + 1] = { [BK_DRIVER] = 4, [BK_SYS] = 1, [BK_GPU] = 2, [BK_PLUGIN] = 3 };
+    for (int pass = 0; pass < 5; pass++)
         for (int i = PH_ARRAY(ph_backends) - 2; i >= 0; i--) {
             ph_backend *b = ph_backends[i];
-            int k = b->kind == BK_PLUGIN ? 1 : b->kind == BK_DRIVER ? 2 : 0;
-            if (k != pass) continue;
-            if (k == 1 ? !b->alive : !InterlockedExchange(&b->alive, 0)) continue;
+            if (pass_of[b->kind] != pass) continue;
+            InterlockedExchange(&ph_shutdown_n, ph_shutdown_n + 1);
+            if (pass == 3 ? !b->alive : !InterlockedExchange(&b->alive, 0)) continue;
             if (b->shutdown) b->shutdown();
             b->alive = 0;
         }

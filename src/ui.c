@@ -485,7 +485,8 @@ static void reset_sel(void)
     cfg_dc_clear(c, eset());
     cfg_mark_dirty();
     wchar_t m[96];
-    ph_swprintf(m, PH_ARRAY(m), bat ? L"%s on battery: same as plugged in" : L"%s set to Default",
+    ph_swprintf(m, PH_ARRAY(m), bat ? L"%s on battery: same as plugged in" : (c->flags & CF_KEPT) ?
+                L"%s stays until Windows restarts" : L"%s set to Default",
                 c->label ? c->label : L"Setting");
     ui_toast(m);
     rebuild();
@@ -865,6 +866,7 @@ static COLORREF value_text(int i, wchar_t *b, int n)
     if (c->type == CT_INFO) { fmt_val(c, hwok[i] ? hwv[i] : c->val, b, n); return C_TEXT; }
     if (c->type == CT_ACTION) { if (c->fmt) c->fmt(c, c->val, b, n); return C_DIM; }
     if ((c->flags & CF_OPTIONAL) && !vact(c)) {
+        if ((c->flags & CF_KEPT) && in_force(c)) { lstrcpynW(b, L"Stays until restart", n); return C_DIM; }
         if (hwok[i] && in_force(c)) {
             wchar_t t[64];
             fmt_val(c, hwv[i], t, PH_ARRAY(t));

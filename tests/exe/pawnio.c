@@ -32,8 +32,11 @@ static unsigned long long msr(unsigned m)
     case 0x1A2:
         return 100u << 16;
     case 0x1B1:
-    case 0x19C:
-        return 0x80000000u | (40u << 16);
+    case 0x19C: { /* "cputemp" in degrees C, 60 */
+        unsigned long long t = 60;
+        st_get("cputemp", &t);
+        return 0x80000000u | ((100 - t) << 16);
+    }
     case 0x611:
         return (unsigned long long)(GetTickCount64() * 10) * 16384 / 1000;
     case 0xE7:
@@ -51,14 +54,18 @@ static int st1(const char *k)
 static int ec_cmd = 0, ec_step = 0;
 static unsigned char ec_a, ec_out;
 static int ec_obf = 0;
+static int st1(const char *k);
 static unsigned char ecr(unsigned a)
 {
     char k[16];
     unsigned long long v;
     sprintf(k, "ec_%02x", a);
     if (st_get(k, &v)) return (unsigned char)v;
-    if (a == 0x78) return 0x0B;
-    if (a == 0x79) return 0xB8;
+    if (a == 0x78 || a == 0x79) { /* the fan's RPM: 3000 on automatic, else it follows byte 7a unless "fan_dead 1" */
+        unsigned rpm = 3000, d = ecr(0x7A);
+        if (d && !st1("fan_dead")) rpm = d * 5500 / 244;
+        return (unsigned char)(a == 0x78 ? rpm >> 8 : rpm);
+    }
     return 0;
 }
 X HRESULT WINAPI pawnio_execute(HANDLE h, PCSTR fn, const ULONG64 *in, SIZE_T ni, ULONG64 *out, SIZE_T no, PSIZE_T r)
