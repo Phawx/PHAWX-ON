@@ -103,6 +103,32 @@ X DWORD WINAPI PowerGetEffectiveOverlayScheme(GUID *g)
     if (v == 2) *g = P;
     return 0;
 }
+/* Windows 11 has a call for each power source; "win10 1" = they fail */
+static DWORD src_set(const char *k, const GUID *g)
+{
+    unsigned long long old = 0;
+    if (st_get("win10", &old) && old) return 50;
+    st_set(k, g->Data1 == 0x961cc777 ? 1 : g->Data1 == 0xded574b5 ? 2 : 0);
+    hlog("POWER MODE %s = %08lx", k, g->Data1);
+    return 0;
+}
+static DWORD src_get(const char *k, GUID *g)
+{
+    static const DWORD id[] = {0, 0x961cc777, 0xded574b5};
+    unsigned long long v = 0;
+    if (st_get("win10", &v) && v) return 50;
+    GUID e = {0x961cc777, 0x2547, 0x4f9d, {0x81, 0x74, 0x7d, 0x86, 0x18, 0x1b, 0x8a, 0x7a}},
+         p = {0xded574b5, 0x45a0, 0x4f42, {0x87, 0x37, 0x46, 0x34, 0x5c, 0x09, 0xc2, 0x38}};
+    v = 0;
+    st_get(k, &v);
+    memset(g, 0, 16);
+    if (id[v % 3]) *g = v == 1 ? e : p;
+    return 0;
+}
+X DWORD WINAPI PowerSetUserConfiguredACPowerMode(const GUID *g) { return src_set("ov_ac", g); }
+X DWORD WINAPI PowerSetUserConfiguredDCPowerMode(const GUID *g) { return src_set("ov_dc", g); }
+X DWORD WINAPI PowerGetUserConfiguredACPowerMode(GUID *g) { return src_get("ov_ac", g); }
+X DWORD WINAPI PowerGetUserConfiguredDCPowerMode(GUID *g) { return src_get("ov_dc", g); }
 static BOOL WINAPI my_gsps(SYSTEM_POWER_STATUS *s)
 {
     memset(s, 0, sizeof *s);
