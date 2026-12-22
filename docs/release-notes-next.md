@@ -2,7 +2,7 @@
 
 Not released. The version number, `RELEASE_NOTES.md` and the release itself are still open.
 
-This version adds what the TDP Bat Menu could do and Phawx ON could not, and it teaches AutoTDP to use it. Everything was tried on simulated hardware only, not on real devices yet. Each hardware setting starts at Default, so nothing changes until you set it.
+This version adds the clock, voltage, display and sleep controls that were still missing, and AutoTDP uses the clocks among them. Everything was tried on simulated hardware only, not on real devices yet. Each hardware setting starts at Default, so nothing changes until you set it.
 
 New: AutoTDP
 - **Test clocks** (CPU page). Measures where the clocks of your PC stop adding speed and where they stop saving energy, for the CPU, the GPU and the uncore, and keeps AutoTDP between them. It takes direct control of the hardware for about two minutes: do not use the PC until it is done.
