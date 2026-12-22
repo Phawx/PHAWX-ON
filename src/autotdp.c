@@ -214,6 +214,13 @@ static void dom_release(dom *x)
     x->applied = -1;
 }
 
+/* Outside a game: only a maximum the user set stays. */
+static void dom_idle(dom *x, int force)
+{
+    if (x->d && x->ceil < x->d->max_mhz) dom_apply(x, force);
+    else dom_release(x);
+}
+
 static int dom_raise(dom *x, float factor, int min_steps)
 {
     if (!x->d || x->cur >= x->ceil) return 0;
@@ -1168,8 +1175,8 @@ static DWORD WINAPI worker(LPVOID p)
         }
         if (!game) {
             full_speed();
-            dom_apply(&dc, force);
-            dom_apply(&dg, force);
+            dom_idle(&dc, force);
+            dom_idle(&dg, force);
             kn_apply(0);
             publish(now, target, 0.0f, -1, -1.0f, 0);
             continue;

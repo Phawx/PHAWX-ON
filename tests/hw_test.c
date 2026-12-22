@@ -32,6 +32,7 @@ void *ph_alloc(size_t n) { return calloc(1, n); }
 void ph_free(void *p) { free(p); }
 void cpuidex(uint32_t l, uint32_t s, uint32_t r[4]) { memset(r, 0, 16); }
 int cfg_get_int(const char *s, const char *k, int def) { return def; }
+int32_t ph_ask_above(int32_t start, int32_t rated) { return start; }
 void cfg_set_int(const char *s, const char *k, int v) {}
 int cfg_set_str(const char *s, const char *k, const char *v) { return 0; }
 int cfg_get_str(const char *s, const char *k, char *o, int n) { return 0; }

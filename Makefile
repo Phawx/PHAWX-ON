@@ -72,7 +72,7 @@ dist: $(OUT) $(PLUGINS)
 # SIM_SRC = the src folder of another version to compare it with; SIM_ARGS: see the top of the file
 SIM_SRC ?= src
 SIM = build/autotdp_sim.exe
-$(SIM): tests/autotdp_sim.c tests/sim_fps.c tests/sim.h $(SIM_SRC)/autotdp.c $(SIM_SRC)/fps.c $(SIM_SRC)/phawx.h
+$(SIM): tests/autotdp_sim.c tests/sim_fps.c tests/sim.h $(SIM_SRC)/autotdp.c $(SIM_SRC)/fps.c $(wildcard $(SIM_SRC)/foreground.c) $(SIM_SRC)/phawx.h
 	@mkdir -p build
 	$(CC) -O2 -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type \
 		-DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -I$(SIM_SRC) -o $@ tests/autotdp_sim.c tests/sim_fps.c -luser32

@@ -45,6 +45,9 @@ static LONG_PTR f_style(HWND w, int i);
 #define GetWindowLongPtrW f_style
 #undef GetWindowLongW
 #define GetWindowLongW f_style
+#if __has_include("foreground.c")
+#include "foreground.c"
+#endif
 #include "fps.c"
 #undef CreateEventW
 #undef SetEvent

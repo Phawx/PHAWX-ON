@@ -133,6 +133,7 @@ int main(void)
 {
     ph_register_ctls(t_ctls, PH_ARRAY(t_ctls));
     ph_register_ctl(&hz);
+    bk_intel.init();
     test_writes();
     test_monitor();
     test_kept();

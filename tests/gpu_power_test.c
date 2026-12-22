@@ -119,6 +119,14 @@ int wp_read(const GUID *s, const GUID *g, int dc, DWORD *v) { (void)s; (void)g; 
 int wp_write_owned(const GUID *s, const GUID *g, DWORD a, DWORD d, ph_ctl *o) { (void)s; (void)g; (void)a; (void)d; (void)o; return -1; }
 int wp_write_both(const GUID *s, const GUID *g, DWORD v) { (void)s; (void)g; (void)v; return -1; }
 void wp_commit(void) {}
+void wp_release(ph_ctl *c) { (void)c; }
+const GUID GUID_SUB_IGFX_;
+int jr_get(int boot, const wchar_t *name, void *d, DWORD n) { (void)boot; (void)name; (void)d; (void)n; return 0; }
+void jr_put(int boot, const wchar_t *name, const void *d, DWORD n) { (void)boot; (void)name; (void)d; (void)n; }
+int rv_set(const ph_rv *r, DWORD v) { (void)r; (void)v; return -1; }
+int rv_back(const ph_rv *r, DWORD *was) { (void)r; (void)was; return 0; }
+int ph_restoring(void) { return 0; }
+void ph_lock(CRITICAL_SECTION *c) { EnterCriticalSection(c); }
 int ph_exe_dir(wchar_t *o, int n) { (void)o; (void)n; return -1; }
 
 extern ph_backend bk_amdgpu, bk_intelgpu;

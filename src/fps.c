@@ -69,7 +69,7 @@ static int        stall_ms;
 static frame     ring[RING];
 static int       rhead, rcount;
 static uint32_t  frames_total;
-static DWORD     cur_pid, own_pid;
+static DWORD     cur_pid;
 static int       tracking, is_game, has_prof;
 static volatile LONG profiles_new;      /* a profile was saved: look again */
 static wchar_t   cur_exe[64];
@@ -293,40 +293,6 @@ fail:
     return -1;
 }
 
-static void exe_of(DWORD pid, wchar_t *out, int n)
-{
-    wchar_t p[MAX_PATH];
-    DWORD cch = MAX_PATH;
-    out[0] = 0;
-    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!h) return;
-    if (QueryFullProcessImageNameW(h, 0, p, &cch)) {
-        wchar_t *s = wcsrchr(p, L'\\');
-        lstrcpynW(out, s ? s + 1 : p, n);
-    }
-    CloseHandle(h);
-}
-
-static BOOL CALLBACK afh_child(HWND w, LPARAM l)
-{
-    DWORD *p = (DWORD *)l, pid = 0;
-    GetWindowThreadProcessId(w, &pid);
-    if (pid && pid != p[1]) { p[0] = pid; return FALSE; }
-    return TRUE;
-}
-
-static int ignored(const wchar_t *exe)
-{
-    static const wchar_t *names[] = {
-        L"explorer.exe", L"dwm.exe", L"csrss.exe", L"ShellExperienceHost.exe", L"StartMenuExperienceHost.exe",
-        L"SearchHost.exe", L"SearchApp.exe", L"TextInputHost.exe", L"LockApp.exe", L"ShellHost.exe"
-    };
-    if (!exe[0]) return 1;
-    for (int i = 0; i < PH_ARRAY(names); i++)
-        if (!lstrcmpiW(exe, names[i])) return 1;
-    return 0;
-}
-
 static void reset_ring(void)
 {
     rhead = rcount = 0;
@@ -362,19 +328,9 @@ static int full_screen(HWND w)
 static void check_fg(uint64_t now)
 {
     HWND w = GetForegroundWindow();
-    DWORD pid = 0;
+    DWORD pid;
     wchar_t exe[64];
-    if (w) GetWindowThreadProcessId(w, &pid);
-    if (!pid || pid == own_pid) return;
-    exe_of(pid, exe, PH_ARRAY(exe));
-    if (!lstrcmpiW(exe, L"ApplicationFrameHost.exe")) {
-        DWORD p[2] = { 0, pid };
-        EnumChildWindows(w, afh_child, (LPARAM)p);
-        if (!p[0]) return;
-        pid = p[0];
-        exe_of(pid, exe, PH_ARRAY(exe));
-    }
-    if (ignored(exe)) return;
+    if (ph_fg_app(&pid, exe, PH_ARRAY(exe)) != FG_APP || GetForegroundWindow() != w) return;
     int new_pid = pid != cur_pid;
     if (new_pid) {
         if (tracking && cur_pid) pm.untrack(sess, cur_pid);
@@ -547,7 +503,6 @@ static DWORD WINAPI worker(LPVOID u)
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);
     qpf = (double)f.QuadPart;
-    own_pid = GetCurrentProcessId();
     for (;;) {
         if (!autotdp_running() && !ui_visible()) {
             if (!idle) {
