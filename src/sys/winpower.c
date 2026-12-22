@@ -37,6 +37,9 @@ DG(G_LATUNPARK,      0x616cdaa5, 0x695e, 0x4545, 0x97, 0xad, 0x97, 0xdc, 0x2d, 0
 DG(G_LATUNPARK1,     0x616cdaa5, 0x695e, 0x4545, 0x97, 0xad, 0x97, 0xdc, 0x2d, 0x1b, 0xdd, 0x89);
 DG(G_PERFCHECK,      0x4d2b0152, 0x7d5c, 0x498b, 0x88, 0xe2, 0x34, 0x34, 0x53, 0x92, 0xa2, 0xc5);
 
+/* the Intel graphics driver's settings (gpu/intel.c) */
+const GUID GUID_SUB_IGFX_ = { 0x44f3beca, 0xa7c0, 0x460e, { 0x9d, 0xf2, 0xbb, 0x8b, 0x99, 0xe0, 0xcb, 0xa6 } };
+
 DG(OV_BEST_EFF,      0x961cc777, 0x2547, 0x4f9d, 0x81, 0x74, 0x7d, 0x86, 0x18, 0x1b, 0x8a, 0x7a);
 DG(OV_BALANCED,      0x00000000, 0x0000, 0x0000, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
 DG(OV_BEST_PERF,     0xded574b5, 0x45a0, 0x4f42, 0x87, 0x37, 0x46, 0x34, 0x5c, 0x09, 0xc2, 0x38);
@@ -45,7 +48,7 @@ DG(OV_BEST_PERF,     0xded574b5, 0x45a0, 0x4f42, 0x87, 0x37, 0x46, 0x34, 0x5c, 0
 #define COMMIT_GAP_MS 250
 #define MAX_TOUCH 64
 
-typedef DWORD (WINAPI *pfn_set_ov)(GUID);
+typedef DWORD (WINAPI *pfn_set_ov)(const GUID *);     /* the old one takes a GUID by value: the same call on x64 */
 typedef DWORD (WINAPI *pfn_get_ov)(GUID *);
 
 typedef struct {
@@ -63,18 +66,21 @@ static PTP_TIMER ctimer;
 static int armed, pending;
 static uint64_t last_commit;
 
-#define JKEY L"Software\\PhawxON"
 #define JVAL L"PowerRestore"
 #define JOV  L"OverlayRestore"
 
 typedef struct { GUID scheme, sub, set; DWORD ac, dc; } jrec;
 static int jdirty;
 
-static pfn_set_ov p_set_ov;
-static pfn_get_ov p_get_ov;
-static int ov_resolved, ov_saved, ov_mod;
-static GUID ov_orig;
-static ph_ctl *ov_owner;
+/* The power mode. Windows keeps one for each power source. Windows 11 has a call for each
+   ([0] plugged in, [1] on battery); the undocumented older ones are taken to change only the
+   source in use, so the other one's original waits until that source is back, if need be in
+   the next run. */
+static pfn_set_ov p_set_ov, p_set_src[2];
+static pfn_get_ov p_get_ov, p_get_src[2];
+static int ov_resolved;
+static struct { GUID orig[2]; DWORD mod; } ov;      /* mod: a bit for each source that was changed */
+static ph_ctl *ov_ctl;
 
 static BOOL CALLBACK lock_init(PINIT_ONCE o, PVOID p, PVOID *ctx)
 {
@@ -83,7 +89,7 @@ static BOOL CALLBACK lock_init(PINIT_ONCE o, PVOID p, PVOID *ctx)
     return TRUE;
 }
 
-static void LK(void) { InitOnceExecuteOnce(&wl_once, lock_init, NULL, NULL); EnterCriticalSection(&wl); }
+static void LK(void) { InitOnceExecuteOnce(&wl_once, lock_init, NULL, NULL); ph_lock(&wl); }
 static void UL(void) { LeaveCriticalSection(&wl); }
 
 static int active_scheme(GUID *g)
@@ -124,10 +130,8 @@ static void journal_sync(void)
         r[n].dc = tt[i].dc;
         n++;
     }
-    if (n) reg_set_bin(HKEY_CURRENT_USER, JKEY, JVAL, r, (DWORD)(n * sizeof r[0]));
-    else reg_del_value(HKEY_CURRENT_USER, JKEY, JVAL);
-    if (ov_mod && ov_saved) reg_set_bin(HKEY_CURRENT_USER, JKEY, JOV, &ov_orig, sizeof ov_orig);
-    else reg_del_value(HKEY_CURRENT_USER, JKEY, JOV);
+    jr_put(JR_ANY, JVAL, r, (DWORD)(n * sizeof r[0]));
+    jr_put(JR_ANY, JOV, &ov, ov.mod ? sizeof ov : 0);
 }
 
 static wtouch *find_touch(const GUID *sch, const GUID *sub, const GUID *set)
@@ -221,6 +225,32 @@ static void resolve_ov(void)
     p_set_ov = (pfn_set_ov)(void *)GetProcAddress(m, "PowerSetActiveOverlayScheme");
     p_get_ov = (pfn_get_ov)(void *)GetProcAddress(m, "PowerGetEffectiveOverlayScheme");
     if (!p_get_ov) p_get_ov = (pfn_get_ov)(void *)GetProcAddress(m, "PowerGetActualOverlayScheme");
+    p_set_src[0] = (pfn_set_ov)(void *)GetProcAddress(m, "PowerSetUserConfiguredACPowerMode");
+    p_set_src[1] = (pfn_set_ov)(void *)GetProcAddress(m, "PowerSetUserConfiguredDCPowerMode");
+    p_get_src[0] = (pfn_get_ov)(void *)GetProcAddress(m, "PowerGetUserConfiguredACPowerMode");
+    p_get_src[1] = (pfn_get_ov)(void *)GetProcAddress(m, "PowerGetUserConfiguredDCPowerMode");
+}
+
+static int ov_set(int src, const GUID *g)
+{
+    if (p_set_src[src] && p_set_src[src](g) == ERROR_SUCCESS) return 0;
+    return src == !platform_on_ac() && p_set_ov && p_set_ov(g) == ERROR_SUCCESS ? 0 : -1;
+}
+
+static int ov_get(int src, GUID *g)
+{
+    if (p_get_src[src] && p_get_src[src](g) == ERROR_SUCCESS) return 0;
+    return src == !platform_on_ac() && p_get_ov && p_get_ov(g) == ERROR_SUCCESS ? 0 : -1;
+}
+
+/* every original that can be put back now */
+static void ov_back(void)
+{
+    for (int i = 0; i < 2; i++) {
+        if (!(ov.mod & (1u << i)) || ov_set(i, &ov.orig[i])) continue;
+        ov.mod &= ~(1u << i);
+        jdirty = 1;
+    }
 }
 
 static int deactivated(ph_ctl *o) { return o && !o->active; }
@@ -231,12 +261,7 @@ static void restore_deactivated(void)
     int has = active_scheme(&act) == 0;
     for (int i = 0; i < ntt; i++)
         if (tt[i].mod && deactivated(tt[i].owner)) restore_touch(&tt[i], has ? &act : NULL);
-    if (ov_mod && deactivated(ov_owner)) {
-        if (ov_saved && p_set_ov) p_set_ov(ov_orig);
-        ov_mod = 0;
-        ov_owner = NULL;
-        jdirty = 1;
-    }
+    if (ov.mod && deactivated(ov_ctl)) ov_back();
     journal_sync();
 }
 
@@ -268,25 +293,6 @@ void wp_commit(void)
     commit_locked();
     UL();
 }
-
-static int overlay_ex(const GUID *ov, ph_ctl *owner)
-{
-    resolve_ov();
-    if (!p_set_ov || !ov) return -1;
-    LK();
-    if (!ov_saved && p_get_ov && p_get_ov(&ov_orig) == ERROR_SUCCESS) ov_saved = 1;
-    if (!ov_mod && ov_saved) {
-        ov_mod = 1;
-        jdirty = 1;
-        journal_sync();
-    }
-    DWORD r = p_set_ov(*ov);
-    if (r == ERROR_SUCCESS) { ov_mod = 1; ov_owner = owner; }
-    UL();
-    return r == ERROR_SUCCESS ? 0 : -1;
-}
-
-int wp_set_overlay(const GUID *ov) { return overlay_ex(ov, NULL); }
 
 int wp_set_epp(int cls, int pct)
 {
@@ -342,6 +348,8 @@ static wpm M_LATP = { &G_LATPERF, &G_LATPERF1 }, M_LATU = { &G_LATUNPARK, &G_LAT
 static wpm M_PCHK = { &G_PERFCHECK, NULL };
 
 enum { A_HYB = 1, A_EPP = 2, A_OV = 4, A_FLAT = 8 };   /* A_FLAT: only on CPUs with one kind of core */
+
+static void reapply_shared(const ph_ctl *c);
 
 static int gen_set(ph_ctl *c, int32_t v)
 {
@@ -405,16 +413,25 @@ static const GUID *const ov_list[] = { &OV_BEST_EFF, &OV_BALANCED, &OV_BEST_PERF
 
 static int mode_set(ph_ctl *c, int32_t v)
 {
+    int src = !platform_on_ac(), r = -1;
+    DWORD bit = 1u << src;
     if (v < 0 || v >= PH_ARRAY(ov_list)) return -1;
-    return overlay_ex(ov_list[v], c);
+    LK();
+    if (!(ov.mod & bit) && ov_get(src, &ov.orig[src]) == 0) {
+        ov.mod |= bit;
+        jdirty = 1;
+        journal_sync();
+    }
+    if (ov.mod & bit) r = ov_set(src, ov_list[v]);
+    UL();
+    return r;
 }
 
 static int mode_get(ph_ctl *c, int32_t *out)
 {
     (void)c;
     GUID g;
-    resolve_ov();
-    if (!p_get_ov || p_get_ov(&g) != ERROR_SUCCESS) return -1;
+    if (ov_get(!platform_on_ac(), &g)) return -1;
     for (int i = 0; i < PH_ARRAY(ov_list); i++)
         if (IsEqualGUID(&g, ov_list[i])) { *out = i; return 0; }
     *out = 1;
@@ -451,24 +468,33 @@ static const wchar_t *const sched_ch[] = {
 };
 static const wchar_t *const mode_ch[] = { L"Best efficiency", L"Balanced", L"Best performance", NULL };
 
+/* Default: Windows' own value again at once, or what another row sets the same value to (the
+   EPP of all cores after that of the P-cores, the unparked minimum after the core count) */
+void wp_release(ph_ctl *c)
+{
+    LK();
+    restore_deactivated();
+    if (pending) arm_commit();
+    UL();
+    reapply_shared(c);
+}
+
 #define OPT   (CF_OPTIONAL | CF_PROFILE)
 #define OPTA  (CF_OPTIONAL | CF_PROFILE | CF_AUTOTDP)
 #define ADV   (CF_OPTIONAL | CF_ADVANCED)
 #define SL(k, l, pg, o, fl, lo, hi, st, dflt, u, f, m, a) \
     { .key = k, .label = l, .type = CT_SLIDER, .page = pg, .order = o, .flags = fl, .min = lo, .max = hi, \
-      .step = st, .def = dflt, .unit = u, .fmt = f, .get = gen_get, .set = gen_set, .ctx = &m, .arg = a }
+      .step = st, .def = dflt, .unit = u, .fmt = f, .get = gen_get, .set = gen_set, .release = wp_release, .ctx = &m, .arg = a }
 #define CH(k, l, pg, o, fl, ch, dflt, m, a) \
     { .key = k, .label = l, .type = CT_CHOICE, .page = pg, .order = o, .flags = fl, .choices = ch, .def = dflt, \
-      .get = gen_get, .set = gen_set, .ctx = &m, .arg = a }
+      .get = gen_get, .set = gen_set, .release = wp_release, .ctx = &m, .arg = a }
 #define TG(k, l, pg, o, fl, dflt, m, a) \
     { .key = k, .label = l, .type = CT_TOGGLE, .page = pg, .order = o, .flags = fl, .def = dflt, \
-      .fmt = fmt_onoff, .get = gen_get, .set = gen_set, .ctx = &m, .arg = a }
+      .fmt = fmt_onoff, .get = gen_get, .set = gen_set, .release = wp_release, .ctx = &m, .arg = a }
 #define HD(l, pg, o, fl, a) { .key = NULL, .label = l, .type = CT_HEADER, .page = pg, .order = o, .flags = fl, .arg = a }
 #define CO(k, l, o, w, a) \
     { .key = k, .label = l, .type = CT_SLIDER, .page = PG_QUICK, .order = o, .flags = OPTA, .min = 1, .max = 1, \
-      .step = 1, .def = 1, .fmt = fmt_cores, .get = cores_get, .set = cores_set, .ctx = &w, .arg = a }
-
-enum { I_FREQ0 = 3, I_FREQ1 = 4 };
+      .step = 1, .def = 1, .fmt = fmt_cores, .get = cores_get, .set = cores_set, .release = wp_release, .ctx = &w, .arg = a }
 
 static ph_ctl ctls[] = {
     SL("power.epp", L"Energy preference (EPP)", PG_QUICK, 50, OPTA, 0, 100, 5, 33, L"%", fmt_pct, M_EPP, A_EPP),
@@ -478,7 +504,7 @@ static ph_ctl ctls[] = {
     CO("cpu.cores", L"Cores", 55, W_CORES0, A_FLAT),
     CH("power.boost", L"Boost mode", PG_QUICK, 70, OPT, boost_ch, 2, M_BOOST, 0),
     { .key = "power.mode", .label = L"Power mode", .type = CT_CHOICE, .page = PG_QUICK, .order = 80, .flags = OPT,
-      .choices = mode_ch, .def = 1, .get = mode_get, .set = mode_set, .arg = A_OV },
+      .choices = mode_ch, .def = 1, .get = mode_get, .set = mode_set, .release = wp_release, .arg = A_OV },
 
     SL("cpu.freqcap", L"Max clock (Windows)", PG_CPU, 302, OPTA, 0, 6000, 100, 0, L"MHz", fmt_mhz, M_FREQ0, 0),
     SL("cpu.freqcap_p", L"P-core max clock", PG_CPU, 301, OPTA, 0, 6000, 100, 0, L"MHz", fmt_mhz, M_FREQ1, A_HYB),
@@ -514,6 +540,26 @@ static ph_ctl ctls[] = {
     SL("power.lathint_unpark", L"Latency hint unpark", PG_SYSTEM, 26, ADV, 0, 100, 5, 100, L"%", fmt_pct, M_LATU, 0),
     SL("power.perfcheck", L"Perf check interval", PG_SYSTEM, 27, ADV, 5, 100, 5, 30, NULL, fmt_ms, M_PCHK, 0),
 };
+
+static void reapply_shared(const ph_ctl *c)
+{
+    const GUID *hit[8], *const *g = c->ctx;     /* wpm and wcores both start with two settings */
+    int n = 0;
+    if (!g) return;
+    hit[n++] = g[0];
+    hit[n++] = g[1];
+    /* in the order ph_apply_all has them: a row that is set again can cover a later one */
+    for (int i = 0; i < PH_ARRAY(ctls); i++) {
+        ph_ctl *k = &ctls[i];
+        int m = 0;
+        g = k->ctx;
+        if (!k->active || !g || (k->flags & CF_HIDDEN) || autotdp_owns(k)) continue;
+        for (int j = 0; j < n; j++) m |= hit[j] && (hit[j] == g[0] || hit[j] == g[1]);
+        if (!m) continue;
+        k->set(k, k->val);
+        if (n + 2 <= PH_ARRAY(hit)) { hit[n++] = g[0]; hit[n++] = g[1]; }
+    }
+}
 
 /* ---------- Windows frequency cap clock domain ---------- */
 
@@ -558,9 +604,10 @@ static void restore_setting(const GUID *set)
 static int clk_reset(ph_clk *d)
 {
     (void)d;
-    for (int i = I_FREQ0; i <= I_FREQ1; i++) {
+    for (int i = 0; i < PH_ARRAY(ctls); i++) {
         ph_ctl *c = &ctls[i];
         const wpm *m = c->ctx;
+        if (m != &M_FREQ0 && m != &M_FREQ1) continue;
         if (c->active && !(c->flags & CF_HIDDEN)) gen_set(c, c->val);
         else restore_setting(m->g0);
     }
@@ -602,26 +649,56 @@ static int count_choices(const wchar_t *const *ch)
     return n;
 }
 
+/* Up to 1.5.0 the journal was under HKCU, where any program can write: taken over once, and
+   only settings of this page within their range. */
+static int known(const jrec *r)
+{
+    DWORD m = r->ac > r->dc ? r->ac : r->dc;
+    if (IsEqualGUID(&r->sub, &GUID_SUB_IGFX_)) return m <= 2;
+    for (int i = 0; i < PH_ARRAY(ctls) && IsEqualGUID(&r->sub, SUBP); i++) {
+        const ph_ctl *c = &ctls[i];
+        const GUID *const *g = c->ctx;
+        if (!g || (!IsEqualGUID(&r->set, g[0]) && !(g[1] && IsEqualGUID(&r->set, g[1])))) continue;
+        if (c->type == CT_CHOICE) return m < (DWORD)count_choices(c->choices);
+        return m <= (c->type == CT_TOGGLE ? 1u : c->set == cores_set || (c->unit && c->unit[0] == L'%') ? 100u : 1270000000u);
+    }
+    return 0;
+}
+
+static int take_over(jrec *r)
+{
+    static const wchar_t *const old = L"Software\\PhawxON";
+    DWORD sz = MAX_TOUCH * sizeof *r, g = sizeof ov.orig[0], n = 0;
+    if (cfg_get_int("global", "app.hklm", 0)) return 0;
+    cfg_set_int("global", "app.hklm", 1);
+    if (RegGetValueW(HKEY_CURRENT_USER, old, JVAL, RRF_RT_REG_BINARY, NULL, r, &sz) == ERROR_SUCCESS)
+        for (DWORD i = 0; i < sz / sizeof *r; i++) if (known(&r[i])) r[n++] = r[i];
+    if (RegGetValueW(HKEY_CURRENT_USER, old, JOV, RRF_RT_REG_BINARY, NULL, &ov.orig[!g_plat.on_ac], &g) == ERROR_SUCCESS)
+        for (int i = 0; i < PH_ARRAY(ov_list); i++)
+            if (IsEqualGUID(&ov.orig[!g_plat.on_ac], ov_list[i])) ov.mod = 1u << !g_plat.on_ac;
+    reg_del_value(HKEY_CURRENT_USER, old, JVAL);
+    reg_del_value(HKEY_CURRENT_USER, old, JOV);
+    RegDeleteKeyW(HKEY_CURRENT_USER, old);      /* nothing else was ever in it */
+    return (int)n;
+}
+
 static void journal_recover(void)
 {
     jrec r[MAX_TOUCH];
-    DWORD sz = sizeof r;
-    GUID act, ov;
+    GUID act;
     int has = active_scheme(&act) == 0, hit = 0;
-    if (RegGetValueW(HKEY_CURRENT_USER, JKEY, JVAL, RRF_RT_REG_BINARY, NULL, r, &sz) == ERROR_SUCCESS) {
-        for (DWORD i = 0; i < sz / sizeof r[0]; i++) {
-            write_pair(&r[i].scheme, &r[i].sub, &r[i].set, r[i].ac, r[i].dc);
-            if (has && IsEqualGUID(&r[i].scheme, &act)) hit = 1;
-        }
-        ph_log("winpower: restored %u settings left by an unclean exit", (unsigned)(sz / sizeof r[0]));
+    int n = jr_get(JR_ANY, JVAL, r, sizeof r) / (int)sizeof r[0];
+    if (jr_get(JR_ANY, JOV, &ov, sizeof ov) != sizeof ov) ov.mod = 0;
+    if (!n && !ov.mod) n = take_over(r);
+    for (int i = 0; i < n; i++) {
+        write_pair(&r[i].scheme, &r[i].sub, &r[i].set, r[i].ac, r[i].dc);
+        if (has && IsEqualGUID(&r[i].scheme, &act)) hit = 1;
     }
-    sz = sizeof ov;
-    if (RegGetValueW(HKEY_CURRENT_USER, JKEY, JOV, RRF_RT_REG_BINARY, NULL, &ov, &sz) == ERROR_SUCCESS &&
-        sz == sizeof ov && p_set_ov)
-        p_set_ov(ov);
+    if (n) ph_log("winpower: restored %d settings left by an unclean exit", n);
+    ov_back();
     if (hit) PowerSetActiveScheme(NULL, &act);
-    reg_del_value(HKEY_CURRENT_USER, JKEY, JVAL);
-    reg_del_value(HKEY_CURRENT_USER, JKEY, JOV);
+    jdirty = 1;
+    journal_sync();
 }
 
 /* 1.3 and before had "max unparked" in percent on the CPU page; it is now a count
@@ -654,8 +731,8 @@ static int wp_init(void)
     int hyb = g_plat.hybrid;
 
     if (hyb) {
-        ctls[I_FREQ0].label = L"E-core max clock";
         for (int i = 0; i < PH_ARRAY(ctls); i++) {
+            if (ctls[i].ctx == &M_FREQ0) ctls[i].label = L"E-core max clock";
             if (ctls[i].ctx == &M_CPMIN0) ctls[i].label = L"E-core min unparked";
         }
     }
@@ -669,7 +746,10 @@ static int wp_init(void)
             if (c->max < 2) hide = 1;       /* one core: nothing to choose */
         }
         if ((c->arg & A_EPP) && !g_plat.epp) hide = 1;
-        if ((c->arg & A_OV) && (!p_set_ov || !p_get_ov)) hide = 1;
+        if (c->arg & A_OV) {
+            ov_ctl = c;
+            if (!p_set_ov && !p_set_src[0]) hide = 1;
+        }
         if (c->ctx == &M_FREQ0 || c->ctx == &M_FREQ1) c->max = maxmhz;
         if (!hide && c->type != CT_HEADER) {
             int32_t v;
@@ -695,14 +775,14 @@ static void wp_tick(void)
     LK();
     for (int i = 0; i < ntt && !need; i++)
         if (tt[i].mod && deactivated(tt[i].owner)) need = 1;
-    if (ov_mod && deactivated(ov_owner)) need = 1;
+    if (ov.mod && deactivated(ov_ctl)) need = 1;
     if (need) commit_locked();
     UL();
 }
 
 static void wp_shutdown(void)
 {
-    if (ctimer) {
+    if (ctimer && !ph_restoring()) {    /* its callback may be what crashed, or wait for the thread that did */
         SetThreadpoolTimer(ctimer, NULL, 0, 0);
         WaitForThreadpoolTimerCallbacks(ctimer, TRUE);
         CloseThreadpoolTimer(ctimer);
@@ -713,9 +793,7 @@ static void wp_shutdown(void)
     GUID act;
     int has = active_scheme(&act) == 0;
     for (int i = 0; i < ntt; i++) restore_touch(&tt[i], has ? &act : NULL);
-    if (ov_mod && ov_saved && p_set_ov) p_set_ov(ov_orig);
-    ov_mod = 0;
-    ov_owner = NULL;
+    ov_back();
     if (pending && has) PowerSetActiveScheme(NULL, &act);
     pending = 0;
     jdirty = 1;

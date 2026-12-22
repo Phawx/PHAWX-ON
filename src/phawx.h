@@ -237,8 +237,8 @@ int  wp_write(const GUID *sub, const GUID *set, DWORD ac, DWORD dc);
 int  wp_write_both(const GUID *sub, const GUID *set, DWORD v);
 int  wp_write_owned(const GUID *sub, const GUID *set, DWORD ac, DWORD dc, ph_ctl *owner); /* put back when owner goes to Default */
 void wp_commit(void);                 /* PowerSetActiveScheme(current) once after batch */
-int  wp_set_overlay(const GUID *ov);  /* power mode slider */
-extern const GUID GUID_SUB_PROCESSOR_, GUID_SUB_NONE_;
+void wp_release(ph_ctl *c);           /* release of a row that owns power settings */
+extern const GUID GUID_SUB_PROCESSOR_, GUID_SUB_NONE_, GUID_SUB_IGFX_;
 int  wp_set_epp(int cls, int pct);             /* cls 0 = base (E or all), 1 = "...1" (P), -1 = both */
 int  wp_get_epp(int cls);                      /* -1 unknown */
 int  wp_set_cores(int cls, int min_pct, int max_pct); /* core parking CPMIN/CPMAXCORES(1) */

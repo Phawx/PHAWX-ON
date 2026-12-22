@@ -112,6 +112,9 @@ typedef struct {
 
 enum { C_HDR, C_NAME, C_MHZ, C_LOAD, C_PWR, C_TEMP, C_MAX, C_MIN, C_PL1, C_PL2, C_N };
 
+/* for the next run, should this one be ended: a range or limit read then would be ours */
+typedef struct { ctl_freq_range_t range; ctl_power_limits_t limits; int range_written, limits_written; } saved;
+
 typedef struct {
     ctl_device_adapter_handle_t dev;
     ctl_freq_handle_t freq;
@@ -120,12 +123,13 @@ typedef struct {
     int can_freq;
     int hw_min, hw_max;
     ctl_freq_range_t orig_range;
-    int have_orig_range, range_written;
+    int range_written;
     ctl_power_limits_t orig_limits;
     int limits_written;
     int user_min, user_max, clk_min, clk_max;
     int cur_min, cur_max;
     wchar_t name[64];
+    saved left;             /* what an ended run left */
     tsample ui, at;
     ph_ctl ctls[C_N];
     ph_clk clk;
@@ -139,8 +143,16 @@ static igpu *gpus[MAX_GPU];
 static int ngpu;
 static CRITICAL_SECTION cs;
 
-static void lk(void) { EnterCriticalSection(&cs); }
+static void lk(void) { ph_lock(&cs); }
 static void ulk(void) { LeaveCriticalSection(&cs); }
+
+static const wchar_t *jname(const igpu *g) { return g->integrated ? L"IntelGpu" : L"IntelArc"; }
+
+static void journal(const igpu *g)
+{
+    saved j = { g->orig_range, g->orig_limits, g->range_written, g->limits_written };
+    jr_put(JR_BOOT, jname(g), &j, g->range_written || g->limits_written ? sizeof j : 0);
+}
 
 static int apply_range(igpu *g)
 {
@@ -151,12 +163,11 @@ static int apply_range(igpu *g)
     ctl_freq_range_t r = { sizeof r, 0, -1.0, -1.0 };
     if (!mx && !mn) {
         if (!g->range_written) return 0;
-        if (g->have_orig_range) r = g->orig_range;
-        r.Size = sizeof r;
-        r.Version = 0;
+        r = g->orig_range;
         if (igcl.setrange(g->freq, &r) != CTL_OK) return -1;
         g->range_written = 0;
         g->cur_min = g->cur_max = 0;
+        journal(g);
         return 0;
     }
     if (mx) mx = PH_CLAMP(mx, g->hw_min, g->hw_max);
@@ -164,8 +175,14 @@ static int apply_range(igpu *g)
     if (g->range_written && mn == g->cur_min && mx == g->cur_max) return 0;
     r.min = mn ? (double)mn : -1.0;
     r.max = mx ? (double)mx : -1.0;
-    if (igcl.setrange(g->freq, &r) != CTL_OK) return -1;
+    int was = g->range_written;
     g->range_written = 1;
+    if (!was) journal(g);
+    if (igcl.setrange(g->freq, &r) != CTL_OK) {
+        g->range_written = was;
+        if (!was) journal(g);
+        return -1;
+    }
     g->cur_min = mn;
     g->cur_max = mx;
     return 0;
@@ -291,35 +308,53 @@ static int get_pl(ph_ctl *c, int32_t *o)
     return *o > 0 ? 0 : -1;
 }
 
+/* both limits as the rows want them, on top of the original ones */
+static int put_limits(igpu *g)
+{
+    const ph_ctl *s = &g->ctls[C_PL1], *b = &g->ctls[C_PL2];
+    ctl_power_limits_t l = g->orig_limits;
+    if (s->active) {
+        l.sustainedPowerLimit.enabled = true;
+        l.sustainedPowerLimit.power = s->val;
+        if (l.burstPowerLimit.enabled && l.burstPowerLimit.power < s->val) l.burstPowerLimit.power = s->val;
+    }
+    if (b->active) {
+        l.burstPowerLimit.enabled = true;
+        l.burstPowerLimit.power = b->val;
+    }
+    l.Size = sizeof l;
+    l.Version = 0;
+    int was = g->limits_written;
+    g->limits_written = 1;
+    if (!was) journal(g);
+    int r = igcl.setlimits(g->pwr, &l) == CTL_OK ? 0 : -1;
+    if (r ? !was : !s->active && !b->active) {
+        g->limits_written = 0;
+        journal(g);
+    }
+    return r;
+}
+
 static int set_pl(ph_ctl *c, int32_t v)
 {
     igpu *g = of(c);
-    ctl_power_limits_t l = { sizeof l, 0 };
-    if (igcl.getlimits(g->pwr, &l) != CTL_OK) return -1;
-    l.Size = sizeof l;
-    l.Version = 0;
-    if (c->arg) {
-        l.burstPowerLimit.enabled = true;
-        l.burstPowerLimit.power = v;
-    } else {
-        l.sustainedPowerLimit.enabled = true;
-        l.sustainedPowerLimit.power = v;
-        if (l.burstPowerLimit.enabled && l.burstPowerLimit.power < v) l.burstPowerLimit.power = v;
-    }
-    if (igcl.setlimits(g->pwr, &l) != CTL_OK) return -1;
-    g->limits_written = 1;
-    return 0;
+    int32_t ov = c->val;
+    uint8_t oa = c->active;
+    c->val = v;
+    c->active = 1;
+    if (!put_limits(g)) return 0;
+    c->val = ov;
+    c->active = oa;
+    return -1;
 }
 
-static int restore_limits(igpu *g)
+static void release_pl(ph_ctl *c)
 {
-    ctl_power_limits_t l = g->orig_limits;
-    l.Size = sizeof l;
-    l.Version = 0;
-    if (igcl.setlimits(g->pwr, &l) != CTL_OK) return -1;
-    g->limits_written = 0;
-    return 0;
+    if (of(c)->limits_written && put_limits(of(c))) c->flags |= CF_KEPT;
 }
+
+static void ig_tick(void);
+static void release_clk(ph_ctl *c) { ig_tick(); }
 
 #define GF (CF_OPTIONAL | CF_PROFILE)
 
@@ -331,14 +366,14 @@ static const ph_ctl tmpl[C_N] = {
     { .key = NULL, .label = L"GPU power", .type = CT_INFO, .page = PG_GPU, .get = get_mw, .fmt = fmt_watts_mw },
     { .key = NULL, .label = L"GPU temperature", .type = CT_INFO, .page = PG_GPU, .get = get_temp, .fmt = fmt_temp },
     { .label = L"Max GPU clock", .type = CT_SLIDER, .page = PG_GPU, .flags = GF | CF_AUTOTDP,
-      .step = 50, .unit = L"MHz", .set = set_clk, .fmt = fmt_mhz, .arg = 1 },
+      .step = 50, .unit = L"MHz", .set = set_clk, .release = release_clk, .fmt = fmt_mhz, .arg = 1 },
     { .label = L"Min GPU clock", .type = CT_SLIDER, .page = PG_GPU,
-      .flags = GF | CF_AUTOTDP | CF_ADVANCED, .step = 50, .unit = L"MHz", .set = set_clk,
+      .flags = GF | CF_AUTOTDP | CF_ADVANCED, .step = 50, .unit = L"MHz", .set = set_clk, .release = release_clk,
       .fmt = fmt_mhz, .arg = 0 },
     { .label = L"GPU power limit", .type = CT_SLIDER, .page = PG_GPU, .flags = GF | CF_REAPPLY,
-      .step = 1000, .unit = L"W", .get = get_pl, .set = set_pl, .fmt = fmt_watts_mw, .arg = 0 },
+      .step = 1000, .unit = L"W", .get = get_pl, .set = set_pl, .release = release_pl, .fmt = fmt_watts_mw, .arg = 0 },
     { .label = L"GPU boost power limit", .type = CT_SLIDER, .page = PG_GPU,
-      .flags = GF | CF_REAPPLY | CF_ADVANCED, .step = 1000, .unit = L"W", .get = get_pl, .set = set_pl,
+      .flags = GF | CF_REAPPLY | CF_ADVANCED, .step = 1000, .unit = L"W", .get = get_pl, .set = set_pl, .release = release_pl,
       .fmt = fmt_watts_mw, .arg = 1 },
 };
 
@@ -356,7 +391,6 @@ static const char *const keys_arc[C_N] = {
    3619c3f2-afb2-4afc-b0e9-e7fef372de36, 0 max battery, 1 balanced, 2 max performance.
    Written to the active scheme for AC and DC; winpower puts the old values back
    on Default and on exit. */
-static const GUID G_SUB_IGFX = { 0x44f3beca, 0xa7c0, 0x460e, { 0x9d, 0xf2, 0xbb, 0x8b, 0x99, 0xe0, 0xcb, 0xa6 } };
 static const GUID G_IGFX_PLAN = { 0x3619c3f2, 0xafb2, 0x4afc, { 0xb0, 0xe9, 0xe7, 0xfe, 0xf3, 0x72, 0xde, 0x36 } };
 static const wchar_t *const plan_ch[] = { L"Max battery", L"Balanced", L"Max performance", NULL };
 
@@ -364,7 +398,7 @@ static int plan_get(ph_ctl *c, int32_t *out)
 {
     (void)c;
     DWORD v;
-    if (wp_read(&G_SUB_IGFX, &G_IGFX_PLAN, !g_plat.on_ac, &v) || v > 2) return -1;
+    if (wp_read(&GUID_SUB_IGFX_, &G_IGFX_PLAN, !g_plat.on_ac, &v) || v > 2) return -1;
     *out = (int32_t)v;
     return 0;
 }
@@ -372,12 +406,12 @@ static int plan_get(ph_ctl *c, int32_t *out)
 static int plan_set(ph_ctl *c, int32_t v)
 {
     DWORD d = (DWORD)PH_CLAMP(v, 0, 2);
-    return wp_write_owned(&G_SUB_IGFX, &G_IGFX_PLAN, d, d, c);
+    return wp_write_owned(&GUID_SUB_IGFX_, &G_IGFX_PLAN, d, d, c);
 }
 
 static ph_ctl plan_ctl = { .key = "intelgpu.powerplan", .label = L"Graphics power plan", .type = CT_CHOICE,
                            .page = PG_GPU, .flags = GF, .choices = plan_ch, .def = 1,
-                           .get = plan_get, .set = plan_set, .order = 300 + C_N };
+                           .get = plan_get, .set = plan_set, .release = wp_release, .order = 300 + C_N };
 
 static igpu *clk_gpu(ph_clk *d) { return (igpu *)d->ctx; }
 
@@ -474,9 +508,11 @@ static void find_freq(igpu *g)
     }
     if (g->can_freq && igcl.getrange) {
         ctl_freq_range_t r = { sizeof r, 0 };
+        if (g->left.range_written) igcl.setrange(g->freq, &g->left.range);
         if (igcl.getrange(g->freq, &r) == CTL_OK) {
             g->orig_range = r;
-            g->have_orig_range = 1;
+            g->orig_range.Size = sizeof r;
+            g->orig_range.Version = 0;
         }
     }
 }
@@ -493,8 +529,9 @@ static void find_power(igpu *g, int *lo, int *hi, int *def)
         ctl_power_properties_t p = { sizeof p, 0 };
         if (igcl.pwrprops(h[i], &p) != CTL_OK || !p.canControl) continue;
         ctl_power_limits_t l = { sizeof l, 0 };
-        if (igcl.getlimits(h[i], &l) != CTL_OK) continue;
         if (p.maxLimit <= p.minLimit + 1000 || p.minLimit < 0) continue;
+        if (g->left.limits_written) igcl.setlimits(h[i], &g->left.limits);
+        if (igcl.getlimits(h[i], &l) != CTL_OK) continue;
         g->pwr = h[i];
         g->orig_limits = l;
         *lo = (p.minLimit + 999) / 1000 * 1000;
@@ -544,6 +581,7 @@ static void setup(igpu *g)
 
     int lo = 0, hi = 0, def = 0;
     find_power(g, &lo, &hi, &def);
+    journal(g);
     if (g->pwr) {
         for (int i = C_PL1; i <= C_PL2; i++) {
             g->ctls[i].min = lo;
@@ -575,6 +613,7 @@ static int ig_probe(void)
 
 static void unload(void)
 {
+    if (ph_restoring()) return;     /* the thread that crashed may be inside it */
     if (!api) {
         for (int i = 0; i < ngpu; i++) ph_free(gpus[i]);
         ngpu = 0;
@@ -615,11 +654,13 @@ static int ig_init(void)
         if (!g) break;
         g->dev = devs[i];
         g->integrated = integ;
+        g->orig_range = (ctl_freq_range_t){ sizeof g->orig_range, 0, -1.0, -1.0 };    /* the driver's own */
         g->ui.load = g->ui.mw = g->ui.temp = -1;
         g->at.load = g->at.mw = g->at.temp = -1;
         p.name[sizeof p.name - 1] = 0;
         if (!p.name[0] || !MultiByteToWideChar(CP_UTF8, 0, p.name, -1, g->name, PH_ARRAY(g->name)))
             lstrcpynW(g->name, integ ? L"Intel Graphics" : L"Intel Arc", PH_ARRAY(g->name));
+        if (jr_get(JR_BOOT, jname(g), &g->left, sizeof g->left) != sizeof g->left) memset(&g->left, 0, sizeof g->left);
         find_freq(g);
         gpus[ngpu++] = g;
         if (integ) have_i = 1; else have_d = 1;
@@ -637,7 +678,8 @@ static void ig_shutdown(void)
         igpu *g = gpus[i];
         g->user_min = g->user_max = g->clk_min = g->clk_max = 0;
         if (g->can_freq) apply_range(g);
-        if (g->limits_written) restore_limits(g);
+        g->ctls[C_PL1].active = g->ctls[C_PL2].active = 0;
+        if (g->limits_written) put_limits(g);
     }
     ulk();
     unload();
@@ -669,7 +711,6 @@ static void ig_tick(void)
         if (g->user_max && !g->ctls[C_MAX].active) { g->user_max = 0; changed = 1; }
         if (g->user_min && !g->ctls[C_MIN].active) { g->user_min = 0; changed = 1; }
         if (changed) apply_range(g);
-        if (g->limits_written && !g->ctls[C_PL1].active && !g->ctls[C_PL2].active) restore_limits(g);
     }
     ulk();
 }
