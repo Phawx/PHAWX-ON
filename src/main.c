@@ -684,6 +684,15 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         else if (w == TM_FANS) fans_tick();
         else if (w == TM_HOTKEY) hotkeys_tick();
         else if (w == TM_HWINFO) hwinfo_tick();
+        else if (w == TM_SCREENS) {
+            static int tries;
+            KillTimer(h, TM_SCREENS);
+            if (cleaned) return 0;
+            if (radeon_display_screens() && ++tries < 4) SetTimer(h, TM_SCREENS, 5000, NULL);
+            else tries = 0;
+            intel_display_screens();
+            ui_refresh();
+        }
         else if (w == TM_CHECK) { KillTimer(h, TM_CHECK); ph_backends_tick(); }
         else input_on_timer();
         return 0;
@@ -720,6 +729,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
             app_save();                 /* the old monitor's choices, under its own keys */
             display_use(cur_profile);
         }
+        if (display_plugged()) SetTimer(h, TM_SCREENS, 2000, NULL);
         ui_refresh();
         return 0;
     case WM_ENDSESSION:

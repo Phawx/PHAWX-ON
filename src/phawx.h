@@ -304,6 +304,23 @@ int  display_refresh(void);                    /* current refresh of the foregro
 int  display_changed(void);                    /* WM_DISPLAYCHANGE: another primary monitor, or another list of modes */
 void display_use(const wchar_t *exe);          /* ... then put it in force, with the choices saved for it */
 
+int  display_plugged(void);                    /* WM_DISPLAYCHANGE: other screens are on than at the last call */
+#define TM_SCREENS 18                          /* the main window's timer: the driver knows them a moment later */
+typedef struct ph_screen {                     /* the primary screen, whose rows Refresh rate and Resolution are */
+    char     mon[17];                          /* maker and model, "BOE0A1B" */
+    uint8_t  only;                             /* no other one is on */
+    LUID     adapter;                          /* and its target there, 0 = not known */
+    uint32_t target;
+    int      w, h, hz;
+} ph_screen;
+uint64_t display_uid(const LUID *a, uint32_t target);   /* the screen on this output, the same after a restart; 0 = not on */
+/* modes that a screen does not list: through its graphics driver, for the rows in display.c */
+enum { MD_CAN, MD_ADD, MD_DEL };               /* what to do; MD_DEL takes every one that was added */
+enum { MD_SIZES = 1, MD_RATES = 2 };           /* what MD_CAN answers */
+enum { MD_REFUSED = -1, MD_WHICH = -2, MD_IN_USE = -3 };    /* the others: 0 = done, or why not */
+int  radeon_modes(int op, const ph_screen *s, int w, int h, int hz);
+int  intel_modes(int op, const ph_screen *s, int w, int h, int hz);
+
 /* ---------- the program in front (foreground.c) ---------- */
 enum { FG_NONE, FG_SHELL, FG_APP };            /* Phawx ON or nothing; the desktop, taskbar or File Explorer; a program */
 int  ph_fg_app(DWORD *pid, wchar_t *exe, int n);   /* exe and pid of an FG_APP */
@@ -430,6 +447,8 @@ int32_t ph_ask_above(int32_t start, int32_t rated);  /* mW: where a limit starts
 int  cfg_ask(ph_ctl *c, int32_t v);         /* v needs a yes first */
 void cfg_ask_yes(ph_ctl *c);                /* it was given: this row never asks again */
 int  cfg_has_profile(const wchar_t *exe);
+int  cfg_any(const char *sec);              /* the section has a line */
+void cfg_del_like(const char *sec, const char *head);   /* the keys that begin with this */
 void cfg_del_profile(const wchar_t *exe);  /* with its battery values */
 int  cfg_any_profile(void);                 /* any [game:*] section saved */
 const wchar_t *cfg_dir(void);
@@ -489,12 +508,15 @@ void ui_drop(void);                     /* other settings take over: close an op
 int  radeon_begin(void **sys, void ***gpus, int *n);
 void radeon_end(void);
 void radeon_display_init(void);
+int  radeon_display_screens(void);         /* another screen is there: it gets the settings too; -1 = not yet */
 void radeon_display_shutdown(void);
 
 /* ---------- Intel extras (gpu/intel_display.c, called by gpu/intel.c) ---------- */
 void igcl_lock(void);
 void igcl_unlock(void);
-void intel_display_init(HMODULE lib, void *const *gpus, int n);
+typedef struct ph_igcl { void *dev; LUID luid; uint32_t id; } ph_igcl;     /* a GPU: IGCL's handle, Windows' and PCI id */
+void intel_display_init(HMODULE lib, const ph_igcl *gpus, int n);
+void intel_display_screens(void);
 void intel_display_shutdown(void);
 
 void wake_event(int what);                 /* sys/wake.c: PBT_APMSUSPEND, PBT_APMRESUME* */

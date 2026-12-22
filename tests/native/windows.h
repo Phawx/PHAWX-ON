@@ -10,6 +10,7 @@
 
 typedef uint32_t DWORD;
 typedef int32_t LONG;
+typedef struct { DWORD LowPart; LONG HighPart; } LUID;
 typedef int BOOL;
 typedef unsigned int UINT;
 typedef void *HANDLE, *HWND, *HINSTANCE, *HKEY, *PVOID, *LPVOID;
