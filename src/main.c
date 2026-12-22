@@ -296,9 +296,8 @@ static void fmt_profile(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 
 static int set_profiles(ph_ctl *c, int32_t v)
 {
-    (void)c;
     profiles_on = v;
-    if (!v && cur_profile[0]) { app_save(); profile_switch(NULL); game_track(0); profile_check(); }
+    if (!v && cur_profile[0]) { c->val = 0; app_save(); profile_switch(NULL); game_track(0); profile_check(); }
     return 0;
 }
 
@@ -707,7 +706,6 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
             ui_mode_revert();
             app_save();                 /* the old monitor's choices, under its own keys */
             display_use(cur_profile);
-            cfg_front_sync(0);
         }
         ui_refresh();
         return 0;

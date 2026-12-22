@@ -392,6 +392,24 @@ static void test_amd_source(void)
     now_ms += 60000;
     bk_amd.shutdown();
     CHECK(limits(15000, 30000, 25000) && journal() == 0);
+    /* the chip takes less than was asked, and the user goes lower at any moment after that */
+    for (int s = 1; s <= 14; s++) {
+        memcpy(smu_v, smu_factory, sizeof smu_v);
+        now_ms += 60000;
+        restart(&bk_amd);
+        smu_most = 54000;
+        set("cpu.tdp", 65000);
+        amd_secs(s);
+        set("cpu.tdp", 20000);
+        amd_secs(6);
+        set("cpu.tdp", 18000);
+        amd_secs(6);
+        reset("cpu.tdp");
+        CHECK(!memcmp(smu_v, smu_factory, sizeof smu_v) && journal() == 0);
+        smu_most = 1 << 30;
+        bk_amd.shutdown();
+    }
+    firmware(15000, 30000, 25000);
     /* the chip takes less than was asked: that is no original, also after a kill */
     now_ms += 60000;
     restart(&bk_amd);

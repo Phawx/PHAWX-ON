@@ -58,6 +58,7 @@ static int smu_apply(int s, int32_t v)
     wrote |= 1u << s;
     /* AutoTDP moves the clocks all the time: that they were written is enough */
     if (s != S_MAX_GFXCLK && s != S_MIN_GFXCLK) {
+        if (v != o) other[s] = 0;
         now[s] = v;
         sent_ms = ph_ms();
     }

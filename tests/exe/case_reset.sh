@@ -1,7 +1,7 @@
 # 1.5.0 critique, 1, 7 (low) and 30 (low): hold-to-reset on the running program
 intel || return 0
 echo "every row of the Quick page held to reset"
-ini "[global]" "app.migrated=1" "cpu.tdp=9000" "cpu.tdpboost=12000" "cpu.cores=2"
+ini "[global]" "app.migrated=1" "cpu.tdp=9000" "cpu.tdpboost=12000" "cpu.cores=$((CORES / 2))"
 start; is "TDP" "$(pl1)" 9; is "boost TDP" "$(pl2)" 12; is "cores" "$(coresmax)" 50
 ctl toggle; sleep 1; reset_page 14
 is "TDP after its reset" "$(pl1)" 15; is "boost TDP" "$(pl2)" 25; is "cores" "$(coresmax)" 100

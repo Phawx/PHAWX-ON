@@ -289,6 +289,8 @@ void display_use(const wchar_t *exe)
     if (moved || lstrcmpA(next.mon, now.mon)) forget();
     use_lists();
     ph_ctl *c[] = { &ctls[K_RES], &ctls[K_RATE] };
+    for (int i = 0; i < PH_ARRAY(c); i++) cfg_load_row(c[i], NULL);
+    cfg_front_sync(0);      /* the global values, before a profile's */
     for (int i = 0; i < PH_ARRAY(c); i++) cfg_load_row(c[i], exe);
     for (int i = 0; i < PH_ARRAY(c); i++) {
         if (!c[i]->active) c[i]->release(c[i]);

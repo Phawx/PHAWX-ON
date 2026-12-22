@@ -19,6 +19,7 @@ pl1() { local v; v=$(get_hw msr_610); [ -z "$v" ] && echo 15 || echo $(((v & 0x7
 pl2() { local v; v=$(get_hw msr_610); [ -z "$v" ] && echo 25 || echo $((((v >> 32) & 0x7fff) / 8)); }
 PLAN=381b4222
 freqcap() { get_hw pw_ac_${PLAN}_75b0ae3f00 0; }      # MHz, 0 = none
+CORES=$(lscpu -p=CORE,SOCKET | grep -v '#' | sort -u | wc -l)     # of the machine this runs on: 4, or 2 on some runners
 coresmax() { get_hw pw_ac_${PLAN}_ea06203128 100; }   # %
 coresmin() { get_hw pw_ac_${PLAN}_0cc5b64783 10; }
 logged() { grep -c "$1" "$HW/log.txt" 2>/dev/null; }

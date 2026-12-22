@@ -15,3 +15,7 @@ echo "the desktop ends it only once the game has gone"
 app explorer; front explorer; is "a look at the desktop" "$(pl1)" 18
 ctl close game1; sleep 1.5; is "the game was closed" "$(pl1)" 21
 quit
+echo "Per-game profiles are turned off while a game's profile is in force"
+factory; ini "[global]" "app.migrated=1" "app.profiles=1" "app.advanced=1" "cpu.tdp=22000" "[game:game1.exe]" "cpu.tdp=10000"
+start; app game1; front game1; is "game's profile" "$(pl1)" 10; ctl toggle; sleep 1; ctl nav 6; for i in 1 2 3 4 5; do ctl nav 1; done; ctl nav 4; sleep 0.8
+is "the global value at once" "$(pl1)" 22; quit; is "saved" "$(cfg global app.profiles)" 0
