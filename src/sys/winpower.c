@@ -435,15 +435,6 @@ int wp_set_cores(int cls, int min_pct, int max_pct)
     return r ? -1 : 0;
 }
 
-int wp_set_freq_cap(int cls, int mhz)
-{
-    DWORD v = mhz > 0 ? (DWORD)mhz : 0;
-    int r = 0;
-    if (cls != 1) r |= wp_write_both(SUBP, &G_FREQMAX, v);
-    if (cls != 0) r |= wp_write_both(SUBP, &G_FREQMAX1, v);
-    return r ? -1 : 0;
-}
-
 /* ---------- controls ---------- */
 
 typedef struct { const GUID *g0, *g1, *sub; } wpm;       /* sub NULL: the processor settings */
@@ -516,6 +507,8 @@ void wp_sources(ph_ctl *c)
     UL();
 }
 
+static DWORD freq_low(const GUID *g, DWORD v, int quick);
+
 static int gen_set(ph_ctl *c, int32_t v)
 {
     const wpm *m = c->ctx;
@@ -534,7 +527,8 @@ static int gen_set(ph_ctl *c, int32_t v)
     }
     for (int i = 0; i < 2; i++) {
         if (!g[i] || (c->ctx == &M_EPP && own_epp(i))) continue;
-        if (write_ex(sub, g[i], d, d, c) && !i) return -1;
+        DWORD k = g[i] == &G_FREQMAX || g[i] == &G_FREQMAX1 ? freq_low(g[i], d, 0) : d;
+        if (write_ex(sub, g[i], k, k, c) && !i) return -1;
     }
     return 0;
 }
@@ -972,7 +966,7 @@ int wp_moved(void)
         if (todo[i]->two_src) wp_sources(todo[i]);
         else todo[i]->set(todo[i], todo[i]->val);
     }
-    /* the CPU max clock where it works through the frequency caps, and what their own rows make of it */
+    /* the CPU max clock where it works through the frequency caps */
     ph_ctl *x = ph_ctl_find("auto.cpumax"), *cap = ph_ctl_find("cpu.freqcap");
     if (other && cap && x && x->active && x->val > 0 && ph_cpu_clk() == &winclk && !autotdp_owns(x)) reapply_shared(cap);
     if (other && hint_off) { hint_off = 0; wp_latency_hint(1); }
@@ -989,7 +983,7 @@ static void reapply_shared(const ph_ctl *c)
     if (!g) return;
     hit[n++] = g[0];
     hit[n++] = g[1];
-    /* the CPU max clock may work through both frequency caps; it comes before their own rows */
+    /* the CPU max clock may work through both frequency caps (freq_low) */
     ph_ctl *x = g[0] == &G_FREQMAX || g[0] == &G_FREQMAX1 ? ph_ctl_find("auto.cpumax") : NULL;
     if (x && x->active && x->val > 0 && ph_cpu_clk() == &winclk && !autotdp_owns(x) && !x->set(x, x->val)) {
         hit[n++] = &G_FREQMAX;
@@ -1028,10 +1022,23 @@ static int cpu_max_mhz(void)
     return (est + 99) / 100 * 100;
 }
 
+/* Where the CPU max clock on Quick works through these caps, it and the row of a kind of core set
+   the same thing: the lower one counts, whichever came last. v is one of them, the other is looked
+   up here. AutoTDP and Test clocks have the user's own put aside. */
+static DWORD freq_low(const GUID *g, DWORD v, int quick)
+{
+    if (autotdp_running() || testclk_running()) return v;
+    ph_ctl *x = quick ? NULL : ph_ctl_find("auto.cpumax");
+    for (int i = 0; quick && i < PH_ARRAY(ctls) && !x; i++) if (ctls[i].ctx == (g == &G_FREQMAX ? &M_FREQ0 : &M_FREQ1)) x = &ctls[i];
+    if (!x || !x->active || x->val <= 0 || (x->flags & CF_HIDDEN) || (!quick && ph_cpu_clk() != &winclk)) return v;
+    return v && v < (DWORD)x->val ? v : (DWORD)x->val;
+}
+
 static int clk_set_max(ph_clk *d, int mhz)
 {
     (void)d;
-    return wp_set_freq_cap(-1, mhz);
+    DWORD v = mhz > 0 ? (DWORD)mhz : 0, e = freq_low(&G_FREQMAX, v, 1), p = freq_low(&G_FREQMAX1, v, 1);
+    return wp_write_both(SUBP, &G_FREQMAX, e) | wp_write_both(SUBP, &G_FREQMAX1, p) ? -1 : 0;
 }
 
 /* in every plan that was active meanwhile; what a row of its own set there stays */
