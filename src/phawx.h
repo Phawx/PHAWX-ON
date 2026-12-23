@@ -569,6 +569,8 @@ void input_on_rawinput(HWND h, LPARAM lp);
 void input_on_timer(void);
 void input_on_devchange(void);
 uint32_t input_combo(void);
+enum { SW_RIGHT, SW_LEFT, SW_TOP, SW_OFF };
+void input_set_swipe(int s);            /* SW_*: the edge of the screen from which a swipe opens the menu */
 void input_set_combo(uint32_t mask);
 void combo_to_text(uint32_t mask, wchar_t *buf, int n);
 

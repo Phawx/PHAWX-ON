@@ -1,6 +1,11 @@
 /* Gamepads over HID, with the real src/input.c and named pipes as pads: one going away
    must not take another with it. Needs Windows, so off Windows it runs under wine
    (make sim). */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+static char typed[64];
+static UINT type(UINT n, INPUT *in, int z);
+#define SendInput(n, in, z) type(n, in, z)
 #include "../src/input.c"
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,6 +23,17 @@ static uint32_t recorded;
 static int refuse;
 const wchar_t *hotkeys_pad_of(uint32_t m, int a) { (void)m; (void)a; return NULL; }
 int hotkeys_pad_set(int a, uint32_t m) { (void)a; recorded = m; return refuse; }
+
+static UINT type(UINT n, INPUT *in, int z)
+{
+    (void)z;
+    for (UINT i = 0; i < n; i++) {
+        char c = in[i].ki.wVk == VK_SHIFT ? 's' : in[i].ki.wVk == VK_TAB ? 't' : in[i].ki.wVk == VK_RETURN ? 'e' : in[i].ki.wVk == VK_ESCAPE ? 'x' : in[i].ki.wVk == VK_DOWN ? 'd' : '?';
+        int k = (int)strlen(typed);
+        typed[k] = (char)(in[i].ki.dwFlags & KEYEVENTF_KEYUP ? c - 32 : c); typed[k + 1] = 0;
+    }
+    return n;
+}
 
 #define PADS 3
 static HANDLE srv[PADS];
@@ -103,6 +119,27 @@ static void combos(void)
     /* the open menu does not move by them */
     input_menu_open(1); SAYS(HP_BACK, ""); SAYS(HP_BACK | HP_UP, "1"); SAYS(HP_BACK | HP_UP, ""); SAYS(0, "");
     SAYS(HP_UP, "n"); Sleep(360); SAYS(HP_UP, "r"); SAYS(0, ""); input_menu_open(0);
+    /* a window of Windows' own, a real one: the pad presses keys there, and nothing opens or moves the menu */
+    HWND box = CreateWindowExW(0, L"#32770", L"", WS_POPUP | WS_VISIBLE, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
+    SetForegroundWindow(box);
+    if (GetForegroundWindow() == box) {
+        typed[0] = 0; SAYS(HP_A, ""); SAYS(HP_A, ""); SAYS(0, "");      /* the press that opened it */
+        if (typed[0]) { bad++; printf("  FAIL typed \"%s\"\n", typed); }
+        SAYS(HP_LB, ""); SAYS(0, ""); SAYS(HP_DOWN, ""); SAYS(0, ""); SAYS(HP_A, ""); SAYS(0, ""); SAYS(HP_B, ""); SAYS(0, "");
+        if (strcmp(typed, "stTSdDeExX")) { bad++; printf("  FAIL typed \"%s\"\n", typed); }
+        typed[0] = 0;
+    } else puts("  (no window in front here)");
+    DestroyWindow(box); poll(0);
+    SAYS(HP_A, ""); SAYS(0, ""); if (typed[0]) { bad++; puts("  FAIL typed into a game"); }
+    /* the edge that a swipe starts from */
+    static const struct { int sw; float x0, y0, x, y; int from, is; } sw[] = {
+        { SW_RIGHT, .99f, .1f, .85f, .12f, 1, 1 }, { SW_RIGHT, .99f, .5f, .85f, .5f, 0, 1 }, { SW_RIGHT, .99f, .1f, .95f, .1f, 1, 0 }, { SW_RIGHT, .99f, .1f, .9f, .35f, 1, -1 },
+        { SW_LEFT, .01f, .1f, .2f, .12f, 1, 1 }, { SW_LEFT, .99f, .1f, .8f, .1f, 0, 0 },
+        { SW_TOP, .8f, .01f, .82f, .2f, 1, 1 }, { SW_TOP, .2f, .01f, .2f, .2f, 0, 1 }, { SW_TOP, .8f, .01f, .8f, .1f, 1, 0 }, { SW_OFF, .99f, .1f, .8f, .1f, 0, 1 } };
+    for (int i = 0; i < PH_ARRAY(sw); i++) {
+        input_set_swipe(sw[i].sw);
+        if (swipe_from(sw[i].x0, sw[i].y0) != sw[i].from || swipe_now(sw[i].x0, sw[i].y0, sw[i].x, sw[i].y) != sw[i].is) { bad++; printf("  FAIL swipe %d\n", i); }
+    }
     /* recording one; the menu stays shut */
     input_set_action(1, 0); input_set_action(2, 0);
     input_capture_combo(1); SAYS(HP_A, ""); SAYS(0, ""); refuse = 1; SAYS(HP_GUIDE, ""); SAYS(0, ""); if (recorded != HP_GUIDE || !cap_phase) { bad++; puts("  FAIL refused"); }

@@ -44,9 +44,11 @@ static void count_parked(void)
     if (k) sets = (sets_fn)(void *)GetProcAddress(k, "GetSystemCpuSetInformation");
     parked = -1;
     if (!sets || !sets(e, sizeof e, &len, NULL, 0) || !len) return;
-    for (ULONG i = 0; i < len / sizeof *e; i++) {
-        if (e[i].Size != sizeof *e || e[i].Type != CpuSetInformation || e[i].CpuSet.Group) return;
-        st[e[i].CpuSet.CoreIndex] |= e[i].CpuSet.AllFlags & SYSTEM_CPU_SET_INFORMATION_PARKED ? 1 : 3;
+    for (ULONG at = 0; at + sizeof *e <= len;) {
+        const SYSTEM_CPU_SET_INFORMATION *x = (const void *)((const BYTE *)e + at);
+        if (x->Size < 24 || x->CpuSet.Group) return;
+        if (x->Type == CpuSetInformation) st[x->CpuSet.CoreIndex] |= x->CpuSet.AllFlags & SYSTEM_CPU_SET_INFORMATION_PARKED ? 1 : 3;
+        at += x->Size;
     }
     parked = cores_all = 0;
     for (int i = 0; i < 256; i++) { cores_all += st[i] & 1; parked += st[i] == 1; }

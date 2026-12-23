@@ -74,6 +74,7 @@ static uint32_t nav_prev;
 static uint64_t nav_next[IN_NAV_COUNT];
 static int nav_rep[IN_NAV_COUNT];
 static int pad_hold, key_hold, kbd_on;
+static int dlg_on;                      /* a window of Windows' own that belongs to this program is in front */
 
 /* combinations of the user's own actions. While one of them contains the menu's, the menu waits
    for the buttons to come up again */
@@ -145,7 +146,7 @@ static void rearm(void)
     if (!owner) return;
     UINT p = 0;
     if (xget || hid_n) {
-        if (menu_open || cap_phase) p = POLL_OPEN_MS;
+        if (menu_open || cap_phase || dlg_on) p = POLL_OPEN_MS;
         else if (any_pad()) p = POLL_IDLE_MS;
         else p = SCAN_MS;
     }
@@ -239,26 +240,60 @@ static void pad_hold_edge(uint32_t all)
     PostMessageW(owner, WM_PH_HOLD, HOLD_PAD, h);
 }
 
+static void to_app(int k, int rep);
+
 static void do_nav(uint32_t all, uint64_t now)
 {
     uint32_t n = nav_bits(all & ~suppress);
-    pad_hold_edge(all);
+    if (!dlg_on) pad_hold_edge(all);
     for (int k = 0; k < IN_NAV_COUNT; k++) {
         uint32_t m = 1u << k;
         if (!(n & m)) continue;
         int dir = k <= IN_RIGHT;
         if (!(nav_prev & m)) {
             nav_rep[k] = 0;
-            PostMessageW(owner, WM_PH_NAV, (WPARAM)k, 0);
+            to_app(k, 0);
             nav_next[k] = now + REPEAT_DELAY;
         } else if (dir && now >= nav_next[k]) {
             if (nav_rep[k] < 255) nav_rep[k]++;
-            PostMessageW(owner, WM_PH_NAV, (WPARAM)(k | nav_rep[k] << 8), 0);
+            to_app(k, nav_rep[k]);
             nav_next[k] = now + REPEAT_RATE;
         }
     }
     nav_prev = n;
 }
+
+/* ---------- a window of Windows' own ----------
+   The file window that Phawx ON opens knows no gamepad. While it is in front the pad presses the
+   keys that it does know. */
+
+static int dlg_front(void)
+{
+    DWORD pid = 0;
+    wchar_t cls[16];
+    HWND w = GetForegroundWindow();
+    if (!w || !GetWindowThreadProcessId(w, &pid) || pid != GetCurrentProcessId()) return 0;
+    return GetClassNameW(w, cls, PH_ARRAY(cls)) && !lstrcmpW(cls, L"#32770");
+}
+
+static void dlg_key(int k)
+{
+    static const uint8_t vk[IN_NAV_COUNT] = { [IN_UP] = VK_UP, [IN_DOWN] = VK_DOWN, [IN_LEFT] = VK_LEFT, [IN_RIGHT] = VK_RIGHT,
+        [IN_OK] = VK_RETURN, [IN_BACK] = VK_ESCAPE, [IN_TAB_PREV] = VK_TAB, [IN_TAB_NEXT] = VK_TAB };
+    INPUT in[4] = { 0 };
+    int n = 0, back = k == IN_TAB_PREV;
+    if (!vk[k]) return;
+    for (int up = 0; up < 2; up++)
+        for (int s = 0; s < 1 + back; s++) {
+            in[n].type = INPUT_KEYBOARD;
+            in[n].ki.wVk = back && s == up ? VK_SHIFT : vk[k];      /* Shift goes down first and comes up last */
+            in[n].ki.dwFlags = (up ? KEYEVENTF_KEYUP : 0) | (k <= IN_RIGHT ? KEYEVENTF_EXTENDEDKEY : 0);
+            n++;
+        }
+    SendInput((UINT)n, in, sizeof *in);
+}
+
+static void to_app(int k, int rep) { if (dlg_on) dlg_key(k); else PostMessageW(owner, WM_PH_NAV, (WPARAM)(k | rep << 8), 0); }
 
 static void capture_step(uint32_t all, uint64_t now)
 {
@@ -456,6 +491,7 @@ static uint32_t hid_read(hid_pad *p, int *ok)
 void input_on_timer(void)
 {
     if (hid_rescan) hid_scan();
+    int dlg = !menu_open && any_pad() && dlg_front();
     if (!xget && !hid_n) { rearm(); return; }
     uint64_t now = ph_ms();
     int scan = now >= next_scan;
@@ -500,6 +536,8 @@ void input_on_timer(void)
     }
 
     suppress &= all;
+    if (dlg && !dlg_on) suppress = all;     /* the press that opened it is not one for it */
+    dlg_on = dlg;
     int go = act >= 0 && act != act_prev && !fresh;
     act_prev = act;
     if (cap_phase) {
@@ -524,7 +562,7 @@ void input_on_timer(void)
         suppress = all;
         nav_prev = nav_bits(all);
         PostMessageW(owner, WM_PH_TOGGLE, TOGGLE_PAD, 0);
-    } else if (menu_open) {
+    } else if (menu_open || dlg_on) {
         do_nav(all, now);
     }
     prev_all = all;
@@ -615,6 +653,31 @@ static DWORD primary_orientation(void)
     return DMDO_DEFAULT;
 }
 
+/* where a swipe starts, and what of it counts: Windows has the left and the right edge too, for its
+   widgets and notifications, but not the top one */
+static int swipe;                       /* SW_* */
+
+static int swipe_from(float x, float y)
+{
+    switch (swipe) {
+    case SW_RIGHT: return x >= 0.95f && y <= 0.25f;
+    case SW_LEFT: return x <= 0.05f && y <= 0.25f;
+    case SW_TOP: return y <= 0.06f && x >= 0.5f;
+    }
+    return 0;
+}
+
+/* 1 = that was one, -1 = it cannot become one */
+static int swipe_now(float x0, float y0, float x, float y)
+{
+    float in = swipe == SW_TOP ? y - y0 : swipe == SW_LEFT ? x - x0 : x0 - x, by = swipe == SW_TOP ? x - x0 : y - y0;
+    if (by < 0) by = -by;
+    if (by > 0.2f) return -1;
+    return in >= (swipe == SW_TOP ? 0.15f : 0.10f) && by < in;
+}
+
+void input_set_swipe(int s) { swipe = s; tg.armed = 0; }
+
 static void touch_report(touch_dev *d, PCHAR rep, ULONG len)
 {
     ULONG x, y, cid = 0;
@@ -643,15 +706,14 @@ static void touch_report(touch_dev *d, PCHAR rep, ULONG len)
         to_screen(nx, ny, tg.orient, &sx, &sy);
         tg.x0 = sx; tg.y0 = sy;
         tg.t0 = ph_ms();
-        tg.armed = sx >= 0.95f && sy <= 0.25f && !menu_open;
+        tg.armed = swipe_from(sx, sy) && !menu_open;
         return;
     }
     if (!tg.armed || tg.fired) return;
     to_screen(nx, ny, tg.orient, &sx, &sy);
-    float dx = tg.x0 - sx, dy = sy - tg.y0;
-    if (dy < 0) dy = -dy;
-    if (ph_ms() - tg.t0 > 1000 || dy > 0.2f) { tg.armed = 0; return; }
-    if (dx >= 0.10f && dy < dx) {
+    int is = swipe_now(tg.x0, tg.y0, sx, sy);
+    if (ph_ms() - tg.t0 > 1000 || is < 0) { tg.armed = 0; return; }
+    if (is) {
         tg.fired = 1;
         if (!menu_open) PostMessageW(owner, WM_PH_TOGGLE, 0, 0);
     }

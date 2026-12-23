@@ -298,7 +298,7 @@ static int holdable(const ph_ctl *c)
 }
 
 /* ... and it is away from Default */
-static int resettable(const ph_ctl *c) { return holdable(c) && (c == &guide_row || bat_view(c) ? c->dc : vact(c)); }
+static int resettable(const ph_ctl *c) { return c == &guide_row || (holdable(c) && (bat_view(c) ? c->dc : vact(c))); }
 
 static int is_section(const ph_ctl *c) { return c->type == CT_HEADER && (c->flags & CF_SECTION); }
 static int is_table(const ph_ctl *c) { return c->type == CT_INFO && (c->flags & CF_TABLE); }

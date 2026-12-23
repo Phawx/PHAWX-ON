@@ -73,9 +73,9 @@ static const char help[] =
     H("auto.*ceil", "Lower saves power; too low and the target is out of reach")
     H("auto.cores", "On saves power: cores that the game can spare may sleep")
     H("auto.epp0", "Tune for power saves the most")
-    H("auto.unc", "On saves power: the memory side runs only as fast as needed")
+    H("auto.unc", "On saves power: memory paths run no faster than needed")
     /* GPU */
-    H("gpu.igpufix", "On, AutoTDP can slow the GPU: the biggest saving in games")
+    H("gpu.igpufix", "On, AutoTDP can slow the GPU, which saves the most")
     H("gpu.igpucur", "Lower saves power; too low and the frame rate drops")
     H("*.co", "Further down saves power; too far and Windows stops")
     H("nvidia.uv", "Up means less voltage for a clock; too far and games crash")
@@ -109,7 +109,7 @@ static const char help[] =
     H("power.diskmax", "Lower saves power; games load more slowly")
     H("sys.guidebar", "Off, the Guide button opens Phawx ON and not both")
     H("sys.gamecapture", "Off saves power: nothing is recorded in the background")
-    H("sys.utc", "On, SteamOS or Linux beside Windows shows the right time")
+    H("sys.utc", "On, Linux or SteamOS on this PC shows the right time")
     H("dev.fan*", "Slower is quieter and saves a little; the chip gets hotter")
     /* Settings */
     H("app.combo", "Guide may open Game Bar too: see System, Windows")
