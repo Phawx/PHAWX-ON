@@ -1,6 +1,6 @@
 /* Just enough of <windows.h> to build the portable parts of Phawx ON with the
    native compiler for tests/logic_test.c. The functions are in logic_test.c;
-   profile files are kept in memory. */
+   files are kept in memory. */
 #ifndef PH_TEST_WINDOWS_H
 #define PH_TEST_WINDOWS_H
 #include <stddef.h>
@@ -44,6 +44,17 @@ typedef BOOL (*PINIT_ONCE_FN)(PINIT_ONCE, PVOID, PVOID *);
 #define ERROR_ALREADY_EXISTS 183
 #define FILE_APPEND_DATA 4
 #define FILE_SHARE_READ 1
+#define FILE_SHARE_WRITE 2
+#define FILE_SHARE_DELETE 4
+#define FILE_ATTRIBUTE_READONLY 1
+#define INVALID_FILE_ATTRIBUTES 0xFFFFFFFFu
+#define ERROR_FILE_NOT_FOUND 2
+#define ERROR_SHARING_VIOLATION 32
+typedef struct { DWORD dwLowDateTime, dwHighDateTime; } FILETIME;
+typedef struct { DWORD dwFileAttributes; FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime; DWORD nFileSizeHigh, nFileSizeLow; } WIN32_FILE_ATTRIBUTE_DATA;
+#define GetFileExInfoStandard 0
+#define CSTR_EQUAL 2
+#define ZeroMemory(p, n) memset(p, 0, n)
 #define OPEN_ALWAYS 4
 #define CREATE_ALWAYS 2
 #define FILE_ATTRIBUTE_NORMAL 0x80
@@ -92,19 +103,16 @@ DWORD GetLastError(void);
 DWORD GetEnvironmentVariableW(const wchar_t *n, wchar_t *b, DWORD sz);
 BOOL CreateDirectoryW(const wchar_t *p, void *sa);
 BOOL WriteFile(HANDLE h, const void *b, DWORD n, DWORD *w, void *ov);
-/* the ini lives in memory: opening it to look at its bytes fails (logic_test.c) */
-static inline DWORD GetFileSize(HANDLE h, DWORD *hi) { (void)h; (void)hi; return 0; }
-static inline BOOL ReadFile(HANDLE h, void *b, DWORD n, DWORD *r, void *ov) { (void)h; (void)b; (void)n; (void)r; (void)ov; return FALSE; }
-static inline BOOL FlushFileBuffers(HANDLE h) { (void)h; return TRUE; }
-static inline BOOL MoveFileExW(const wchar_t *a, const wchar_t *b, DWORD f) { (void)a; (void)b; (void)f; return FALSE; }
-static inline BOOL DeleteFileW(const wchar_t *p) { (void)p; return FALSE; }
+DWORD GetFileSize(HANDLE h, DWORD *hi);
+BOOL ReadFile(HANDLE h, void *b, DWORD n, DWORD *r, void *ov);
+BOOL FlushFileBuffers(HANDLE h);
+BOOL MoveFileExW(const wchar_t *a, const wchar_t *b, DWORD f);
+BOOL DeleteFileW(const wchar_t *p);
+DWORD GetFileAttributesW(const wchar_t *p);
+BOOL GetFileAttributesExW(const wchar_t *p, int lv, void *d);
+int CompareStringOrdinal(const wchar_t *a, int na, const wchar_t *b, int nb, BOOL icase);
 void GetLocalTime(SYSTEMTIME *t);
 int WideCharToMultiByte(UINT cp, DWORD fl, const wchar_t *w, int nw, char *a, int na, const char *d, BOOL *u);
 int MultiByteToWideChar(UINT cp, DWORD fl, const char *a, int na, wchar_t *w, int nw);
-DWORD GetPrivateProfileStringW(const wchar_t *sec, const wchar_t *key, const wchar_t *def, wchar_t *out, DWORD n, const wchar_t *file);
-BOOL WritePrivateProfileStringW(const wchar_t *sec, const wchar_t *key, const wchar_t *v, const wchar_t *file);
-DWORD GetPrivateProfileSectionW(const wchar_t *sec, wchar_t *out, DWORD n, const wchar_t *file);
-BOOL WritePrivateProfileSectionW(const wchar_t *sec, const wchar_t *data, const wchar_t *file);
-DWORD GetPrivateProfileSectionNamesW(wchar_t *out, DWORD n, const wchar_t *file);
 #include "win_hw.h"
 #endif

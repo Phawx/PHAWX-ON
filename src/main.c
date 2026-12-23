@@ -8,7 +8,7 @@ HINSTANCE g_inst;
 static NOTIFYICONDATAW nid;
 static UINT wm_taskbar;
 static HWINEVENTHOOK fg_hook;
-static wchar_t cur_profile[64];            /* the game whose profile is in force, "" = the global settings */
+static wchar_t cur_profile[PROF_LEN];      /* the game whose profile is in force, "" = the global settings */
 static int profiles_on;
 static int advanced;
 static int autostart_state = -1;
@@ -21,7 +21,7 @@ static volatile LONG cleaned, hw_restored;
 #define ID_EXIT   4
 #define ID_SAVEP  5
 
-enum { TM_SAVE = 10, TM_PROFILE = 11, TM_TRAY = 12, TM_CHECK = 14 };   /* 13 is TM_FANS */
+enum { TM_SAVE = 10, TM_PROFILE = 11, TM_TRAY = 12, TM_CHECK = 14, TM_DISPLAY = 22 };   /* 13 is TM_FANS, 15 to 20 others */
 #define WM_PH_DIRTY (WM_APP + 20)
 #define FIRMWARE_MS 5000    /* after resume or a new power source, firmware sets its own limits a moment later */
 
@@ -131,10 +131,27 @@ static void autostart_check(void)
     if (st != TASK_OTHER) cfg_set_int("global", "app.task", seen);
 }
 
-static void app_save(void) { cfg_save_all(cur_profile); autotdp_save(); }
+static void app_save(void)
+{
+    cfg_hold(1);
+    cfg_save_all(cur_profile);
+    autotdp_save();
+    cfg_hold(0);
+}
+
+/* After a write that failed: tried again, more and more seldom. What another program holds open
+   for a moment is not worth a word */
+static void save_again(void)
+{
+    static int told;
+    int n = cfg_unsaved();
+    if (n && n < 12) SetTimer(g_main, TM_SAVE, n < 5 ? 3000 : 60000, NULL);
+    if (n > 1 && !told) { told = 1; ui_toast(cfg_why()); }
+    else if (!n && told) { told = 0; ui_toast(L"Settings are saved again"); }
+}
 
 /* saved values the hardware refused, in one toast: their rows say it too */
-static void report_failed(void)
+static int report_failed(void)
 {
     const ph_ctl *f = NULL;
     int k = 0;
@@ -142,11 +159,12 @@ static void report_failed(void)
         const ph_ctl *c = ph_ctl_at(i);
         if (c->failed && c->active) { f = c; k++; }
     }
-    if (!k) return;
+    if (!k) return 0;
     wchar_t m[96];
     if (k > 1) ph_swprintf(m, PH_ARRAY(m), L"%d saved settings could not be applied", k);
     else ph_swprintf(m, PH_ARRAY(m), L"%s could not be applied", f->label ? f->label : L"A saved setting");
     ui_toast(m);
+    return 1;
 }
 
 static void apply_all(void)
@@ -158,14 +176,15 @@ static void apply_all(void)
 /* ---------- per-game profiles ---------- */
 
 #define NRECENT 8
-static wchar_t recent[NRECENT][64];     /* programs that were in front, the last one first */
+typedef struct { wchar_t exe[64], path[512]; } prog;
+static prog recent[NRECENT];            /* programs that were in front, the last one first */
 
-static void recent_add(const wchar_t *exe)
+static void recent_add(const prog *p)
 {
     int k = 0;
-    while (k < NRECENT - 1 && lstrcmpiW(recent[k], exe)) k++;
-    for (; k > 0; k--) lstrcpyW(recent[k], recent[k - 1]);
-    lstrcpynW(recent[0], exe, PH_ARRAY(recent[0]));
+    while (k < NRECENT - 1 && (lstrcmpiW(recent[k].exe, p->exe) || lstrcmpiW(recent[k].path, p->path))) k++;
+    MoveMemory(&recent[1], &recent[0], (size_t)k * sizeof *recent);
+    recent[0] = *p;
 }
 
 static HANDLE game_proc, game_wait;     /* the game cur_profile belongs to */
@@ -175,7 +194,7 @@ const wchar_t *app_profile(void) { return cur_profile; }
 
 static void profile_name(const wchar_t *exe)
 {
-    static wchar_t ask[160];
+    static wchar_t ask[224];
     lstrcpynW(cur_profile, exe ? exe : L"", PH_ARRAY(cur_profile));
     ph_ctl *d = ph_ctl_find("app.delprof");
     if (!d) return;
@@ -229,33 +248,62 @@ static void profile_switch(const wchar_t *exe)
     ui_refresh();
 }
 
+/* the game whose profile is in force has not ended; when it does, everything is looked at again */
+static int game_runs(void)
+{
+    if (!game_proc || WaitForSingleObject(game_proc, 0) != WAIT_TIMEOUT) return 0;
+    if (!game_wait) RegisterWaitForSingleObject(&game_wait, game_proc, game_ended, NULL, INFINITE, WT_EXECUTEONLYONCE);
+    return 1;
+}
+
+/* "Keep a game's profile": on a handheld one game runs, and what comes in front of it is an overlay,
+   a chat or a launcher, for a moment. Another program that takes the whole screen is what the user
+   is at now, so there it ends all the same. A full-screen overlay is on top of all and see-through. */
+static int kept(DWORD pid)
+{
+    const ph_ctl *k = ph_ctl_find("app.keepprof");
+    HWND w = GetForegroundWindow();
+    LONG_PTR ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
+    if (!cur_profile[0] || pid == game_pid || !k || !k->val) return 0;
+    if (ph_full_screen(w) && !(ex & WS_EX_TOPMOST && ex & (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP))) return 0;
+    return game_runs();
+}
+
 /* What is in front decides: a game with a profile puts it in force, any other program
-   ends it. The desktop, taskbar and File Explorer end it only once the game has gone,
-   so a look at a folder does not switch everything twice. */
+   ends it, unless it is kept. The desktop, taskbar and File Explorer end it only once the
+   game has gone, so a look at a folder does not switch everything twice. */
 static void profile_check(void)
 {
-    wchar_t exe[64];
+    prog p;
+    wchar_t name[PROF_LEN];
     DWORD pid;
-    int fg = ph_fg_app(&pid, exe, PH_ARRAY(exe));
-    if (fg == FG_APP) recent_add(exe);
+    int fg = ph_fg_app(&pid, p.exe, PH_ARRAY(p.exe));
+    if (fg == FG_APP) { ph_proc_path(pid, p.path, PH_ARRAY(p.path)); recent_add(&p); }
     if (fg == FG_NONE || testclk_running()) return;
     /* the mode on trial belongs to the settings it was chosen in; the answer takes 15 s at most */
     if (ui_mode_trial()) { SetTimer(g_main, TM_PROFILE, 1500, NULL); return; }
     if (fg == FG_SHELL) {
         if (!cur_profile[0]) { cfg_front(L""); return; }
-        if (game_proc && WaitForSingleObject(game_proc, 0) == WAIT_TIMEOUT) {
-            if (!game_wait) RegisterWaitForSingleObject(&game_wait, game_proc, game_ended, NULL, INFINITE, WT_EXECUTEONLYONCE);
-            return;
-        }
+        if (game_runs()) return;
     }
-    int has = fg == FG_APP && profiles_on && cfg_has_profile(exe);
+    int has = fg == FG_APP && profiles_on && cfg_profile_of(p.exe, p.path, name);
+    if (!has && fg == FG_APP && kept(pid)) return;
     if (has) cfg_front(NULL);
-    if (has ? lstrcmpiW(exe, cur_profile) != 0 : cur_profile[0] != 0) {
+    if (has ? lstrcmpiW(name, cur_profile) != 0 : cur_profile[0] != 0) {
         app_save();
-        profile_switch(has ? exe : NULL);
+        profile_switch(has ? name : NULL);
     }
     game_track(has ? pid : 0);
-    if (!has) cfg_front(fg == FG_APP ? exe : L"");
+    if (has) return;
+    cfg_front(fg == FG_APP ? p.exe : L"");
+    /* the profile of that name is another file's */
+    static DWORD told;
+    if (fg == FG_APP && profiles_on && pid != told && cfg_has_profile(p.exe)) {
+        wchar_t m[128];
+        told = pid;
+        ph_swprintf(m, PH_ARRAY(m), L"Another %s: it has no profile yet", p.exe);
+        ui_toast(m);
+    }
 }
 
 static void CALLBACK fg_proc(HWINEVENTHOOK h, DWORD ev, HWND w, LONG o, LONG c, DWORD t, DWORD tm)
@@ -272,29 +320,36 @@ static void profile_saved(const wchar_t *exe)
     ph_ctl *p = ph_ctl_find("app.profiles");
     if (!profiles_on && p && ph_ctl_apply(p, 1) == 0) { turned_on = 1; cfg_mark_dirty(); }
     wchar_t m[128];
+    for (int i = 0; i < 5 && cfg_flush(); i++) Sleep(60);
     ph_swprintf(m, 128, turned_on ? L"Profiles are on, saved for %s" : L"Saved profile for %s", exe);
-    ui_toast(m);
+    ui_toast(cfg_unsaved() ? cfg_why() : m);
     profiles_list();
 }
 
 static int act_save_profile(ph_ctl *c, int32_t v)
 {
     (void)c; (void)v;
-    wchar_t exe[64];
+    prog p;
+    wchar_t name[PROF_LEN];
     DWORD pid;
-    if (ph_fg_app(&pid, exe, PH_ARRAY(exe)) != FG_APP) {
+    int fg = ph_fg_app(&pid, p.exe, PH_ARRAY(p.exe));
+    if (fg == FG_APP) ph_proc_path(pid, p.path, PH_ARRAY(p.path));
+    if (fg != FG_APP || (!cfg_profile_of(p.exe, p.path, name) && kept(pid))) {
         if (!cur_profile[0]) { ui_toast(L"No game detected"); return -1; }
-        lstrcpynW(exe, cur_profile, PH_ARRAY(exe));
-        pid = game_pid;
-    }
+        lstrcpyW(name, cur_profile);
+        ph_proc_path(pid = game_pid, p.path, PH_ARRAY(p.path));
+    } else cfg_profile_name(p.exe, p.path, name);
+    cfg_hold(1);
     if (cur_profile[0]) app_save();
-    else cfg_front(exe);        /* it may have come to the front just now */
-    cfg_save_profile(exe);
+    else cfg_front(p.exe);      /* it may have come to the front just now */
+    cfg_save_profile(name);
+    cfg_profile_path(name, p.path);
     fps_profile_saved();
     if (!cur_profile[0]) cfg_front_saved();
-    profile_name(exe);
+    cfg_hold(0);
+    profile_name(name);
     game_track(pid);
-    profile_saved(exe);
+    profile_saved(name);
     return 0;
 }
 
@@ -318,15 +373,17 @@ static int act_del_profile(ph_ctl *c, int32_t v)
 static wchar_t *saved_buf;
 static const wchar_t **saved_ch;        /* never NULL once the page was open */
 static int saved_at, new_at;
-static wchar_t new_nm[NRECENT][64];    /* a copy: recent[] goes on while the page is open */
+static prog new_nm[NRECENT];           /* a copy: recent[] goes on while the page is open */
 static const wchar_t *new_ch[NRECENT + 2];
 static const wchar_t other_file[] = L"Pick a file";
-enum { PF_HDR, PF_SAVED, PF_DEL, PF_NEW, PF_MAKE, PF_N };
+enum { PF_HDR, PF_SAVED, PF_DEL, PF_COPY, PF_NEW, PF_MAKE, PF_N };
 static ph_ctl pf[PF_N];
+
+static void show(ph_ctl *c, int on) { if (c) c->flags = (uint16_t)(on ? c->flags & ~CF_HIDDEN : c->flags | CF_HIDDEN); }
 
 static void del_text(void)
 {
-    static wchar_t ask[160];
+    static wchar_t ask[224];
     ph_swprintf(ask, PH_ARRAY(ask), L"Delete the profile of %s, its battery values too?", saved_ch ? saved_ch[saved_at] : L"");
     pf[PF_DEL].desc = ask;
 }
@@ -334,7 +391,7 @@ static void del_text(void)
 void profiles_list(void)
 {
     int n, k = 0, m = 0;
-    wchar_t keep[64] = L"", want[64] = L"";
+    wchar_t keep[PROF_LEN] = L"", want[64] = L"", name[PROF_LEN];
     wchar_t *b = cfg_profiles(&n);
     const wchar_t **ch = b ? ph_alloc(((size_t)n + 2) * sizeof *ch) : NULL;
     if (!ch) { ph_free(b); return; }
@@ -352,20 +409,22 @@ void profiles_list(void)
     saved_buf = b;
     pf[PF_SAVED].choices = ch;
     pf[PF_SAVED].max = k - 1;
-    pf[PF_SAVED].flags = (uint16_t)(n ? pf[PF_SAVED].flags & ~CF_HIDDEN : pf[PF_SAVED].flags | CF_HIDDEN);
-    pf[PF_DEL].flags = (uint16_t)(n ? pf[PF_DEL].flags & ~CF_HIDDEN : pf[PF_DEL].flags | CF_HIDDEN);
+    for (int i = PF_SAVED; i <= PF_COPY; i++) show(&pf[i], n > 0);
     del_text();
     new_at = 0;
     for (int i = 0; i < NRECENT; i++) {
-        if (!recent[i][0] || cfg_has_profile(recent[i])) continue;
-        if (!lstrcmpiW(recent[i], want)) new_at = m;
-        lstrcpyW(new_nm[m], recent[i]);
-        new_ch[m] = new_nm[m];
+        if (!recent[i].exe[0] || cfg_profile_of(recent[i].exe, recent[i].path, name)) continue;
+        if (!lstrcmpiW(recent[i].exe, want)) new_at = m;
+        new_nm[m] = recent[i];
+        new_ch[m] = new_nm[m].exe;
         m++;
     }
     new_ch[m++] = other_file;
     new_ch[m] = NULL;
     pf[PF_NEW].max = m - 1;
+    /* asked here, when the page opens for the first time: it takes the firmware a moment */
+    static int asked;
+    if (!asked++) show(ph_ctl_find("app.bios"), !ph_firmware(0));
     ui_refresh();
 }
 
@@ -386,48 +445,66 @@ static int act_del_saved(ph_ctl *c, int32_t v)
 
 /* A profile with the settings in force now, for a program that is not in front: the settings
    themselves stay as they are, except the ones that were made for that program. */
-static void profile_for(const wchar_t *exe)
+static void profile_for(const prog *p, int copy)
 {
-    wchar_t m[128];
-    if (cfg_has_profile(exe)) {
-        ph_swprintf(m, PH_ARRAY(m), L"%s has a profile already", exe);
+    wchar_t m[128], name[PROF_LEN], from[PROF_LEN];
+    if (cfg_profile_of(p->exe, p->path, name)) {
+        ph_swprintf(m, PH_ARRAY(m), L"%s has a profile already", name);
         ui_toast(m);
         return;
     }
-    if (cur_profile[0]) { app_save(); cfg_save_profile(exe); }
+    cfg_profile_name(p->exe, p->path, name);
+    cfg_hold(1);
+    if (copy) {     /* of the profile shown in the list */
+        lstrcpynW(from, saved_ch[saved_at], PROF_LEN);
+        app_save();
+        cfg_copy_profile(from, name);
+        SetTimer(g_main, TM_PROFILE, 200, NULL);        /* it may be in front now */
+    } else if (cur_profile[0]) { app_save(); cfg_save_profile(name); }
     else {
-        cfg_front(exe);
-        cfg_save_profile(exe);
+        cfg_front(p->exe);
+        cfg_save_profile(name);
         cfg_front_saved();
         profile_switch(NULL);
         SetTimer(g_main, TM_PROFILE, 200, NULL);        /* and what is in front counts again */
     }
+    cfg_profile_path(name, p->path);
+    cfg_hold(0);
     fps_profile_saved();
-    profile_saved(exe);
+    profile_saved(name);
 }
 
 static int act_make_profile(ph_ctl *c, int32_t v)
 {
-    (void)c; (void)v;
-    wchar_t exe[64];
-    if (!new_ch[new_at] || new_ch[new_at] == other_file) {
-        ph_pick_file(PICK_PROFILE, L"The game's program file", L"*.exe");
-        return 0;
+    (void)v;
+    int copy = c == &pf[PF_COPY];
+    if (copy && (!saved_buf || !saved_buf[0])) return -1;
+    if (!new_ch[new_at] || new_ch[new_at] == other_file) ph_pick_file(copy ? PICK_COPY : PICK_PROFILE, L"The game's program file", L"*.exe");
+    else {
+        prog p = new_nm[new_at];        /* the list is made anew on the way */
+        profile_for(&p, copy);
     }
-    lstrcpynW(exe, new_ch[new_at], PH_ARRAY(exe));
-    profile_for(exe);
     return 0;
+}
+
+static int sub_copy(const ph_ctl *c, wchar_t *b, int n)
+{
+    (void)c;
+    ph_swprintf(b, n, L"For the program below: %s", new_ch[new_at] ? new_ch[new_at] : other_file);
+    return TONE_DIM;
 }
 
 /* the answer of a file dialog, on the main thread */
 static void picked(int what, const wchar_t *path)
 {
-    wchar_t exe[64];
+    prog p;
     const wchar_t *s = path + lstrlenW(path);
     if (what >= PICK_PROGRAM) { hotkeys_picked(what - PICK_PROGRAM, path); return; }
+    if (what == PICK_COPY && (!saved_buf || !saved_buf[0])) return;
     while (s > path && s[-1] != L'\\') s--;
-    lstrcpynW(exe, s, PH_ARRAY(exe));           /* cut like the name of a program in front */
-    profile_for(exe);
+    lstrcpynW(p.exe, s, PH_ARRAY(p.exe));       /* cut like the name of a program in front */
+    lstrcpynW(p.path, path, PH_ARRAY(p.path));
+    profile_for(&p, what == PICK_COPY);
 }
 
 static ph_ctl pf[PF_N] = {
@@ -436,6 +513,8 @@ static ph_ctl pf[PF_N] = {
                    .flags = CF_NOSAVE | CF_NOPIN | CF_HIDDEN, .acts = 1, .get = get_at, .set = set_at, .ctx = &saved_at },
     [PF_DEL] = { .key = "app.delsaved", .label = L"Delete this profile", .type = CT_ACTION, .page = PG_SETTINGS, .order = 14,
                  .flags = CF_NOSAVE | CF_NOPIN | CF_CONFIRM | CF_HIDDEN, .set = act_del_saved },
+    [PF_COPY] = { .key = "app.copyprof", .label = L"Copy this profile", .type = CT_ACTION, .page = PG_SETTINGS, .order = 14,
+                  .flags = CF_NOSAVE | CF_NOPIN | CF_HIDDEN, .set = act_make_profile, .sub = sub_copy },
     [PF_NEW] = { .key = "app.newprof", .label = L"New profile for", .type = CT_CHOICE, .page = PG_SETTINGS, .order = 14,
                  .flags = CF_NOSAVE | CF_NOPIN, .choices = new_ch, .acts = 1, .get = get_at, .set = set_at, .ctx = &new_at },
     [PF_MAKE] = { .key = "app.makeprof", .label = L"Save the settings now as its profile", .type = CT_ACTION, .page = PG_SETTINGS, .order = 14,
@@ -453,8 +532,16 @@ static int set_profiles(ph_ctl *c, int32_t v)
     /* the game in front does not come to the front again */
     if (v && !profiles_on && g_main) SetTimer(g_main, TM_PROFILE, 200, NULL);
     profiles_on = v;
+    show(ph_ctl_find("app.keepprof"), v);
     if (!v && cur_profile[0]) { c->val = 0; app_save(); profile_switch(NULL); game_track(0); profile_check(); }
     return 0;
+}
+
+static int set_keep(ph_ctl *c, int32_t v) { (void)c; (void)v; if (g_main) SetTimer(g_main, TM_PROFILE, 200, NULL); return 0; }
+static int sub_keep(const ph_ctl *c, wchar_t *b, int n)
+{
+    lstrcpynW(b, c->val ? L"While it runs, behind other windows too" : L"Ends when another program is in front", n);
+    return TONE_DIM;
 }
 
 /* ---------- TDP and GPU clock steps (hotkeys.c has the keys) ---------- */
@@ -562,6 +649,15 @@ static int sub_combo(const ph_ctl *c, wchar_t *b, int n)
 static int set_adv(ph_ctl *c, int32_t v) { (void)c; advanced = v; ui_refresh(); return 0; }
 static int set_uiscale(ph_ctl *c, int32_t v) { (void)c; ui_set_scale(v); return 0; }
 static int act_quit(ph_ctl *c, int32_t v) { (void)c; (void)v; app_quit(); return 0; }
+static int act_bios(ph_ctl *c, int32_t v)
+{
+    (void)c; (void)v;
+    if (!ph_firmware(1)) return 0;
+    ui_toast(L"Windows refused the restart");
+    return -1;
+}
+static int relaunch(const wchar_t *how);
+static int act_uninstall(ph_ctl *c, int32_t v) { (void)c; (void)v; return relaunch(L"/uninstall"); }
 static int act_reset_all(ph_ctl *c, int32_t v)
 {
     (void)c; (void)v;
@@ -618,6 +714,16 @@ static void fmt_ver(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 static ph_ctl need_driver = { .label = L"TDP needs PawnIO", .type = CT_ACTION, .page = PG_QUICK, .order = 20,
                               .set = act_need_driver, .fmt = fmt_plugins, .flags = CF_NOSAVE | CF_NOPIN };
 
+/* plugins and Start with Windows refuse until then; a toast at the start alone is easily missed */
+static int get_folder(ph_ctl *c, int32_t *o) { (void)c; *o = TONE_BAD; return 0; }
+static void fmt_folder(const ph_ctl *c, int32_t v, wchar_t *b, int n)
+{
+    (void)c; (void)v;
+    lstrcpynW(b, ph_exe_fixable() ? L"Unsafe folder: see the Settings page" : L"Extract the zip into Program Files", n);
+}
+static ph_ctl folder_row = { .label = L"", .type = CT_STATUS, .page = PG_QUICK, .order = -1, .get = get_folder, .fmt = fmt_folder,
+                             .flags = CF_NOSAVE | CF_NOPIN };
+
 static ph_ctl secure_row = {
     .key = "app.secure", .label = L"Make this folder safe", .type = CT_ACTION, .page = PG_SETTINGS, .order = 2, .set = act_secure,
     .desc = L"Only administrators can change the folder of Phawx ON and everything in it from then on. Phawx ON restarts. "
@@ -640,6 +746,8 @@ static ph_ctl app_ctls[] = {
     { .key = "app.saveprof", .label = L"Save profile for current game", .type = CT_ACTION, .page = PG_SETTINGS, .set = act_save_profile, .flags = CF_NOSAVE, .order = 12 },
     { .key = "app.delprof", .label = L"Delete current game profile", .type = CT_ACTION, .page = PG_SETTINGS, .set = act_del_profile, .fmt = fmt_profile,
       .flags = CF_NOSAVE, .order = 13 },
+    { .key = "app.keepprof", .label = L"Keep a game's profile", .type = CT_TOGGLE, .page = PG_SETTINGS, .def = 1,
+      .set = set_keep, .sub = sub_keep, .flags = CF_HIDDEN, .order = 13 },
     { .key = "app.resetall", .label = L"Revert everything to defaults", .type = CT_ACTION, .page = PG_SETTINGS, .set = act_reset_all,
       .desc = L"Put every setting back to Default, on battery too? Saved game profiles stay, but per-game profiles are turned off.",
       .flags = CF_NOSAVE | CF_DANGER, .order = 14 },
@@ -653,6 +761,14 @@ static ph_ctl app_ctls[] = {
     { .key = NULL, .label = L"CPU", .type = CT_INFO, .page = PG_SETTINGS, .fmt = fmt_cpu, .order = 22 },
     { .key = NULL, .label = L"Hardware driver", .type = CT_INFO, .page = PG_SETTINGS, .fmt = fmt_drv, .order = 23 },
     { .key = "app.quit", .label = L"Exit Phawx", .type = CT_ACTION, .page = PG_SETTINGS, .set = act_quit, .flags = CF_NOSAVE, .order = 30 },
+    { .key = "app.bios", .label = L"Restart into the BIOS", .type = CT_ACTION, .page = PG_SETTINGS, .set = act_bios,
+      .desc = L"Restart Windows now and open the BIOS setup? Save your work first. If you change something there, "
+              L"Windows may ask for the BitLocker recovery key.",
+      .flags = CF_NOSAVE | CF_NOPIN | CF_CONFIRM | CF_HIDDEN, .order = 31 },
+    { .key = "app.uninstall", .label = L"Uninstall Phawx ON", .type = CT_ACTION, .page = PG_SETTINGS, .set = act_uninstall,
+      .desc = L"Put back everything that Phawx ON changed and take it out of the Windows start? It closes. "
+              L"Its folder stays, with your settings and profiles, until you delete it.",
+      .flags = CF_NOSAVE | CF_NOPIN | CF_DANGER, .order = 32 },
 };
 
 int ph_advanced(void) { return advanced; }
@@ -665,12 +781,12 @@ void app_quit(void)
 /* The new instance waits on the single-instance mutex until this one has exited
    and restored the hardware. The quit is posted so it happens after the control
    that asked for it has finished. */
-int app_restart(void)
+static int relaunch(const wchar_t *how)
 {
     wchar_t exe[MAX_PATH], cmd[MAX_PATH + 16];
     DWORD len = GetModuleFileNameW(NULL, exe, MAX_PATH);
     if (!len || len >= MAX_PATH || !g_main) return -1;
-    ph_swprintf(cmd, PH_ARRAY(cmd), L"\"%s\" /restart", exe);
+    ph_swprintf(cmd, PH_ARRAY(cmd), L"\"%s\" %s", exe, how);
     STARTUPINFOW si = { sizeof si };
     PROCESS_INFORMATION pi;
     if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
@@ -682,6 +798,8 @@ int app_restart(void)
     PostMessageW(g_main, WM_CLOSE, 0, 0);
     return 0;
 }
+
+int app_restart(void) { return relaunch(L"/restart"); }
 
 /* Restore everything that must not outlive the process. Runs once, from
    WM_ENDSESSION or the end of wWinMain. g_main is cleared first so AutoTDP does not
@@ -710,6 +828,7 @@ static void app_cleanup(void)
     fps_stop();
     input_shutdown();
     app_save();
+    for (int i = 0; i < 10 && cfg_flush(); i++) Sleep(100);     /* else it lies beside phawx.ini for the next start */
     hwinfo_off();
     if (!InterlockedExchange(&hw_restored, 1)) {
         ph_backends_shutdown();
@@ -820,6 +939,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
             if (ui_mode_trial()) return 0;      /* nothing is saved before "Keep this mode?" is answered */
             KillTimer(h, TM_SAVE);
             app_save();
+            save_again();
         }
         else if (w == TM_TRAY) { KillTimer(h, TM_TRAY); tray_add(); }
         else if (w == TM_PROFILE) { KillTimer(h, TM_PROFILE); profile_check(); }
@@ -836,6 +956,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
             intel_display_screens(cur_profile);
             ui_refresh();
         }
+        else if (w == TM_DISPLAY) { KillTimer(h, TM_DISPLAY); return wndproc(h, WM_DISPLAYCHANGE, 0, 0); }
         else if (w == TM_CHECK) { KillTimer(h, TM_CHECK); ph_backends_tick(); }
         else input_on_timer();
         return 0;
@@ -871,6 +992,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         return TRUE;
     case WM_DISPLAYCHANGE:
         uv_check();                     /* a graphics driver that was reset sends this too */
+        /* the limits in force are the test's: nothing is saved or put in force before it is over */
+        if (testclk_running()) { SetTimer(h, TM_DISPLAY, 2000, NULL); return 0; }
         if (display_changed()) {
             ui_mode_revert();
             app_save();                 /* the old monitor's choices, under its own keys */
@@ -949,10 +1072,12 @@ static void uninstall(void)
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\PhawxON");
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\PhawxON");
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\PhawxON.Boot");
-    MessageBoxW(NULL, left ? L"The startup task PhawxON could not be removed. Delete it in Windows' Task Scheduler, "
-                             L"then delete the PhawxON folder."
-                           : L"Phawx ON no longer starts with Windows. You can delete the PhawxON folder now.",
-                PH_APPNAME_W, MB_OK | MB_SETFOREGROUND);
+    wchar_t m[512];
+    ph_swprintf(m, PH_ARRAY(m), L"%s\n\nThis folder has your settings and profiles:\n%s",
+                left ? L"The startup task PhawxON could not be removed. Delete it in Windows' Task Scheduler, "
+                       L"then delete the PhawxON folder."
+                     : L"Phawx ON no longer starts with Windows. You can delete the PhawxON folder now.", cfg_dir());
+    MessageBoxW(NULL, m, PH_APPNAME_W, MB_OK | MB_SETFOREGROUND);
 }
 
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
@@ -976,6 +1101,20 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
             return 0;
         }
     }
+    /* One per PC as well: another Windows user's copy, behind the sign-in screen, holds the same chip
+       and the same journal. At sign-in it may be closing, and there nobody asked for a message */
+    int tray = cmd && wcsstr(cmd, L"/tray") != NULL;
+    HANDLE pc = CreateMutexW(NULL, TRUE, L"Global\\PhawxON.single");
+    if (!pc || GetLastError() == ERROR_ALREADY_EXISTS) {
+        DWORD wr = pc ? WaitForSingleObject(pc, tray || restart || remove ? 15000 : 3000) : WAIT_TIMEOUT;
+        if (wr != WAIT_OBJECT_0 && wr != WAIT_ABANDONED) {
+            if (!tray) MessageBoxW(NULL, L"Phawx ON is already running for another Windows user. Two copies would undo each other's settings.\n\n"
+                                         L"Close it there or sign that user out, then start it again.", PH_APPNAME_W, MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+            if (pc) CloseHandle(pc);
+            if (mtx) { ReleaseMutex(mtx); CloseHandle(mtx); }
+            return 0;
+        }
+    }
     restore_done = CreateEventW(NULL, TRUE, FALSE, NULL);
     SetUnhandledExceptionFilter(crash_filter);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -991,7 +1130,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     /* hidden top-level window: message-only windows get no broadcasts (TaskbarCreated,
        WM_POWERBROADCAST, WM_DISPLAYCHANGE, WM_ENDSESSION) and FindWindow cannot see them */
     g_main = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, PH_APPNAME_W, WS_POPUP, 0, 0, 0, 0, NULL, NULL, hi, NULL);
-    if (!g_main) { if (mtx) CloseHandle(mtx); return 1; }
+    if (!g_main) return 1;
     wm_taskbar = RegisterWindowMessageW(L"TaskbarCreated");
     if (wm_taskbar) ChangeWindowMessageFilterEx(g_main, wm_taskbar, MSGFLT_ALLOW, NULL);
     ChangeWindowMessageFilterEx(g_main, WM_PH_TOGGLE, MSGFLT_ALLOW, NULL);
@@ -1009,6 +1148,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     ph_register_ctls(pf, PF_N);
     hotkeys_register_ctls();
     if (tdp_needs_driver()) ph_register_ctl(&need_driver);
+    if (!ph_exe_safe()) ph_register_ctl(&folder_row);
     if (!ph_exe_safe() && ph_exe_fixable()) ph_register_ctl(&secure_row);
     cfg_load();
     int uv_new = uv_cfg_loaded(), test_new = testclk_cfg_loaded();
@@ -1047,20 +1187,25 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     fg_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, NULL, fg_proc, 0, 0,
                               WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     SetTimer(g_main, TM_PROFILE, 1500, NULL);       /* a game may be in front already */
-    if (!ph_exe_safe()) ui_toast(ph_exe_fixable() ? L"Unsafe folder: see Settings" : L"Extract the zip into Program Files");
-    report_failed();
 
     if (auto_on) { aon->active = 1; aon->failed = autotdp_start() != 0; }
     if (restart) ui_show_page(PG_PLUGINS);
     else if (cmd && !wcsstr(cmd, L"/tray") && !cfg_get_int("global", "app.silent", 0)) ui_show(1);
-    /* what 1.7.0 had set and this version does not go on with: said once, so it comes last */
-    if (uv_new == 2) ui_toast(L"Undervolt off: it was not set everywhere");
+    /* One message, after the menu has opened: that hides an earlier one. First what is said only once,
+       about the settings file and what 1.7.0 had set and this version does not go on with */
+    static const wchar_t *const found[] = { [CFG_COPY] = L"phawx.ini was damaged: the last good copy is used",
+        [CFG_DAMAGED] = L"phawx.ini was damaged: check your settings", [CFG_IN_USE] = L"phawx.ini is in use: changes are not saved" };
+    if (cfg_found() >= CFG_COPY) ui_toast(found[cfg_found()]);
+    else if (cfg_odd()) ui_toast(L"Undervolt off: its number in phawx.ini is wrong");
+    else if (uv_new == 2) ui_toast(L"Undervolt off: it was not set everywhere");
     else if (uv_new) ui_toast(test_new ? L"One undervolt for all now. Test clocks again" :
                                     L"One undervolt for all games: the smallest");
     else if (test_new) ui_toast(L"Test clocks was wrong before. Run it again");
     else if (rails_new) ui_toast(L"Floors and ceilings are for all games now");
+    else if (!report_failed() && !ph_exe_safe()) ui_toast(ph_exe_fixable() ? L"Unsafe folder: see Settings" : L"Extract the zip into Program Files");
     app_tray_update();
     autostart_check();
+    cfg_backup();
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 
     MSG msg;
@@ -1074,6 +1219,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     if (crashed && restore_done) WaitForSingleObject(restore_done, 15000);
     if (ui_hwnd()) DestroyWindow(ui_hwnd());
     if (tray_icon) DestroyIcon(tray_icon);
+    if (pc) { ReleaseMutex(pc); CloseHandle(pc); }
     if (mtx) { ReleaseMutex(mtx); CloseHandle(mtx); }
     return 0;
 }

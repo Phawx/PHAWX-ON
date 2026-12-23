@@ -14,7 +14,6 @@ typedef int64_t LONGLONG;
 typedef void VOID, *HMODULE, *PTP_TIMER, *PTP_CALLBACK_INSTANCE;
 typedef void (*FARPROC)(void);
 typedef void (*PTP_TIMER_CALLBACK)(PTP_CALLBACK_INSTANCE, PVOID, PTP_TIMER);
-typedef struct { DWORD dwLowDateTime, dwHighDateTime; } FILETIME;
 typedef union { struct { DWORD LowPart, HighPart; }; ULONGLONG QuadPart; } ULARGE_INTEGER;
 typedef struct { BYTE spare2[4]; } SYSTEM_POWER_CAPABILITIES;
 

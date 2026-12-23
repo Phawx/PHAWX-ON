@@ -10,19 +10,16 @@
 static char pins[MAX_PINS][KEY_LEN];
 static int npins;
 
-/* one write for the whole section instead of one file rewrite per key */
 static void pins_save(void)
 {
-    static wchar_t buf[MAX_PINS * (KEY_LEN + 8) + 2];
-    int k = 0;
-    if (!npins) { cfg_clear("pins"); return; }
+    char k[8];
+    cfg_hold(1);
+    cfg_clear("pins");
     for (int i = 0; i < npins; i++) {
-        k += ph_swprintf(buf + k, PH_ARRAY(buf) - k, L"%d=", i);
-        for (const char *s = pins[i]; *s; s++) buf[k++] = (wchar_t)(unsigned char)*s;
-        buf[k++] = 0;
+        ph_snprintf(k, sizeof k, "%d", i);
+        cfg_set_str("pins", k, pins[i]);
     }
-    buf[k] = 0;
-    WritePrivateProfileSectionW(L"pins", buf, cfg_file());
+    cfg_hold(0);
 }
 
 void pins_load(void)

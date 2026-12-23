@@ -1,5 +1,5 @@
 /* Tests of the parts of Phawx ON that need no hardware, built with the native
-   compiler against tests/native/windows.h (profile files live in memory).
+   compiler against tests/native/windows.h (files live in memory).
 
    make test */
 
@@ -30,6 +30,9 @@ ph_backend bk_drv, bk_inteltune, bk_amd, bk_winpower, bk_nvidia, bk_amdgpu, bk_i
 static int owned;
 int autotdp_owns(const ph_ctl *c) { (void)c; return owned; }
 void wp_commit(void) {}
+int uv_is(const ph_ctl *c) { return c->key && !strcmp(c->key, "cpu.uv"); }
+static int marked;
+void cfg_mark_dirty(void) { marked++; }
 void wp_sources(ph_ctl *c) { if (c->set) c->set(c, c->val); }
 void ph_log(const char *fmt, ...) { (void)fmt; }
 void *ph_alloc(size_t n) { return calloc(1, n); }
@@ -63,8 +66,18 @@ int ph_snprintf(char *b, int n, const char *fmt, ...)
 }
 
 DWORD GetModuleFileNameW(HANDLE m, wchar_t *b, DWORD n) { (void)m; lstrcpynW(b, L"C:\\Phawx\\PhawxON.exe", (int)n); return (DWORD)lstrlenW(b); }
-/* files: phawx.ini is always "there" (the ini is in memory); the session log's
-   files are recorded, with what was written to the last one */
+/* files: phawx.ini and what lies beside it are kept as bytes, and can be locked or refused; the
+   session log's files are recorded, with what was written to the last one */
+typedef struct { wchar_t path[300]; char *d; DWORD n; uint64_t t; int ro, held, cant; } mfile;    /* held: no delete or replace; cant: no reading either */
+static mfile fs[8];
+static uint64_t fs_now = 1;
+static int fs_nocreate, fs_full, ini_writes, bytes_out;     /* no new files here; no room for more than so many bytes; new files that took the place of phawx.ini */
+static DWORD last_err;
+static mfile *fs_find(const wchar_t *p)
+{
+    for (int i = 0; i < 8; i++) if (fs[i].path[0] && !wcscasecmp(fs[i].path, p)) return &fs[i];
+    return NULL;
+}
 static wchar_t f_path[8][300];
 static int f_n, f_open, f_closed, f_writes, f_dir_ok = 1;
 static char f_data[65536];
@@ -81,12 +94,79 @@ HANDLE CreateFileW(const wchar_t *n, DWORD a, DWORD s, void *sa, DWORD c, DWORD 
         f_len = 0;
         return F_LOG;
     }
-    return INVALID_HANDLE_VALUE;
+    mfile *m = fs_find(n);
+    last_err = 0;
+    if (m && c == CREATE_NEW) { last_err = ERROR_FILE_EXISTS; return INVALID_HANDLE_VALUE; }
+    if (m && (m->cant || (a & GENERIC_WRITE && (m->held || m->ro)))) { last_err = ERROR_SHARING_VIOLATION; return INVALID_HANDLE_VALUE; }
+    if (m) return m;
+    if (c != CREATE_NEW || fs_nocreate) { last_err = c == CREATE_NEW ? 5 : ERROR_FILE_NOT_FOUND; return INVALID_HANDLE_VALUE; }
+    for (m = fs; m->path[0]; m++) {}
+    memset(m, 0, sizeof *m);
+    lstrcpynW(m->path, n, 300);
+    m->t = ++fs_now;
+    return m;
 }
 BOOL CloseHandle(HANDLE h) { if (h == F_LOG) f_closed++; return TRUE; }
+DWORD GetFileSize(HANDLE h, DWORD *hi) { return ((mfile *)h)->n; }
+BOOL ReadFile(HANDLE h, void *b, DWORD n, DWORD *r, void *ov) { mfile *m = h; *r = n < m->n ? n : m->n; memcpy(b, m->d, *r); return TRUE; }
+BOOL FlushFileBuffers(HANDLE h) { return TRUE; }
+BOOL DeleteFileW(const wchar_t *p)
+{
+    mfile *m = fs_find(p);
+    if (!m || m->held || m->cant) return FALSE;
+    free(m->d);
+    memset(m, 0, sizeof *m);
+    return TRUE;
+}
+BOOL MoveFileExW(const wchar_t *a, const wchar_t *b, DWORD f)
+{
+    mfile *m = fs_find(a), *o = fs_find(b);
+    if (!m || (o && (o->held || o->cant || o->ro))) return FALSE;
+    if (o) DeleteFileW(b);
+    lstrcpynW(m->path, b, 300);
+    if (wcsstr(b, L"phawx.ini") && !wcsstr(b, L"ini.")) ini_writes++;
+    return TRUE;
+}
+DWORD GetFileAttributesW(const wchar_t *p) { mfile *m = fs_find(p); return m ? m->ro ? 1 : 0x20 : INVALID_FILE_ATTRIBUTES; }
+BOOL GetFileAttributesExW(const wchar_t *p, int lv, void *d)
+{
+    WIN32_FILE_ATTRIBUTE_DATA *a = d;
+    mfile *m = fs_find(p);
+    memset(a, 0, sizeof *a);
+    if (!m) return FALSE;
+    a->dwFileAttributes = m->ro ? 1 : 0x20;
+    a->ftLastWriteTime.dwLowDateTime = (DWORD)m->t;
+    a->nFileSizeLow = m->n;
+    return TRUE;
+}
+static void put_bytes(const wchar_t *p, const void *b, size_t n)
+{
+    mfile *m = fs_find(p);
+    if (!m) m = CreateFileW(p, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+    free(m->d);
+    m->d = malloc(n + 1);
+    memcpy(m->d, b, n);
+    m->n = (DWORD)n;
+    m->t = ++fs_now;
+}
+int CompareStringOrdinal(const wchar_t *a, int na, const wchar_t *b, int nb, BOOL icase)
+{
+    if (na < 0) na = lstrlenW(a);
+    if (nb < 0) nb = lstrlenW(b);
+    int r = wcsncasecmp(a, b, (size_t)(na < nb ? na : nb));
+    return r ? r < 0 ? 1 : 3 : na == nb ? CSTR_EQUAL : na < nb ? 1 : 3;
+}
 BOOL WriteFile(HANDLE h, const void *b, DWORD n, DWORD *w, void *ov)
 {
-    if (h != F_LOG || f_len + (int)n > (int)sizeof f_data) return FALSE;
+    if (h != F_LOG) {
+        mfile *m = h;
+        if (fs_full && (int)n > fs_full) return FALSE;
+        bytes_out += (int)n;
+        put_bytes(m->path, b, n);
+        *w = n;
+        return TRUE;
+    }
+    if (f_len + (int)n > (int)sizeof f_data) return FALSE;
     memcpy(f_data + f_len, b, n);
     f_len += (int)n;
     f_data[f_len] = 0;
@@ -95,7 +175,7 @@ BOOL WriteFile(HANDLE h, const void *b, DWORD n, DWORD *w, void *ov)
     return TRUE;
 }
 void GetLocalTime(SYSTEMTIME *t) { memset(t, 0, sizeof *t); t->wYear = 2026; t->wMonth = 11; t->wDay = 24; t->wHour = 14; t->wMinute = 3; t->wSecond = 5; }
-DWORD GetLastError(void) { return ERROR_FILE_EXISTS; }
+DWORD GetLastError(void) { return last_err; }
 DWORD GetEnvironmentVariableW(const wchar_t *n, wchar_t *b, DWORD sz) { lstrcpynW(b, L"C:\\Users\\u\\AppData\\Local", (int)sz); return (DWORD)lstrlenW(b); }
 BOOL CreateDirectoryW(const wchar_t *p, void *sa) { return TRUE; }
 
@@ -116,114 +196,91 @@ int MultiByteToWideChar(UINT cp, DWORD fl, const char *a, int na, wchar_t *w, in
     return n;
 }
 
-/* ---------- an ini file in memory ---------- */
+/* ---------- phawx.ini as somebody else reads and writes it ---------- */
 
-#define NSEC 32
-#define NKEY 64
-typedef struct { wchar_t name[160]; int n; wchar_t k[NKEY][128], v[NKEY][128]; } isec;
-static isec ini_s[NSEC];
-static int ini_n, ini_writes;
+#define INI L"C:\\Phawx\\phawx.ini"
+typedef struct { const wchar_t *b; int n; } span;
+static wchar_t ini_txt[200000];
 
-static isec *sec_find(const wchar_t *s, int add)
+/* the file's text, with or without Phawx ON's marks */
+static wchar_t *ini_all(void)
 {
-    for (int i = 0; i < ini_n; i++) if (!wcscasecmp(ini_s[i].name, s)) return &ini_s[i];
-    if (!add || ini_n >= NSEC) return NULL;
-    memset(&ini_s[ini_n], 0, sizeof ini_s[0]);
-    lstrcpynW(ini_s[ini_n].name, s, 160);
-    return &ini_s[ini_n++];
+    mfile *m = fs_find(INI);
+    int n = m ? (int)(m->n / sizeof(wchar_t)) : 0;
+    if (n) memcpy(ini_txt, m->d, (size_t)n * sizeof(wchar_t));
+    ini_txt[n] = 0;
+    return n && ini_txt[0] == 0xFEFF ? ini_txt + 1 : ini_txt;
 }
 
-static void sec_del(isec *x)
+/* the lines below [sec], from the file as it is */
+static span ini_sec(const wchar_t *sec)
 {
-    int i = (int)(x - ini_s);
-    memmove(&ini_s[i], &ini_s[i + 1], (size_t)(ini_n - i - 1) * sizeof ini_s[0]);
-    ini_n--;
-}
-
-static void ini_reset(void) { ini_n = 0; ini_writes = 0; }
-
-DWORD GetPrivateProfileStringW(const wchar_t *sec, const wchar_t *key, const wchar_t *def, wchar_t *out, DWORD n, const wchar_t *file)
-{
-    isec *x = sec_find(sec, 0);
-    for (int i = 0; x && i < x->n; i++)
-        if (!wcscasecmp(x->k[i], key)) { lstrcpynW(out, x->v[i], (int)n); return (DWORD)lstrlenW(out); }
-    lstrcpynW(out, def, (int)n);
-    return (DWORD)lstrlenW(out);
-}
-
-BOOL WritePrivateProfileStringW(const wchar_t *sec, const wchar_t *key, const wchar_t *v, const wchar_t *file)
-{
-    ini_writes++;
-    isec *x = sec_find(sec, key && v);
-    if (!x) return TRUE;
-    if (!key) { sec_del(x); return TRUE; }
-    for (int i = 0; i < x->n; i++)
-        if (!wcscasecmp(x->k[i], key)) {
-            if (v) lstrcpynW(x->v[i], v, 128);
-            else { memmove(&x->k[i], &x->k[i + 1], (size_t)(x->n - i - 1) * sizeof x->k[0]);
-                   memmove(&x->v[i], &x->v[i + 1], (size_t)(x->n - i - 1) * sizeof x->v[0]); x->n--; }
-            return TRUE;
+    wchar_t h[200], *t = ini_all();
+    swprintf(h, 200, L"[%ls]\r\n", sec);
+    for (wchar_t *p = t; *p; p++)
+        if ((p == t || p[-1] == '\n') && !wcsncasecmp(p, h, wcslen(h))) {
+            const wchar_t *b = p + wcslen(h), *e = b;
+            while (*e && *e != '[') { while (*e && *e != '\n') e++; if (*e) e++; }
+            return (span){ b, (int)(e - b) };
         }
-    if (v && x->n < NKEY) { lstrcpynW(x->k[x->n], key, 128); lstrcpynW(x->v[x->n++], v, 128); }
-    return TRUE;
+    return (span){ NULL, 0 };
 }
-
-DWORD GetPrivateProfileSectionW(const wchar_t *sec, wchar_t *out, DWORD n, const wchar_t *file)
+/* the value in the line at p when it is this key's */
+static const wchar_t *ini_val(const wchar_t *p, const wchar_t *key)
 {
-    isec *x = sec_find(sec, 0);
-    DWORD k = 0;
-    for (int i = 0; x && i < x->n; i++) {
-        wchar_t line[260];
-        swprintf(line, 260, L"%ls=%ls", x->k[i], x->v[i]);
-        DWORD l = (DWORD)lstrlenW(line) + 1;
-        if (k + l + 1 > n) {                    /* Windows cuts it to fit, with two zeros at the end */
-            if (n < 2) return 0;
-            memcpy(out + k, line, (n - 2 - k) * sizeof(wchar_t));
-            out[n - 2] = out[n - 1] = 0;
-            return n - 2;
-        }
-        memcpy(out + k, line, l * sizeof(wchar_t));
-        k += l;
-    }
-    if (n) out[k] = 0;
-    return k;
+    size_t k = wcslen(key);
+    if (wcsncasecmp(p, key, k)) return NULL;
+    p += k + wcsspn(p + k, L" ");
+    return *p == '=' ? p + 1 + wcsspn(p + 1, L" ") : NULL;
 }
-
-BOOL WritePrivateProfileSectionW(const wchar_t *sec, const wchar_t *data, const wchar_t *file)
-{
-    ini_writes++;
-    isec *x = sec_find(sec, 1);
-    x->n = 0;
-    for (const wchar_t *l = data; *l; l += lstrlenW(l) + 1) {
-        const wchar_t *eq = wcschr(l, L'=');
-        if (!eq || x->n >= NKEY) continue;
-        lstrcpynW(x->k[x->n], l, (int)(eq - l + 1));
-        lstrcpynW(x->v[x->n++], eq + 1, 128);
-    }
-    return TRUE;
-}
-
-DWORD GetPrivateProfileSectionNamesW(wchar_t *out, DWORD n, const wchar_t *file)
-{
-    DWORD k = 0;
-    for (int i = 0; i < ini_n; i++) {
-        DWORD l = (DWORD)lstrlenW(ini_s[i].name) + 1;
-        if (k + l + 1 > n) break;
-        memcpy(out + k, ini_s[i].name, l * sizeof(wchar_t));
-        k += l;
-    }
-    out[k] = 0;
-    return k;
-}
+static const wchar_t *sec_find(const wchar_t *s, int add) { return ini_sec(s).b; }
 
 static const wchar_t *ini_get(const wchar_t *sec, const wchar_t *key)
 {
-    static wchar_t b[128];
-    GetPrivateProfileStringW(sec, key, L"<none>", b, 128, NULL);
-    return b;
+    static wchar_t b[512];
+    span s = ini_sec(sec);
+    for (const wchar_t *v, *p = s.b; p && p < s.b + s.n; p = wcschr(p, '\n') + 1)
+        if ((v = ini_val(p, key))) { lstrcpynW(b, v, (int)wcscspn(v, L"\r\n") + 1); return b; }
+    return L"<none>";
 }
 
-static void ini_put(const wchar_t *sec, const wchar_t *key, const wchar_t *v) { WritePrivateProfileStringW(sec, key, v, NULL); }
+static void ini_text(const wchar_t *t)
+{
+    static wchar_t b[200000];
+    b[0] = 0xFEFF;
+    wcscpy(b + 1, t);
+    put_bytes(INI, b, wcslen(b) * sizeof(wchar_t));
+}
+
+/* a line written by hand, or by an older version */
+static void ini_put(const wchar_t *sec, const wchar_t *key, const wchar_t *v)
+{
+    static wchar_t n[200000];
+    span s = ini_sec(sec);
+    if (!s.b) { swprintf(n, 200000, L"%ls[%ls]\r\n%ls=%ls\r\n", ini_all(), sec, key, v); ini_text(n); return; }
+    const wchar_t *p = s.b, *q;
+    for (; p < s.b + s.n; p = wcschr(p, '\n') + 1) if (ini_val(p, key)) break;
+    q = p < s.b + s.n ? wcschr(p, '\n') + 1 : p;
+    const wchar_t *t = ini_txt[0] == 0xFEFF ? ini_txt + 1 : ini_txt;
+    swprintf(n, 200000, L"%.*ls%ls=%ls\r\n%ls", (int)(p - t), t, key, v, q);
+    ini_text(n);
+}
+
+/* no file: the next use is like the first one */
+static void ini_forget(void)
+{
+    ini[0] = dir[0] = 0;
+    free(txt); txt = NULL;
+    tlen = tcap = changed = hold = fails = blind = start = odd = 0;
+}
+static void ini_reset(void)
+{
+    for (int i = 0; i < 8; i++) { free(fs[i].d); memset(&fs[i], 0, sizeof fs[i]); }
+    fs_nocreate = fs_full = bytes_out = 0;
+    ini_forget();
+    cfg_file();
+    ini_writes = 0;
+}
 
 /* ---------- controls with a fake piece of hardware behind them ---------- */
 

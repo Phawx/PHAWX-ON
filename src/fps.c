@@ -316,7 +316,7 @@ static int track(DWORD pid)
    screen (a maximized window with a title bar does not count). A window without any frame
    may also leave black bars on two sides, or a pixel somewhere, but not the taskbar: such
    a program is only maximized. */
-static int full_screen(HWND w)
+int ph_full_screen(HWND w)
 {
     RECT r;
     MONITORINFO mi = { sizeof mi };
@@ -349,7 +349,7 @@ static void check_fg(uint64_t now)
     }
     /* the profile is a file to read: only for a new program, or after one was saved */
     if (InterlockedExchange(&profiles_new, 0) || new_pid) has_prof = cfg_has_profile(exe);
-    is_game = has_prof || full_screen(w);
+    is_game = has_prof || ph_full_screen(w);
     /* any other program only for the overlay's frame rate */
     int want = is_game || ui_visible();
     if (tracking && !want) {

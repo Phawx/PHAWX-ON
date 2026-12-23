@@ -1,6 +1,6 @@
 /* ctl.exe <command>: does to a running Phawx ON what Windows, a pad or a user would.
    power | resume | endsession | profile | toggle | quit | hk <2..5> | nav <IN_*> | hold <ms> | fg <title> | box [ok] | msg <n> <w> <l>
-   crash: a thread of it that runs into a bad address | holdec <ms>: another program holds the fan controller's mutex
+   crash: a thread of it that runs into a bad address | holdec <ms>: another program holds the fan controller's mutex | mutex <name> <ms>
    close <title> | display | grab <s> (another app that holds Ctrl+Alt+P) | mouse <x> <y> [<x2> <y2> [hold ms [<x3> <y3>]]]
    pick <title> <path>: types a path into the file dialog and presses Open
    (mouse, in the open overlay: press, move there in steps, wait, maybe move on, release) */
@@ -36,6 +36,11 @@ int main(int c, char **v)
         WaitForSingleObject(m, 5000);
         Sleep(ARG(2));
         ReleaseMutex(m);
+        return 0;
+    }
+    if (IS("mutex")) {                                                  /* mutex <name> <ms>: another copy has it */
+        CreateMutexA(NULL, TRUE, v[2]);
+        Sleep(ARG(3));
         return 0;
     }
     if (IS("box")) {                                                    /* the text of a message box; "box ok" closes it */

@@ -3,19 +3,23 @@
 /* Which program is in front: the one place that decides it, for saving a profile and
    for switching to one. It needs no PresentMon. */
 
-static void exe_of(DWORD pid, wchar_t *out, int n)
+void ph_proc_path(DWORD pid, wchar_t *out, int n)
 {
-    wchar_t p[MAX_PATH];
-    DWORD cch = MAX_PATH;
+    DWORD cch = (DWORD)n;
     out[0] = 0;
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!h) return;
-    if (QueryFullProcessImageNameW(h, 0, p, &cch)) {
-        wchar_t *s = p + lstrlenW(p);
-        while (s > p && s[-1] != L'\\') s--;
-        lstrcpynW(out, s, n);
-    }
+    if (!QueryFullProcessImageNameW(h, 0, out, &cch)) out[0] = 0;
     CloseHandle(h);
+}
+
+static void exe_of(DWORD pid, wchar_t *out, int n)
+{
+    wchar_t p[512];
+    ph_proc_path(pid, p, PH_ARRAY(p));
+    wchar_t *s = p + lstrlenW(p);
+    while (s > p && s[-1] != L'\\') s--;
+    lstrcpynW(out, s, n);
 }
 
 /* a Store app's window belongs to ApplicationFrameHost.exe, the app is inside it */

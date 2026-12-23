@@ -363,37 +363,35 @@ static DWORD WINAPI my_snsi(LPWSTR path, SE_OBJECT_TYPE t, SECURITY_INFORMATION 
     return 0;
 }
 
-static BOOL(WINAPI *r_wps)(LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR);
-static LONG ncall, nsame;
-static BOOL WINAPI my_wps(LPCWSTR a, LPCWSTR k, LPCWSTR v, LPCWSTR f)
+/* phawx.ini is a new file each time: how often ("INI write"), and "inilock 1": another program holds the old one */
+static BOOL WINAPI my_move(LPCWSTR a, LPCWSTR b, DWORD f)
 {
-    wchar_t o[512];
-    if (!r_wps) r_wps = WritePrivateProfileStringW;
-    ncall++;
-    if (k && v) {
-        GetPrivateProfileStringW(a, k, L"\x01", o, 512, f);
-        if (!lstrcmpW(o, v)) nsame++;
-    }
-    char t[96];
-    sprintf(t, "%ls / %ls", a, k ? k : L"-");
-    static DWORD last;
-    if (GetTickCount() - last > 1000)
-        hlog("INI burst starts (calls so far %ld, same value %ld) %s", ncall - 1, nsame, t);
-    last = GetTickCount();
-    BOOL b = r_wps(a, k, v, f);
-    {
-        FILE *g = fopen("C:\\hw\\ini.txt", "w");
-        if (g) {
-            fprintf(g, "calls %ld same-value %ld\n", ncall, nsame);
-            fclose(g);
-        }
-    }
-    return b;
+    unsigned long long v = 0;
+    int n = lstrlenW(b), its = n > 9 && !lstrcmpiW(b + n - 9, L"phawx.ini");
+    st_get("inilock", &v);
+    if (its && v) { hlog("INI refused"); SetLastError(ERROR_SHARING_VIOLATION); return FALSE; }
+    if (its) hlog("INI write");
+    return MoveFileExW(a, b, f);
 }
-static BOOL WINAPI my_wpsec(LPCWSTR a, LPCWSTR d, LPCWSTR f)
+/* UEFI firmware that can open its setup with "uefi 1"; a restart ends the program as Windows would */
+static DWORD WINAPI my_getfw(LPCWSTR n, LPCWSTR g, PVOID d, DWORD sz)
 {
-    hlog("INI section %ls", a);
-    return WritePrivateProfileSectionW(a, d, f);
+    unsigned long long v = 0;
+    st_get("uefi", &v);
+    if (!v || lstrcmpiW(g, L"{8BE4DF61-93CA-11D2-AA0D-00E098032B8C}")) { SetLastError(ERROR_INVALID_FUNCTION); return 0; }
+    if (!lstrcmpW(n, L"OsIndicationsSupported")) v = 0x43;
+    else if (!st_get("fw_ind", &v)) { SetLastError(ERROR_ENVVAR_NOT_FOUND); return 0; }
+    memcpy(d, &v, 8);
+    return 8;
+}
+static BOOL WINAPI my_setfw(LPCWSTR n, LPCWSTR g, PVOID d, DWORD sz) { st_set("fw_ind", *(unsigned long long *)d); return !lstrcmpW(n, L"OsIndications") && sz == 8; }
+static BOOL WINAPI my_exit(UINT f, DWORD why)
+{
+    unsigned long long no = 0;
+    st_get("noexit", &no);
+    hlog("RESTART %x %x", f, (unsigned)why);
+    if (!no) PostMessageW(FindWindowW(L"PhawxON.main", NULL), WM_ENDSESSION, 1, 0);
+    return !no;
 }
 /* "fullscreen 1": a game has the screen to itself */
 static HRESULT WINAPI my_quns(int *q)
@@ -424,10 +422,12 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID p)
                     void *rep = !strcmp((char *)n->Name, "GetSystemPowerStatus")         ? (void *)my_gsps
                                 : !strcmp((char *)n->Name, "EnumDisplaySettingsExW")     ? (void *)my_eds
                                 : !strcmp((char *)n->Name, "ChangeDisplaySettingsExW")   ? (void *)my_cds
-                                : !strcmp((char *)n->Name, "WritePrivateProfileStringW") ? (void *)my_wps
+                                : !strcmp((char *)n->Name, "MoveFileExW") ? (void *)my_move
                                 : !strcmp((char *)n->Name, "GetNamedSecurityInfoW")      ? (void *)my_gnsi
                                 : !strcmp((char *)n->Name, "SetNamedSecurityInfoW")      ? (void *)my_snsi
-                                : !strcmp((char *)n->Name, "WritePrivateProfileSectionW") ? (void *)my_wpsec
+                                : !strcmp((char *)n->Name, "GetFirmwareEnvironmentVariableW") ? (void *)my_getfw
+                                : !strcmp((char *)n->Name, "SetFirmwareEnvironmentVariableW") ? (void *)my_setfw
+                                : !strcmp((char *)n->Name, "ExitWindowsEx") ? (void *)my_exit
                                 : !strcmp((char *)n->Name, "EnumDisplayDevicesW") ? (void *)my_edd
                                 : !strcmp((char *)n->Name, "QueryDisplayConfig") ? (void *)my_qdc
                                 : !strcmp((char *)n->Name, "SHQueryUserNotificationState") ? (void *)my_quns

@@ -385,6 +385,8 @@ int  intel_modes(int op, const ph_screen *s, int w, int h, int hz);
 /* ---------- the program in front (foreground.c) ---------- */
 enum { FG_NONE, FG_SHELL, FG_APP };            /* Phawx ON or nothing; the desktop, taskbar or File Explorer; a program */
 int  ph_fg_app(DWORD *pid, wchar_t *exe, int n);   /* exe and pid of an FG_APP */
+void ph_proc_path(DWORD pid, wchar_t *out, int n); /* its file, "" = not to be had */
+int  ph_full_screen(HWND w);                       /* fps.c: it covers its screen, as a game does */
 
 /* ---------- FPS (fps.c) ---------- */
 typedef struct ph_fps {
@@ -512,6 +514,15 @@ int  cfg_get_str(const char *sec, const char *key, char *out, int n); /* 1 = fou
 int  cfg_set_str(const char *sec, const char *key, const char *v);   /* NULL deletes the key; -1 if too long (511) */
 void cfg_clear(const char *sec);                                    /* delete a whole section */
 const wchar_t *cfg_file(void);
+/* phawx.ini is kept in memory; a change goes to disk as a new file in the old one's place, before the call returns */
+enum { CFG_OK, CFG_NEW, CFG_COPY, CFG_DAMAGED, CFG_IN_USE };        /* found at start: whole; none; damaged, with a copy to go on from; or without one; not to be read */
+int  cfg_found(void);
+int  cfg_odd(void);                         /* an undervolt in it was out of range and counts as Default */
+void cfg_hold(int on);                      /* 1: several changes that belong together; 0: now write them, once */
+int  cfg_unsaved(void);                     /* how often writing has failed in a row, 0 = the file has everything */
+int  cfg_flush(void);                       /* try again; the same answer */
+const wchar_t *cfg_why(void);               /* why it failed, for the user */
+void cfg_backup(void);                      /* after a good start: the copy */
 void cfg_load_profile(const wchar_t *exe);  /* NULL = global */
 void cfg_load_row(ph_ctl *c, const wchar_t *exe);   /* one row again, after cfg_monitor or its choices changed */
 void cfg_save_profile(const wchar_t *exe);
@@ -523,7 +534,12 @@ void cfg_front_sync(int all);               /* the values in force (else only th
 int32_t ph_ask_above(int32_t start, int32_t rated);  /* mW: where a limit starts to ask, clear of the start value */
 int  cfg_ask(ph_ctl *c, int32_t v);         /* v needs a yes first */
 void cfg_ask_yes(ph_ctl *c);                /* it was given: this row never asks again */
-int  cfg_has_profile(const wchar_t *exe);
+#define PROF_LEN 128                        /* a profile's name: the program's file name, or "Game.exe (its folder)" for a second one */
+int  cfg_has_profile(const wchar_t *exe);   /* any program of that name has one */
+int  cfg_profile_of(const wchar_t *exe, const wchar_t *path, wchar_t *name);    /* the one that counts for this file; 1 = there is one */
+void cfg_profile_name(const wchar_t *exe, const wchar_t *path, wchar_t *name);  /* ... or the name for a new one */
+void cfg_profile_path(const wchar_t *name, const wchar_t *path);                /* the file it is for */
+void cfg_copy_profile(const wchar_t *from, const wchar_t *to);
 int  cfg_any(const char *sec);              /* the section has a line */
 void cfg_del_like(const char *sec, const char *head);   /* the keys that begin with this */
 void cfg_del_profile(const wchar_t *exe);  /* with its battery values */
@@ -703,8 +719,9 @@ int   ph_file_string(const wchar_t *path, const wchar_t *name, wchar_t *out, int
 int   ph_program_files(wchar_t *out, int n);            /* the real Program Files, not %ProgramFiles% */
 void  ph_fmt_version(wchar_t *out, int n, const int ver[3]);                  /* "2.0" or "2.0.1" */
 int   ph_open_url(const wchar_t *target);               /* open in the user's (unelevated) shell */
+int   ph_firmware(int go);                              /* 0 = this PC can restart into its BIOS; go: does it */
 int   ph_run_user(const wchar_t *file);                 /* start the user's program or script, with the user's rights */
-enum { PICK_PROFILE, PICK_PROGRAM };                    /* PICK_PROGRAM + n: the n-th program */
+enum { PICK_PROFILE, PICK_COPY, PICK_PROGRAM };         /* PICK_PROGRAM + n: the n-th program */
 void  ph_pick_file(int what, const wchar_t *title, const wchar_t *kinds);  /* a file dialog; WM_PH_PICKED if one was chosen */
 void *ph_alloc(size_t n);
 void  ph_free(void *p);

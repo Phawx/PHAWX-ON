@@ -6,7 +6,7 @@ APP="$WINEPREFIX/drive_c/Program Files/PhawxON"; HW="$WINEPREFIX/drive_c/hw"; IN
 ctl() { wine "$HW/ctl.exe" "$@" 2>/dev/null | tr -d '\r'; }
 apppid() { for p in $(pgrep PhawxON.exe); do tr '\0' '\n' </proc/$p/environ 2>/dev/null | grep -qx "WINEPREFIX=$WINEPREFIX" && echo $p; done; }
 kill_app() { for p in $(apppid); do kill -9 $p; done; sleep 0.5; }
-factory() { rm -f "$HW/state.txt" "$HW/log.txt" "$INI" "$APP/phawx.log"; }
+factory() { rm -f "$HW/state.txt" "$HW/log.txt" "$INI"* "$APP/phawx.log"; }
 # ini "[global]" "cpu.tdp=9000" ...
 ini() { printf '%s\r\n' "$@" >"$INI"; }
 start() { (cd "$APP" && exec setsid wine PhawxON.exe ${1-/tray} >/dev/null 2>&1) & for i in $(seq 40); do [ -n "$(apppid)" ] && break; sleep 0.25; done; sleep 2.5; }

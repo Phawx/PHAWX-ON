@@ -36,11 +36,11 @@ static void test_writes(void)
     ph_ctl_apply(tdp, 13000); ph_ctl_apply(tgt, 1); ph_ctl_apply(uis, 150);
     cfg_dc_edit(tdp, 1, 9000);
     cfg_save();
-    CHECK(ini_writes == 2);                     /* [global] and [dc] */
+    CHECK(ini_writes == 1);                     /* [global] and [dc] */
     CHECK(!wcscmp(ini_get(L"global", L"plugin.off"), L"7") && !wcscmp(ini_get(L"global", L"app.uiscale"), L"150"));
     ini_writes = 0;
-    cfg_save_all(L"g.exe");
-    CHECK(ini_writes == 2);                     /* the profile and its battery values */
+    cfg_save_profile(L"g.exe");
+    CHECK(ini_writes == 1);                     /* the profile and its battery values */
     CHECK(!wcscmp(ini_get(L"game:g.exe", L"display.refresh@PNL"), L"d"));       /* Default is said, not left open */
     ph_ctl_reset(uis);
     ini_writes = 0;
@@ -342,6 +342,291 @@ static void test_all_games(void)
           !wcscmp(ini_get(L"dc", L"auto.cpuceil"), L"<none>"));
 }
 
+/* the game's profile and the global set, plugged in or on battery: the TDP in force */
+static int in_game(const wchar_t *exe, int bat)
+{
+    fresh();
+    g_plat.on_ac = !bat;
+    cfg_load();
+    if (exe) cfg_load_profile(exe);
+    return in_force();
+}
+
+static void test_no_line(void)
+{
+    printf("a profile without a line for a setting follows the global one\n");
+    ini_reset();
+    ini_put(L"global", L"cpu.tdp", L"20000");
+    ini_put(L"dc", L"cpu.tdp", L"8000");
+    ini_put(L"game:g.exe", L"auto.target", L"1");
+    CHECK(in_game(NULL, 1) == 8 && in_game(L"g.exe", 1) == 8 && in_game(L"g.exe", 0) == 20);
+    /* and leaving the game writes nothing into it */
+    in_game(L"g.exe", 1);
+    ini_writes = 0;
+    cfg_save_all(L"g.exe");
+    CHECK(!ini_writes && !wcscmp(ini_get(L"game:g.exe", L"cpu.tdp"), L"<none>") && !wcscmp(ini_get(L"dc:game:g.exe", L"cpu.tdp"), L"<none>"));
+    CHECK(!wcscmp(ini_get(L"game:g.exe", L"display.refresh@PNL"), L"<none>"));
+    ini_put(L"global", L"cpu.tdp", L"17000");
+    CHECK(in_game(L"g.exe", 0) == 17);
+    /* a change in the game is the profile's, the battery value of now with it */
+    cfg_dc_edit(tdp, 0, 15000);
+    cfg_save_all(L"g.exe");
+    CHECK(in_ini(L"game:g.exe") == 15 && in_ini(L"dc:game:g.exe") == 8 && in_ini(L"global") == 17);
+    CHECK(in_game(L"g.exe", 1) == 8 && in_game(L"g.exe", 0) == 15 && in_game(NULL, 0) == 17);
+    /* a line alone still says "the same on battery" */
+    ini_put(L"game:h.exe", L"cpu.tdp", L"12000");
+    CHECK(in_game(L"h.exe", 1) == 12);
+    ini_put(L"game:i.exe", L"cpu.tdp", L"d");
+    CHECK(in_game(L"i.exe", 1) == 0 && in_game(L"i.exe", 0) == 0);
+    /* one for battery alone */
+    ini_put(L"dc:game:k.exe", L"cpu.tdp", L"6000");
+    CHECK(in_game(L"k.exe", 1) == 6 && in_game(L"k.exe", 0) == 17);
+    /* back to Default in the game is a word on it */
+    in_game(L"j.exe", 0);
+    ph_ctl_reset(tdp); cfg_dc_clear(tdp, 1);
+    cfg_save_all(L"j.exe");
+    CHECK(!wcscmp(ini_get(L"game:j.exe", L"cpu.tdp"), L"d") && in_game(L"j.exe", 0) == 0 && in_game(L"j.exe", 1) == 0);
+    /* Save profile writes them all */
+    in_game(NULL, 0);
+    cfg_save_profile(L"l.exe");
+    CHECK(in_ini(L"game:l.exe") == 17 && in_ini(L"dc:game:l.exe") == 8 && !wcscmp(ini_get(L"game:l.exe", L"display.refresh@PNL"), L"d"));
+}
+
+/* the plugged-in value in one game, the battery value in the other */
+static void test_two_values(void)
+{
+    printf("two games, one value of a setting each\n");
+    free(since); since = NULL; front_on = 0;        /* there are more rows than before */
+    ini_reset(); fresh();
+    ini_put(L"global", L"cpu.tdp", L"20000");
+    ini_put(L"dc", L"cpu.tdp", L"12000");
+    cfg_load(); cfg_front(NULL); cfg_front_sync(1);
+    cfg_front(L"one.exe"); cfg_dc_edit(tdp, 1, 8000); cfg_save();
+    cfg_front(L"two.exe"); cfg_dc_edit(tdp, 0, 15000);
+    save_game(L"two.exe");
+    CHECK(in_ini(L"game:two.exe") == 15);
+    cfg_load();
+    cfg_front(L"one.exe");
+    save_game(L"one.exe");
+    CHECK(in_ini(L"dc:game:one.exe") == 8 && in_ini(L"game:one.exe") == 20);
+    CHECK(in_ini(L"global") == 20 && in_ini(L"dc") == 12);
+}
+
+static void test_numbers(void)
+{
+    static ph_ctl u = { .key = "cpu.uv", .type = CT_SLIDER, .min = -200, .max = 0, .step = 5, .flags = CF_OPTIONAL };
+    printf("numbers that make no sense\n");
+    ph_register_ctl(&u);
+    static const struct { const wchar_t *v; int on, val; } t[] = { { L"-900", 0, 0 }, { L"-200", 1, -200 }, { L"-55", 1, -55 }, { L"40", 0, 0 },
+        { L"-99999999999999999999", 0, 0 }, { L"0xFFFFFFFFFFFF", 0, 0 }, { L"d", 0, 0 } };
+    for (int i = 0; i < PH_ARRAY(t); i++) {
+        ini_reset(); fresh(); u.active = 0; u.val = 0;
+        ini_put(L"global", L"cpu.uv", t[i].v);
+        ini_put(L"global", L"cpu.tdp", L"99999999999999999999");
+        cfg_load();
+        CHECK(u.active == t[i].on && u.val == t[i].val && cfg_odd() == (!t[i].on && t[i].v[0] != 'd'));
+        CHECK(tdp->active && tdp->val == tdp->max);     /* any other one is cut, as ever */
+    }
+    u.active = 0; u.flags |= CF_NOSAVE;
+}
+
+static void put_new(const wchar_t *name) { put_bytes(name, "x", 1); }
+static int prof_is(const wchar_t *exe, const wchar_t *path, const wchar_t *want)
+{
+    wchar_t n[PROF_LEN];
+    int r = cfg_profile_of(exe, path, n);
+    return r == (want[0] != 0) && !wcscmp(n, want);
+}
+
+static void test_paths(void)
+{
+    wchar_t n[PROF_LEN];
+    int k;
+    printf("two games called Game.exe\n");
+    ini_reset(); fresh();
+    put_new(L"C:\\Hades\\Game.exe"); put_new(L"D:\\Old\\Game.exe");
+    ini_put(L"game:Game.exe", L"cpu.tdp", L"9000");             /* from 1.8.0: for both */
+    CHECK(prof_is(L"Game.exe", L"C:\\Hades\\Game.exe", L"Game.exe") && prof_is(L"game.EXE", L"D:\\Old\\Game.exe", L"Game.exe") && prof_is(L"Game.exe", L"", L"Game.exe"));
+    CHECK(prof_is(L"Game", L"", L"") && prof_is(L"Game.exe2", L"", L""));
+    cfg_load(); ph_ctl_apply(tdp, 11000);
+    cfg_profile_name(L"Game.exe", L"C:\\Hades\\Game.exe", n);
+    cfg_save_profile(n); cfg_profile_path(n, L"C:\\Hades\\Game.exe");
+    CHECK(!wcscmp(n, L"Game.exe") && !wcscmp(ini_get(L"game:Game.exe", L"app.path"), L"C:\\Hades\\Game.exe"));
+    CHECK(prof_is(L"Game.exe", L"c:\\hades\\game.exe", L"Game.exe") && prof_is(L"Game.exe", L"D:\\Old\\Game.exe", L"") && cfg_has_profile(L"Game.exe"));
+    /* the other one gets its own */
+    ph_ctl_apply(tdp, 7000);
+    cfg_profile_name(L"Game.exe", L"D:\\Old\\Game.exe", n);
+    CHECK(!wcscmp(n, L"Game.exe (Old)"));
+    cfg_save_profile(n); cfg_profile_path(n, L"D:\\Old\\Game.exe");
+    CHECK(prof_is(L"Game.exe", L"D:\\Old\\Game.exe", L"Game.exe (Old)") && prof_is(L"Game.exe", L"C:\\Hades\\Game.exe", L"Game.exe"));
+    cfg_save_all(n);
+    CHECK(!wcscmp(ini_get(L"game:Game.exe (Old)", L"app.path"), L"D:\\Old\\Game.exe"));
+    put_new(L"E:\\Old\\Game.exe");
+    cfg_profile_name(L"Game.exe", L"E:\\Old\\Game.exe", n);
+    CHECK(!wcscmp(n, L"Game.exe (Old 2)"));
+    /* moved: its old file is gone, so its profile goes along */
+    DeleteFileW(L"C:\\Hades\\Game.exe");
+    CHECK(prof_is(L"Game.exe", L"F:\\Hades\\Game.exe", L"Game.exe") && prof_is(L"Game.exe", L"D:\\Old\\Game.exe", L"Game.exe (Old)"));
+    /* a copy: every line but the path */
+    ini_put(L"dc:game:Game.exe", L"cpu.tdp", L"5000");
+    ini_writes = 0;
+    cfg_copy_profile(L"Game.exe", L"new.exe");
+    CHECK(ini_writes == 1 && in_ini(L"game:new.exe") == 11 && in_ini(L"dc:game:new.exe") == 5 && !wcscmp(ini_get(L"game:new.exe", L"app.path"), L"<none>"));
+    CHECK(in_ini(L"game:Game.exe") == 11 && prof_is(L"new.exe", L"Z:\\new.exe", L"new.exe"));
+    ph_free(cfg_profiles(&k));
+    CHECK(k == 3);
+}
+
+static int left(const wchar_t *ext) { wchar_t p[300]; swprintf(p, 300, L"%ls%ls", INI, ext); return fs_find(p) != NULL; }
+
+static void test_file(void)
+{
+    printf("the settings file: comments, and what somebody else writes\n");
+    ini_reset(); fresh();
+    ini_text(L"; mine\r\n[global]\r\ncpu.tdp = 9000 \r\n; a word\r\n\r\nx.y=\"z\"\r\n[GAME:a.exe]\nauto.target=1");
+    CHECK(in_game(L"A.EXE", 0) == 9 && tgt->val == 1);
+    char v[8];
+    CHECK(cfg_get_str("Global", "X.Y", v, sizeof v) && !strcmp(v, "z"));
+    in_game(NULL, 0); ph_ctl_apply(tdp, 10000); ph_ctl_apply(tgt, 2); cfg_save();
+    CHECK(wcsstr(ini_all(), L"; Settings of Phawx ON") == ini_all() && !wcscmp(wcsstr(ini_all(), L"\n[end]"), L"\n[end]\r\n"));
+    CHECK(wcsstr(ini_all(), L"; mine\r\n[global]\r\ncpu.tdp = 10000 \r\n; a word\r\n\r\nx.y=\"z\"\r\nauto.target=2\r\n[GAME:a.exe]\nauto.target=1") != NULL);
+    ini_put(L"global", L"cpu.tdp", L"6000");        /* by hand, while Phawx ON runs */
+    CHECK(in_game(NULL, 0) == 6);
+    /* 1.8.0 was started in between, and wrote below [end]; so did a user */
+    ini_put(L"game:b.exe", L"cpu.tdp", L"5000");
+    CHECK(in_game(L"b.exe", 0) == 5);
+    cfg_set_int("global", "k", 1);
+    CHECK(!wcscmp(wcsstr(ini_all(), L"\n[end]"), L"\n[end]\r\n") && in_ini(L"game:b.exe") == 5);
+    /* one line for a key, no line breaks, nothing left of an empty section */
+    cfg_set_str("s", "a", "1\r\n[global]"); cfg_set_str("s", "a", "2"); cfg_set_str("s", "A", "3");
+    CHECK(!wcscmp(ini_get(L"s", L"a"), L"3"));
+    cfg_set_str("s", "a", NULL);
+    CHECK(!sec_find(L"s", 0) && in_ini(L"global") == 6);
+
+    printf("... held open by another program\n");
+    in_game(NULL, 0);
+    mfile *f = fs_find(INI);
+    f->held = 1; marked = 0;
+    ph_ctl_apply(tdp, 14000); cfg_save_profile(L"g.exe"); cfg_save();
+    CHECK(cfg_unsaved() == 2 && marked == 1 && wcsstr(cfg_why(), L"another program") && !sec_find(L"game:g.exe", 0));
+    CHECK(in_game(L"b.exe", 0) == 5 && in_game(L"g.exe", 0) == 14 && in_game(NULL, 0) == 14);     /* nothing is lost meanwhile */
+    f->cant = 1;
+    CHECK(in_game(L"g.exe", 0) == 14 && cfg_flush() == 3);
+    f->held = f->cant = 0;
+    CHECK(!cfg_flush() && !cfg_unsaved() && in_ini(L"game:g.exe") == 14 && in_ini(L"global") == 14 && !left(L".new"));
+    /* until the end: the next start has it all the same */
+    f = fs_find(INI); f->held = 1;
+    cfg_set_int("game:g.exe", "cpu.tdp", 16000);
+    CHECK(cfg_unsaved() && left(L".new") && in_ini(L"game:g.exe") == 14);
+    ini_forget(); f->held = 0;
+    CHECK(in_game(L"g.exe", 0) == 16 && in_ini(L"game:g.exe") == 16 && !left(L".new"));
+    /* unless the file was changed after that */
+    f = fs_find(INI); f->held = 1;
+    cfg_set_int("game:g.exe", "cpu.tdp", 17000);
+    f->held = 0; ini_forget();
+    ini_put(L"game:g.exe", L"cpu.tdp", L"4000");
+    CHECK(in_game(L"g.exe", 0) == 4 && !left(L".new"));
+
+    printf("... read-only, no new files, no room\n");
+    fs_find(INI)->ro = 1;
+    cfg_set_int("game:g.exe", "cpu.tdp", 18000);
+    CHECK(cfg_unsaved() && wcsstr(cfg_why(), L"read-only") && !left(L".new") && in_game(L"g.exe", 0) == 18);
+    fs_find(INI)->ro = 0; fs_full = 10;
+    CHECK(cfg_flush() && in_ini(L"game:g.exe") == 4 && !left(L".new"));
+    fs_full = 0; fs_nocreate = 1;
+    CHECK(cfg_flush() && in_ini(L"game:g.exe") == 4);
+    fs_nocreate = 0;
+    CHECK(!cfg_flush() && in_ini(L"game:g.exe") == 18);
+
+    printf("... not to be read at the start: it is never written over\n");
+    cfg_backup();
+    f = fs_find(INI); f->cant = 1; ini_forget();
+    CHECK(in_game(L"g.exe", 0) == 18 && cfg_found() == CFG_IN_USE);
+    cfg_set_int("game:g.exe", "cpu.tdp", 3000);
+    f->cant = 0;
+    CHECK(cfg_flush() && in_ini(L"game:g.exe") == 18);
+}
+
+/* cut at every place, filled with zeros or garbage */
+static void test_damage(void)
+{
+    static wchar_t good[8192], cut[8192];
+    printf("a damaged file\n");
+    for (int copy = 0; copy < 2; copy++) {
+        ini_reset(); fresh(); cfg_load();
+        ph_ctl_apply(tdp, 20000); cfg_dc_edit(tdp, 1, 8000); cfg_save(); cfg_save_profile(L"a.exe");
+        ph_ctl_apply(tdp, 11000); cfg_save_profile(L"b.exe");
+        wcscpy(good, ini_all());
+        int n = (int)wcslen(good), told = 0, wrong = 0, lost = 0;
+        for (int i = 0; i <= n; i++) {
+            ini_reset();
+            ini_text(good);
+            if (copy) { ini_forget(); cfg_file(); cfg_backup(); }
+            wcscpy(cut, good); cut[i] = 0;
+            ini_text(cut);
+            ini_forget();
+            int a = in_game(L"a.exe", 0), b = in_game(L"b.exe", 1);
+            told += cfg_found() >= CFG_COPY;
+            wrong += (a != 20 && a) || (b != 8 && b != 11 && b != 20 && b);
+            lost += a != 20 || b != 8;
+        }
+        printf("  %s: of %d cuts %d were noticed, %d lost something, %d gave a value nobody chose\n", copy ? "with a copy" : "without", n, told, lost, wrong);
+        /* whole but for the last line break; an empty one without a copy is a new one */
+        CHECK(!wrong && told >= n - 2 - !copy && (copy ? !lost : lost));
+    }
+    for (int k = 0; k < 3; k++) {
+        ini_reset(); fresh(); cfg_load(); ph_ctl_apply(tdp, 20000); cfg_save();
+        ini_forget(); cfg_file(); cfg_backup();
+        mfile *f = fs_find(INI);
+        if (k == 0) memset(f->d, 0, f->n);
+        else if (k == 1) for (DWORD i = 0; i < f->n; i++) f->d[i] = (char)(i * 7919 >> 3 ^ i);
+        else f->n = 0;
+        f->t++;
+        ini_forget();
+        CHECK(in_game(NULL, 0) == 20 && cfg_found() == CFG_COPY && in_ini(L"global") == 20 && left(L".damaged"));
+    }
+    /* deleted by the user: a new start, whatever lies beside it */
+    DeleteFileW(INI); ini_forget();
+    CHECK(in_game(NULL, 0) == 0 && cfg_found() == CFG_NEW);
+    cfg_backup();
+    CHECK(left(L".bak"));
+    /* the copy is written when something changed only */
+    ini_reset(); ini_put(L"global", L"cpu.tdp", L"9000"); ini_forget(); cfg_file();
+    cfg_backup();
+    int out = bytes_out;
+    ini_forget(); cfg_file(); cfg_backup();
+    CHECK(out && bytes_out == out);
+    /* the folder cannot be written: the user's own */
+    ini_reset();
+    DeleteFileW(INI); ini_forget(); fs_nocreate = 1;
+    cfg_set_int("global", "k", 1);
+    CHECK(cfg_unsaved() && cfg_get_int("global", "k", 0) == 1 && wcsstr(cfg_file(), L"AppData"));
+    ini_reset();
+}
+
+/* what is in memory is what a plain model says, after any mix of changes, by us and by hand */
+static void test_random(void)
+{
+    static const char *const sec[] = { "global", "dc", "game:x.exe", "dc:game:x.exe" }, *const key[] = { "a", "bb", "cpu.tdp", "z.z" };
+    int m[4][4] = { { 0 } }, bad = 0;
+    unsigned x = 12345;
+    printf("random changes\n");
+    ini_reset();
+    for (int i = 0; i < 20000; i++) {
+        x = x * 1103515245 + 12345;
+        int s = x >> 16 & 3, k = x >> 18 & 3, op = x >> 20 & 7, v = 1 + (x >> 23 & 255);
+        mfile *f = fs_find(INI);
+        if (op < 4) { cfg_set_int(sec[s], key[k], v); m[s][k] = v; }
+        else if (op == 4) { cfg_set_str(sec[s], key[k], NULL); m[s][k] = 0; }
+        else if (op == 5) { cfg_clear(sec[s]); memset(m[s], 0, sizeof m[s]); }
+        else if (op == 6 && f) f->held = v & 1;
+        else if (op == 7 && v < 40) { f->held = 0; if (v < 20) cfg_flush(); ini_forget(); }
+        for (int a = 0; a < 16; a++) bad += cfg_get_int(sec[a / 4], key[a % 4], 0) != m[a / 4][a % 4];
+    }
+    CHECK(!bad);
+    ini_reset();
+}
+
 int main(void)
 {
     ph_register_ctls(t_ctls, PH_ARRAY(t_ctls));
@@ -355,6 +640,13 @@ int main(void)
     test_notes();
     test_one_set();
     test_all_games();
+    test_no_line();
+    test_two_values();
+    test_numbers();
+    test_paths();
+    test_file();
+    test_damage();
+    test_random();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

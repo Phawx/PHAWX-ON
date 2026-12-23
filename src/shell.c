@@ -331,3 +331,36 @@ static int task_do(int what)
 
 int task_state(void) { return task_do(T_READ); }
 int task_set(int on) { return task_do(on ? T_WRITE : T_DELETE); }
+
+/* ---------- restart into the BIOS ----------
+   UEFI firmware says in OsIndicationsSupported that it can open its setup at the next start,
+   and OsIndications asks it to: bit 0 in both (UEFI specification, 8.5.4). The firmware clears
+   the request itself. */
+
+static int privilege(const wchar_t *name)
+{
+    HANDLE t;
+    TOKEN_PRIVILEGES p = { 1, { { { 0, 0 }, SE_PRIVILEGE_ENABLED } } };
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &t)) return 0;
+    int ok = LookupPrivilegeValueW(NULL, name, &p.Privileges[0].Luid) && AdjustTokenPrivileges(t, FALSE, &p, 0, NULL, NULL) &&
+             GetLastError() == ERROR_SUCCESS;
+    CloseHandle(t);
+    return ok;
+}
+
+int ph_firmware(int go)
+{
+    static const wchar_t uefi[] = L"{8BE4DF61-93CA-11D2-AA0D-00E098032B8C}", name[] = L"OsIndications";
+    uint64_t can = 0, on = 0;
+    if (!privilege(SE_SYSTEM_ENVIRONMENT_NAME) ||
+        GetFirmwareEnvironmentVariableW(L"OsIndicationsSupported", uefi, &can, sizeof can) != sizeof can || !(can & 1)) return -1;
+    if (!go) return 0;
+    if (GetFirmwareEnvironmentVariableW(name, uefi, &on, sizeof on) != sizeof on) on = 0;
+    on |= 1;
+    if (!SetFirmwareEnvironmentVariableW(name, uefi, &on, sizeof on)) return -1;
+    if (privilege(SE_SHUTDOWN_NAME) &&
+        ExitWindowsEx(EWX_REBOOT, SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_MINOR_OTHER | SHTDN_REASON_FLAG_PLANNED)) return 0;
+    on &= ~1ull;
+    SetFirmwareEnvironmentVariableW(name, uefi, &on, sizeof on);
+    return -1;
+}
