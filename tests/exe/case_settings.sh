@@ -18,6 +18,7 @@ front browser; is "outside the game" "$(pl1)" 13; front jp; is "in it" "$(pl1)" 
 { printf '\xfe\xff'; printf '[global]\r\napp.migrated=1\r\ncpu.tdp=14000\r\n' | iconv -t UTF-16BE; } >"$INI"; start; is "a UTF-16 big-endian file" "$(pl1) $(head -c2 "$INI" | od -An -tx1 | tr -d ' ')" "14 fffe"; quit; factory
 echo "said once"
 P="$WINEPREFIX/drive_c/Program Files/Intel/PresentMon/PresentMonAPI2.dll"; mv "$P" "$P.off"; set_hw fullscreen 1
-(wine "$HW/ctl.exe" grab 12 >/dev/null 2>&1 &); sleep 1; start; ctl msg 2 1 0; sleep 1; shot pad; is "a sound over a full-screen game" "$(logged BEEP)" 1
+(wine "$HW/ctl.exe" grab 12 >/dev/null 2>&1 &); sleep 1; start; ctl msg 2 1 0; sleep 1; ctl msg 2 1 0; sleep 1; is "a sound each time over a game that owns the screen" "$(logged BEEP)" 2
+is "and no menu" "$(cfg global app.padhint)" ""; set_hw fullscreen 2; sleep 1.6; shot why; ctl msg 2 1 0; sleep 1; shot pad; is "over the others it opens" "$(logged BEEP)" 2
 is "the hint about the controller" "$(cfg global app.padhint)" 1; ctl nav 4; sleep 0.7; shot nopm; sleep 2; is "AutoTDP needs PresentMon" "$(cfg global auto.on)" ""
 ctl nav 6; sleep 0.5; shot taken; quit
