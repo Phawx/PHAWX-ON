@@ -674,7 +674,7 @@ static int intel_init(void)
     find_second();
     tcc_init();
     sample_why();
-    if (why < 0) ctls[C_WHY].flags |= CF_HIDDEN;
+    if (slow_why < 0) ctls[C_WHY].flags |= CF_HIDDEN;
     if (!have_temp) ctls[C_TEMP].flags |= CF_HIDDEN;
     if (drv_rdmsr(MSR_PKG_ENERGY, &t)) ctls[C_PWR].flags |= CF_HIDDEN;
     else ph_set_power_reader(PWR_PKG, read_power);
