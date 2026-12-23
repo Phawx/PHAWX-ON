@@ -1116,18 +1116,16 @@ int testclk_cfg_loaded(void)
     old_test = 0;
     if (rec.ver == 2 && !rec.card && rec.c[1]) {
         /* 1.8.0 took the clock where the TDP ended an iGPU for the end of the chip. It is not used (testclk_ceil_ok), so
-           it is not shown either, unless the user has set another one since. The rest of that test was right */
+           it is not shown either. Another one that the user has set since stays, and so does the rest of that test */
         ph_ctl *c = ph_ctl_find("auto.gpuceil");
-        if (c && c->active && c->val == rec.c[1]) {
-            ph_log("test clocks: auto.gpuceil from 1.8.0 dropped");
-            cfg_set_str("global", "auto.gpuceil", NULL);
-            ph_ctl_reset(c);
-            gone = 1;
-        }
+        if (!c || !c->active || c->val != rec.c[1]) return 0;
+        ph_log("test clocks: auto.gpuceil from 1.8.0 dropped");
+        cfg_set_str("global", "auto.gpuceil", NULL);
+        ph_ctl_reset(c);
         rec.c[1] = 0;
         rec_put();
         rows_show();
-        return gone;
+        return 1;
     }
     if (rec.ver || !cfg_get_str("global", "tc.result", t, sizeof t)) return 0;
     if (!strcmp(t, "1")) { old_test = 1; return 0; }
