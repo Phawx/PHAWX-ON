@@ -393,7 +393,12 @@ static BOOL WINAPI my_exit(UINT f, DWORD why)
     if (!no) PostMessageW(FindWindowW(L"PhawxON.main", NULL), WM_ENDSESSION, 1, 0);
     return !no;
 }
-/* "fullscreen 1": a game has the screen to itself */
+/* "fullscreen 1": a game has the screen to itself; 2: it says so, but Windows still draws it, as with most games now */
+static BOOLEAN WINAPI my_owns(void) { unsigned long long v = 0; st_get("fullscreen", &v); return v == 1; }
+static FARPROC WINAPI my_gpa(HMODULE m, const char *n)
+{
+    return (ULONG_PTR)n > 0xFFFF && !strcmp(n, "D3DKMTCheckExclusiveOwnership") ? (FARPROC)my_owns : GetProcAddress(m, n);
+}
 static HRESULT WINAPI my_quns(int *q)
 {
     unsigned long long v = 0;
@@ -432,6 +437,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID p)
                                 : !strcmp((char *)n->Name, "QueryDisplayConfig") ? (void *)my_qdc
                                 : !strcmp((char *)n->Name, "SHQueryUserNotificationState") ? (void *)my_quns
                                 : !strcmp((char *)n->Name, "MessageBeep") ? (void *)my_beep
+                                : !strcmp((char *)n->Name, "GetProcAddress") ? (void *)my_gpa
                                                                                          : NULL;
                     if (rep) {
                         DWORD old;

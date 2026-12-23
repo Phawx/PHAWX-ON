@@ -4,7 +4,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <shellapi.h>
+static int d3d_full, owns, beeps;       /* what Windows says of the program in front */
+static HRESULT quns(QUERY_USER_NOTIFICATION_STATE *q) { *q = d3d_full ? QUNS_RUNNING_D3D_FULL_SCREEN : QUNS_ACCEPTS_NOTIFICATIONS; return S_OK; }
+static BOOLEAN WINAPI owner(void) { return (BOOLEAN)owns; }
+#define SHQueryUserNotificationState quns
+#define MessageBeep(k) (beeps++)
 #include "../src/ui.c"
+#include "../src/guide.c"
+#undef H
 #undef PIN_HIT
 #include "../src/registry.c"
 #undef MAX_CLK
@@ -44,13 +54,17 @@ void display_follow_back(void) { backs++; }
 const wchar_t *app_profile(void) { return profile; }
 void app_tray_update(void) {}
 int ph_advanced(void) { return 0; }
+static int drv = 1;
+int drv_ok(void) { return drv; }
+int drv_came_back(void) { return 0; }
+static int logged;
 void plugins_page_opened(void) {}
 void wp_commit(void) {}
 void wp_sources(ph_ctl *c) { if (c->set) c->set(c, c->val); }
 void cfg_mark_dirty(void) {}
 int fan_point_temp(int i) { return 30 + 10 * i; }
 void fan_curve_point(ph_fan *f, int i, int p, int s) { (void)s; f->pt[i] = (uint8_t)p; }
-void ph_log(const char *f, ...) { (void)f; }
+void ph_log(const char *f, ...) { (void)f; logged++; }
 void *ph_alloc(size_t n) { return calloc(1, n); }
 void ph_free(void *p) { free(p); }
 uint64_t ph_ms(void) { return GetTickCount64(); }
@@ -139,6 +153,66 @@ static int widest(HDC dc, HFONT f, const char *path, const char *call, int max)
     }
     return n;
 }
+
+static const char *slurp(const char *path)
+{
+    static char src[300000];
+    FILE *h = fopen(path, "rb");
+    if (!h) return "";
+    src[fread(src, 1, sizeof src - 1, h)] = 0;
+    fclose(h);
+    return src;
+}
+
+/* every row that a file puts on the Quick or the CPU page has its line in the footer */
+static int rows_helped(const char *path)
+{
+    int n = 0;
+    char key[40];
+    wchar_t b[128];
+    const char *k = NULL;
+    for (const char *p = slurp(path); *p; p++) {
+        if (!strncmp(p, ".key = \"", 8) || ((!strncmp(p, "SL(\"", 4) || !strncmp(p, "CH(\"", 4) || !strncmp(p, "CO(\"", 4)) && p[-1] == ' ')) {
+            k = strchr(p, '"') + 1;
+            if (*p != 'C' || p[1] != 'O') continue;             /* the core counts: always Quick */
+        } else if (strncmp(p, "PG_", 3)) continue;
+        else if (strncmp(p, "PG_QUICK", 8) && strncmp(p, "PG_CPU", 6)) { k = NULL; continue; }
+        if (!k) continue;
+        lstrcpynA(key, k, (int)(strchr(k, '"') - k) + 1);
+        k = NULL;
+        ph_ctl c = { .key = key };
+        n++;
+        if (!ph_help(&c, b, 128)) { printf("  %s: no line for %s\n", path, key); return -1; }
+    }
+    return n;
+}
+
+/* the longest question of a file, in the panel of a 1280x800 screen at 200 % */
+static int questions_fit(HDC m, const char *path, const char *call)
+{
+    static wchar_t s[2000];
+    int n = 0;
+    for (const char *p = slurp(path); (p = strstr(p, call)); n++) {
+        int k = 0;
+        p += strlen(call);
+        for (p--; *p == '"' || *p == 'L' || *p == ' ' || *p == '\n'; ) {
+            if (*p != '"') { p++; continue; }
+            for (p++; *p != '"'; p++) if (*p != '\\') s[k++] = (unsigned char)*p;
+            p++;
+        }
+        s[k] = 0;
+        if (k > 639 || conf_need(m, f_small, s, UI_W - 72) > 352 - 16) { printf("  %s: too long (%d): \"%ls\"\n", path, k, s); return -1; }
+    }
+    return n;
+}
+
+static int32_t flips;
+static int set_flip(ph_ctl *c, int32_t v) { (void)c; (void)v; flips++; return 0; }
+static ph_ctl sw[3] = {
+    { .key = "s.a", .label = L"A", .type = CT_TOGGLE, .page = PG_SYSTEM, .set = set_flip },
+    { .key = "s.b", .label = L"B", .type = CT_TOGGLE, .page = PG_SYSTEM, .set = set_flip },
+    { .key = "s.adv", .label = L"C", .type = CT_SLIDER, .page = PG_SYSTEM, .max = 9, .flags = CF_ADVANCED, .set = set_flip },
+}, tab[40];
 
 int main(void)
 {
@@ -237,7 +311,7 @@ int main(void)
     update_live(); TEXT_IS(live, L"118 FPS (1% 104) \x00B7 CPU \x2264" L"3.8 GHz");
     fr.fps = 0; as.cpu_mhz = 0; as.target = 60; update_live(); TEXT_IS(live, L"AutoTDP waiting for a game");
     on = 0;
-    CHECK(widest(dc, f_body, "src/main.c", "ui_toast(", pw - S(24) - S(28)) > 5);
+    CHECK(widest(dc, f_body, "src/main.c", "ui_toast(", 2 * (pw - S(24) - S(28)) * 85 / 100) > 5);        /* two lines */
     /* beside "Default (Auto)" and its arrows */
     CHECK(widest(dc, f_small, "src/sys/devices.c", "lstrcpynW(b, ", pw - 2 * S(PAD) - S(IND) - S(8) - text_w(dc, f_body, L"\x2039 Default (Auto)\x2039 ")) > 0);
 
@@ -292,7 +366,101 @@ int main(void)
     CHECK(locked(&t[7])); value_text(row(&t[7]), b, 128); TEXT_IS(b, L"AutoTDP \x00B7 1 s");
     rate = 0; ph_apply_all(0); CHECK(rate == 0);
     t[7].lent = 0; ph_apply_all(0); CHECK(rate == 2);
-    CHECK(widest(dc, f_body, "src/hotkeys.c", "ui_toast(", pw - S(24) - S(28)) > 5);
+    CHECK(widest(dc, f_body, "src/hotkeys.c", "ui_toast(", 2 * (pw - S(24) - S(28)) * 85 / 100) > 5);
+
+    printf("each row says which way saves power, on one line\n");
+    static const char *const src[] = { "src/autotdp.c", "src/testclk.c", "src/undervolt.c", "src/hotkeys.c", "src/sys/display.c", "src/sys/winpower.c",
+                                       "src/cpu/intel.c", "src/cpu/intel_tune.c", "src/cpu/amd.c" };
+    int helped = 0;
+    for (int i = 0; i < PH_ARRAY(src); i++) { int k = rows_helped(src[i]); CHECK(k > 0); helped += k; }
+    CHECK(helped > 60);
+    static const struct { const char *key; int is; } hk[] = { { "tdp.p2", 1 }, { "cpu.co7", 1 }, { "nvidia.maxclk", 1 }, { "auto.cpuceil", 1 }, { "auto.x", 0 }, { "x.maxclk2", 0 } };
+    for (int i = 0; i < PH_ARRAY(hk); i++) { ph_ctl c = { .key = hk[i].key }; CHECK(!!ph_help(&c, b, 128) == hk[i].is); }
+    for (const char *p = help; *p; p += strlen(p) + 1) {
+        p += strlen(p) + 1;
+        MultiByteToWideChar(CP_UTF8, 0, p, -1, b, 128);
+        if (text_w(dc, f_small, b) * 108 / 100 > pw - S(2 * PAD)) { printf("  \"%ls\"\n", b); CHECK(!"one line"); }
+    }
+
+    printf("the row that is selected can be told, and read\n");
+#define RATIO(x, y) ((lum(x) + 0.05) / (lum(y) + 0.05))
+    CHECK(RATIO(C_ACC, C_BG) >= 3 && RATIO(C_ACC, C_SEL) >= 3 && RATIO(C_DIM, C_SEL) >= 4.5 && RATIO(C_DANGER, C_SEL) >= 4.5);
+    CHECK(RATIO(C_FAINT, C_BG) >= 3 && RATIO(C_ACC2, C_BG) >= 3 && RATIO(C_DANGER, C_HDR) >= 4.5);
+
+    printf("no question is cut on the smallest screen\n");
+    CHECK(questions_fit(dc, "src/testclk.c", ".desc = L\"") >= 3);
+    CHECK(questions_fit(dc, "src/main.c", ".desc = L\"") >= 2);
+    CHECK(questions_fit(dc, "src/cpu/amd.c", ".desc = L\"") >= 1);
+    CHECK(questions_fit(dc, "src/gpu/amd.c", ".desc = L\"") >= 1);
+    CHECK(questions_fit(dc, "src/sys/tweaks.c", "restart\",\n      L\"") >= 2);
+
+    printf("a press never acts on a row that is not on the screen\n");
+    for (int i = 0; i < 40; i++) tab[i] = (ph_ctl){ .label = L"Info", .type = CT_INFO, .page = PG_SYSTEM, .order = 100, .flags = CF_TABLE };
+    ph_register_ctls(sw, 3); ph_register_ctls(tab, 40);
+    ph_h = 400; page = PG_SYSTEM; sel = -1; scroll = 0; rebuild();
+    CHECK(nrows == 42 && sel == 0);
+    uint64_t seen = 0;
+    for (int i = 0; i < 12; i++) { ui_nav(IN_DOWN); for (int k = 0; k < nrows; k++) if (in_view(k)) seen |= 1ull << k; }
+    CHECK(seen == (1ull << 42) - 1);                                    /* every line of the table came by */
+    CHECK(sel == 1 && !in_view(1) && scroll == content_h - view_h());
+    int end = scroll;
+    ui_hold(HOLD_PAD, 1); CHECK(!hold_src && in_view(1) && !flips); scroll = end;
+    ui_nav(IN_LEFT); CHECK(!flips && in_view(1)); scroll = end;
+    ui_nav(IN_OK); CHECK(!flips && in_view(1)); ui_nav(IN_OK); CHECK(flips == 1 && sw[1].val == 1);
+    scroll = end; for (int i = 0; i < 12 && sel; i++) ui_nav(IN_UP);
+    CHECK(sel == 0 && !scroll);
+    scroll = S(20); ui_nav(IN_DOWN); CHECK(sel == 1);                   /* the list was moved by a finger: on from what is there */
+
+    printf("an advanced row that was set stays in view\n");
+    CHECK(row(&sw[2]) < 0); sw[2].active = 1; sw[2].val = 5; rebuild(); CHECK((sel = row(&sw[2])) >= 0);
+    reset_sel(); CHECK(row(&sw[2]) < 0 && sel >= 0 && !sw[2].active);
+    ph_h = 1080;
+
+    printf("eight tabs\n");
+    static const wchar_t *const nm[8] = { L"Quick", L"CPU", L"GPU", L"Display", L"System", L"Sleep", L"Plugins", L"Settings" };
+    int w[8], l[8], rr[8];
+    for (int i = 0; i < 8; i++) w[i] = text_w(dc, f_tab, nm[i]) * 108 / 100;
+    for (int room = UI_W; room >= 200; room -= 60)
+        for (int at = 0; at < 8; at++) {
+            tab_fit(w, 8, at, room, S(7), l, rr);
+            CHECK(l[at] >= 0 && rr[at] <= room && rr[at] - l[at] >= w[at]);
+            for (int i = 1; i < 8; i++) CHECK(l[i] == rr[i - 1]);
+            CHECK(l[0] <= 0 && rr[7] >= room);
+        }
+
+    printf("where the menu opens\n");
+    page = PG_QUICK; sel = -1; vis = 0; for_on = 1; for_row.val = 0;
+    if (!ph_ctl_find("app.start")) { for_row.order = -1; ph_register_ctl(&guide_row); ph_register_ctl(&for_row); }
+    t[0].key = "auto.on"; ui_show(1);
+    CHECK(rows[0] == &guide_row && rows[1] == &for_row && sel == 2);    /* a press there turns AutoTDP on, and does not change to battery */
+
+    printf("Get started\n");
+    drv = 0; f_next(&guide_row, b, 128); TEXT_IS(b, L"Next: get PawnIO, for the TDP");
+    drv = 1; pm = 0; f_next(&guide_row, b, 128); TEXT_IS(b, L"Next: get PresentMon, for the FPS"); f_left(&guide_row, 0, b, 128);
+    pm = 2; t[0].active = 0; f_next(&guide_row, b, 128); TEXT_IS(b, L"Next: turn on AutoTDP");
+    t[0].active = 1; f_next(&guide_row, b, 128); TEXT_IS(b, L"Next: pick a target, like 40 FPS");
+    t[1].key = "auto.fps"; t[1].active = 1; ph_ctl fix = { .key = "gpu.igpufix", .label = L"iGPU clock control", .type = CT_TOGGLE, .page = PG_GPU, .set = set_flip };
+    ph_register_ctl(&fix); rebuild(); f_next(&guide_row, b, 128); TEXT_IS(b, L"Next: let AutoTDP slow the GPU");
+    sel = 0; ui_nav(IN_OK); CHECK(page == PG_GPU && cur() == &fix);     /* A goes there */
+    fix.active = 1; page = PG_QUICK; rebuild(); CHECK(row(&guide_row) < 0);     /* nothing left: gone */
+    fix.active = 0; rebuild();  CHECK((sel = row(&guide_row)) == 0 && resettable(&guide_row));
+    reset_sel(); CHECK(row(&guide_row) < 0 && cfg_get_int("global", "app.started", 0) == 1);
+
+    printf("a refusal says who, and is in the log\n");
+    static ph_ctl no = { .key = "cpu.tdp", .label = L"TDP (PL1)", .type = CT_SLIDER, .max = 30 };
+    logged = 0; ui_refused(&no); CHECK(logged); TEXT_IS(toast_msg, L"TDP (PL1) not changed. The firmware refused it: locked in the BIOS?");
+    drv = 0; ui_refused(&no); TEXT_IS(toast_msg, L"TDP (PL1) not changed. PawnIO is not running: see Plugins"); drv = 1;
+    no.key = "nvidia.maxclk"; ph_why_not(&no, b, 128); TEXT_IS(b, L"The graphics driver refused it");
+    no.key = "cpu.cores_p"; ph_why_not(&no, b, 128); TEXT_IS(b, L"Windows refused it");
+    no.failed = no.active = 1; rows[0] = &no; sel = 0; CHECK(foot_help(b, 128) == C_DANGER);
+
+    printf("over a game that owns the screen the menu stays shut\n");
+    owns_screen = owner; vis = 0; d3d_full = owns = 1; beeps = 0;
+    ui_toggle(); ui_toggle(); CHECK(!vis && beeps == 2);                /* each time */
+    t[8].flags |= CF_CONFIRM; beeps = 0; CHECK(ui_change(&t[8], 1) == -1 && !vis && !conf && beeps == 1); t[8].flags &= (uint16_t)~CF_CONFIRM;
+    toast_msg[0] = 0; wndproc(hw, WM_TIMER, TM_MISSED, 0); CHECK(!toast_msg[0]);
+    d3d_full = 0; wndproc(hw, WM_TIMER, TM_MISSED, 0); CHECK(toast_msg[0]);         /* the words, once they can be read */
+    d3d_full = 1; owns = 0; beeps = 0; ui_toggle(); CHECK(vis && !beeps);          /* full screen, but Windows draws it: opens */
     DeleteDC(dc);
     DeleteFileW(ini);
     printf("%d checks, %d failed\n", checks, fails);

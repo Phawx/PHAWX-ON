@@ -195,7 +195,7 @@ struct phx_control {
 
 /* ---------- clock domains ----------
  * A CPU or GPU clock AutoTDP can drive. For the CPU, AutoTDP uses the domain with
- * the highest prio; the user picks the GPU domain under Quick > GPU clock control
+ * the highest prio; the user picks the GPU domain under Quick > GPU to control
  * (listed only when there are two or more), and the highest prio is the default.
  * Limits: 4 clock domains per plugin, 8 CPU and 8 GPU domains in all.
  */
@@ -205,7 +205,7 @@ struct phx_control {
 struct phx_clock {
     uint32_t size;                    /* sizeof(phx_clock), at least PHX_CLOCK_SIZE_V1 */
     uint32_t kind;                    /* PHX_CLOCK_CPU / PHX_CLOCK_GPU */
-    const wchar_t *name;              /* shown in GPU clock control and the log; NULL = your plugin's name */
+    const wchar_t *name;              /* shown in GPU to control and the log; NULL = your plugin's name */
     int32_t  min_mhz, max_mhz, step_mhz; /* 0 <= min < max <= 20000; step 0 = 50 */
     int32_t  prio;                    /* clamped to 0..100; built-in domains use 10..30 */
     int (PHX_CALL *set_max)(phx_clock *d, int mhz);   /* cap the clock; required */

@@ -67,7 +67,7 @@ static int preset_use(int i)
         if (!value(i)->active) { ui_toast(L"Set the TDP this high in the menu first"); return -1; }
         cfg_ask_yes(t);
     }
-    if (edit(t, v)) { ui_toast(L"Could not apply the TDP"); return -1; }
+    if (edit(t, v)) { ui_refused(t); return -1; }
     return 0;
 }
 
@@ -83,7 +83,7 @@ static void presets_register(void)
     if (!t) return;
     for (int i = 0; i < NP; i++) {
         pre_ch[i] = pre_txt[i];
-        *value(i) = (ph_ctl){ .key = key[i], .label = nm[i], .type = CT_SLIDER, .page = PG_CPU, .order = (int16_t)(106 + i),
+        *value(i) = (ph_ctl){ .key = key[i], .label = nm[i], .type = CT_SLIDER, .page = PG_CPU, .order = 109,
                               .min = t->min, .max = t->max, .step = 1000, .unit = L"W", .fmt = fmt_watts_mw, .set = value_set };
         value(i)->ask = t->ask;
         value(i)->def = value(i)->val = PH_CLAMP(t->ask > 0 && def[i] > t->ask ? t->ask : def[i], t->min, t->max);
@@ -93,7 +93,7 @@ static void presets_register(void)
     /* shows which preset the TDP is now, and is never in force itself (ph_ctl.acts) */
     pre[0] = (ph_ctl){ .key = "tdp.preset", .label = L"TDP preset", .type = CT_CHOICE, .page = PG_QUICK, .order = 22, .flags = CF_NOSAVE,
                        .def = NP, .val = NP, .acts = 1, .choices = pre_ch, .get = preset_get, .set = preset_set };
-    pre[1] = (ph_ctl){ .label = L"TDP presets", .type = CT_HEADER, .page = PG_CPU, .order = 105 };
+    pre[1] = (ph_ctl){ .label = L"TDP presets", .type = CT_HEADER, .page = PG_CPU, .order = 109 };     /* after every power limit */
     ph_register_ctls(pre, PH_ARRAY(pre));
 }
 
@@ -141,7 +141,7 @@ static int next_of(const char *key, const wchar_t *none)
     if (c->type == CT_TOGGLE) n = 2;
     else while (c->choices && c->choices[n]) n++;
     if (n < 2) { ui_toast(none); return -1; }
-    if (edit(c, (now_of(c) + 1) % n)) { ui_toast(L"Could not apply it"); return -1; }
+    if (edit(c, (now_of(c) + 1) % n)) { ui_refused(c); return -1; }
     toast_row(c);
     return 0;
 }
@@ -194,6 +194,15 @@ static int last_choice(const ph_ctl *c)
     return n;
 }
 
+/* what a choice of the target row stands for: a number of its own, -1 = Custom, 0 = from the refresh rate */
+static int target_of(const ph_ctl *t, int32_t i)
+{
+    int v = 0;
+    if (i < 0 || i > last_choice(t)) return 0;
+    for (const wchar_t *s = t->choices[i]; *s >= L'0' && *s <= L'9'; s++) v = v * 10 + (*s - L'0');
+    return v ? v : i == last_choice(t) ? -1 : 0;
+}
+
 /* 30, 40, 60, then the refresh rate */
 static int do_target(void)
 {
@@ -201,9 +210,10 @@ static int do_target(void)
     ph_ctl *t = ph_ctl_find("auto.target"), *f = ph_ctl_find("auto.fps");
     wchar_t m[64];
     if (!t || !f) return -1;
-    int i = 0, last = last_choice(t);                       /* the last target is "Custom" */
-    if (val_of(t) == last) {
-        while (i < PH_ARRAY(fps) && fps[i] <= val_of(f)) i++;
+    int i = 0, now = target_of(t, val_of(t));
+    if (now < 0) now = val_of(f);
+    if (now) {
+        while (i < PH_ARRAY(fps) && fps[i] <= now) i++;
         if (i == PH_ARRAY(fps)) {
             edit(t, 0);
             ph_swprintf(m, PH_ARRAY(m), L"AutoTDP target: refresh rate%s", when());
@@ -211,8 +221,10 @@ static int do_target(void)
             return 0;
         }
     }
-    edit(t, last);
-    edit(f, fps[i]);
+    int32_t k = 0;
+    while (k < last_choice(t) && target_of(t, k) != fps[i]) k++;
+    edit(t, k);
+    if (target_of(t, k) < 0) edit(f, fps[i]);
     ph_swprintf(m, PH_ARRAY(m), L"AutoTDP target: %d FPS%s", fps[i], when());
     ui_toast(m);
     return 0;
@@ -339,17 +351,33 @@ static uint8_t taken[NA];
 static int steps_on = 1;
 static int waiting = -1;                                    /* the row that waits for keys */
 static uint64_t wait_end;
-static int told;
+static int told, warned, let_go;                            /* the key that was warned of, and that it was released since */
 
 /* a key without Ctrl, Alt or Win would be gone for every other program, except the ones that
    no program expects: handhelds put them on their back buttons */
 static int alone_ok(int vk) { return vk >= VK_F13 && vk <= VK_F24; }
 
+/* The device's own keys, which many handhelds and tablets have and little else: allowed alone too, after a
+   warning, since such a key then does nothing else. The names are Windows' where it has one. */
+static const struct { uint8_t vk; const wchar_t *name; } own_key[] = {
+    { VK_VOLUME_MUTE, L"Mute" }, { VK_VOLUME_DOWN, L"Volume down" }, { VK_VOLUME_UP, L"Volume up" },
+    { VK_MEDIA_NEXT_TRACK, L"Next track" }, { VK_MEDIA_PREV_TRACK, L"Previous track" }, { VK_MEDIA_STOP, L"Stop key" },
+    { VK_MEDIA_PLAY_PAUSE, L"Play/pause" }, { VK_LAUNCH_MAIL, L"Mail key" }, { VK_LAUNCH_MEDIA_SELECT, L"Media key" },
+    { VK_LAUNCH_APP1, L"App key 1" }, { VK_LAUNCH_APP2, L"App key 2" }, { VK_BROWSER_HOME, L"Browser key" },
+    { VK_BROWSER_SEARCH, L"Search key" }, { VK_BROWSER_FAVORITES, L"Favorites key" },
+    { VK_INSERT, NULL }, { VK_PAUSE, L"Pause" }, { VK_SCROLL, NULL },
+};
+static int own_of(int vk)
+{
+    for (int i = 0; i < PH_ARRAY(own_key); i++) if (own_key[i].vk == vk) return i;
+    return -1;
+}
+
 static int valid(int k)
 {
     int vk = k & 0xFF, mod = k >> 8;
     if (vk < 8 || (mod & ~(MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN))) return 0;
-    return alone_ok(vk) || (mod & (MOD_ALT | MOD_CONTROL | MOD_WIN));
+    return alone_ok(vk) || own_of(vk) >= 0 || (mod & (MOD_ALT | MOD_CONTROL | MOD_WIN));
 }
 
 static int off(int i) { return !steps_on && acts[i].id >= 2 && acts[i].id <= 5; }
@@ -383,7 +411,9 @@ static void key_name(int k, wchar_t *b, int n)
     int vk = k & 0xFF, mod = k >> 8;
     wchar_t v[32] = L"";
     if (!k) { lstrcpynW(b, L"None", n); return; }
-    if (vk >= VK_F1 && vk <= VK_F24) ph_swprintf(v, PH_ARRAY(v), L"F%d", vk - VK_F1 + 1);
+    int own = own_of(vk);
+    if (own >= 0 && own_key[own].name) lstrcpynW(v, own_key[own].name, PH_ARRAY(v));
+    else if (vk >= VK_F1 && vk <= VK_F24) ph_swprintf(v, PH_ARRAY(v), L"F%d", vk - VK_F1 + 1);
     else {
         UINT sc = MapVirtualKeyW((UINT)vk, MAPVK_VK_TO_VSC);
         LONG ext = (vk >= VK_PRIOR && vk <= VK_DOWN) || vk == VK_INSERT || vk == VK_DELETE ? 1 << 24 : 0;
@@ -408,12 +438,12 @@ static int act_keys(ph_ctl *c, int32_t v)
     (void)v;
     waiting = c->arg;
     wait_end = ph_ms() + 8000;
-    told = 0;
+    told = warned = 0;
     for (int i = 0; i < NA; i++) if (keys[i]) UnregisterHotKey(g_main, acts[i].id);     /* so that they reach this */
     SetTimer(g_main, TM_HOTKEY, 30, NULL);
     if (waiting != MENU) input_capture_combo(waiting);      /* the menu's buttons have a row of their own */
-    ui_toast(waiting != MENU && input_has_pad() ? L"Press keys, or Back, Start or Guide + button" :
-             L"Press the new keys, like Ctrl+Alt+1");
+    ui_toast(waiting != MENU && input_has_pad() ? L"Press keys, a volume or media key, or Back, Start or Guide with a button" :
+             L"Press the new keys, like Ctrl+Alt+1, or a volume or media key");
     return 0;
 }
 
@@ -476,11 +506,23 @@ void hotkeys_tick(void)
     if (ph_ms() > wait_end || down(VK_ESCAPE) || !ui_visible()) { stop_waiting(); return; }
     int mod = (down(VK_CONTROL) ? MOD_CONTROL : 0) | (down(VK_MENU) ? MOD_ALT : 0) | (down(VK_SHIFT) ? MOD_SHIFT : 0) |
               (down(VK_LWIN) || down(VK_RWIN) ? MOD_WIN : 0);
+    if (warned && !down(warned)) let_go = 1;
     for (int vk = VK_BACK; vk < 0xFF; vk++) {
         if ((vk >= VK_SHIFT && vk <= VK_MENU) || (vk >= VK_LSHIFT && vk <= VK_RMENU) || vk == VK_LWIN || vk == VK_RWIN ||
             vk == VK_CAPITAL || !down(vk)) continue;
         int k = mod << 8 | vk;
-        if (valid(k)) { take_keys(waiting, k); return; }
+        if (valid(k)) {
+            if (own_of(vk) < 0 || (mod & (MOD_ALT | MOD_CONTROL | MOD_WIN)) || (vk == warned && let_go)) { take_keys(waiting, k); return; }
+            if (vk == warned) continue;
+            wchar_t nm[48], m[128];
+            warned = vk;
+            let_go = 0;
+            wait_end = ph_ms() + 8000;
+            key_name(k, nm, PH_ARRAY(nm));
+            ph_swprintf(m, PH_ARRAY(m), L"%s then does nothing else. Press it again to use it", nm);
+            ui_toast(m);
+            return;
+        }
         if (!told && ((vk >= '0' && vk <= 'Z') || (vk >= VK_F1 && vk <= VK_F12))) { told = 1; ui_toast(L"Add Ctrl, Alt or Win to it"); }
     }
 }
@@ -639,7 +681,7 @@ static void follow(void)
     if (!r || !r->set) return;
     fol_row.flags = (uint16_t)(r->flags & CF_HIDDEN ? fol_row.flags | CF_HIDDEN : fol_row.flags & ~CF_HIDDEN);
     /* a target that comes from the refresh rate cannot lead it */
-    if (fol_on && fol_fps > 0 && !(r->flags & CF_HIDDEN) && t && t->val == last_choice(t)) to = follow_pick(r, fol_fps);
+    if (fol_on && fol_fps > 0 && !(r->flags & CF_HIDDEN) && t && target_of(t, t->val)) to = follow_pick(r, fol_fps);
     if (to < 0) {
         if (!r->lent) return;
         give_back(r);
@@ -674,8 +716,24 @@ static void fol_fmt(const ph_ctl *c, int32_t v, wchar_t *b, int n)
     else fmt_onoff(c, v, b, n);
 }
 
+/* why the screen stays as it is, or what it runs at */
+static int fol_sub(const ph_ctl *c, wchar_t *b, int n)
+{
+    ph_ctl *r = ph_ctl_find("display.refresh"), *t = ph_ctl_find("auto.target");
+    int32_t v = 0, x;
+    cfg_dc_get(c, ui_set(), &v);
+    b[0] = 0;
+    if (!v) lstrcpynW(b, L"For AutoTDP with a target in FPS", n);
+    else if (!autotdp_running()) lstrcpynW(b, L"Waits: turn on AutoTDP", n);
+    else if (t && !target_of(t, t->val)) lstrcpynW(b, L"Waits: pick a target in FPS", n);
+    else if (r && r->lent && r->get && !r->get(r, &x)) ph_swprintf(b, n, L"%s for %d FPS", r->choices[x], fol_fps);
+    else if (fol_fps > 0 && r && follow_pick(r, fol_fps) < 0) ph_swprintf(b, n, L"No refresh rate fits %d FPS", fol_fps);
+    else lstrcpynW(b, L"Waits for a game", n);
+    return TONE_DIM;
+}
+
 static ph_ctl fol_row = { .key = "display.follow", .label = L"Screen follows the FPS target", .type = CT_TOGGLE, .page = PG_QUICK, .order = 61,
-                          .flags = CF_PROFILE, .set = fol_set, .fmt = fol_fmt };
+                          .flags = CF_PROFILE, .set = fol_set, .fmt = fol_fmt, .sub = fol_sub };
 
 /* ---------- HWiNFO ----------
    HWiNFO shows what it finds under this key as sensors of its own. */
@@ -753,8 +811,22 @@ static ph_ctl hwi_row = { .key = "app.hwinfo", .label = L"Show limits in HWiNFO"
 static ph_ctl snd_row = { .key = "app.hksound", .label = L"Sound for hotkeys", .type = CT_TOGGLE, .page = PG_SETTINGS, .order = 19,
                           .set = set_sound };
 
+/* ---------- the swipe that opens the menu (input.c) ---------- */
+
+static int set_swipe(ph_ctl *c, int32_t v) { (void)c; input_set_swipe(v); return 0; }
+static int sub_swipe(const ph_ctl *c, wchar_t *b, int n)
+{
+    static const wchar_t *const t[] = { L"Upper quarter, to the left", L"Upper quarter, to the right", L"Right half, downwards", L"" };
+    lstrcpynW(b, t[PH_CLAMP(c->val, 0, 3)], n);
+    return TONE_DIM;
+}
+static const wchar_t *const swipe_ch[] = { L"Right edge", L"Left edge", L"Top edge", L"Off", NULL };
+static ph_ctl swipe_row = { .key = "app.swipe", .label = L"Swipe opens the menu", .type = CT_CHOICE, .page = PG_SETTINGS, .order = 5,
+                            .choices = swipe_ch, .set = set_swipe, .sub = sub_swipe };
+
 void hotkeys_register_ctls(void)
 {
+    ph_register_ctl(&swipe_row);
     presets_register();
     rows[0] = (ph_ctl){ .label = L"Hotkeys", .type = CT_HEADER, .page = PG_SETTINGS, .order = 18 };
     for (int i = 0; i < NA; i++) {

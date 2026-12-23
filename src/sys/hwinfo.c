@@ -29,6 +29,31 @@ static ULONGLONG last_idle, last_total;
 
 static uint64_t ft64(FILETIME f) { return ((uint64_t)f.dwHighDateTime << 32) | f.dwLowDateTime; }
 
+/* Parked cores: Windows has put them to sleep and gives them no work. It says so for each thread;
+   a core is parked when all of its threads are. */
+static int parked = -1, cores_all, ram_mts;
+
+static void count_parked(void)
+{
+    typedef BOOL (WINAPI *sets_fn)(PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
+    static sets_fn sets;
+    static SYSTEM_CPU_SET_INFORMATION e[256];
+    uint8_t st[256] = { 0 };            /* by core: 1 = there, 2 = awake */
+    ULONG len = 0;
+    HMODULE k = sets ? NULL : GetModuleHandleW(L"kernel32.dll");
+    if (k) sets = (sets_fn)(void *)GetProcAddress(k, "GetSystemCpuSetInformation");
+    parked = -1;
+    if (!sets || !sets(e, sizeof e, &len, NULL, 0) || !len) return;
+    for (ULONG at = 0; at + sizeof *e <= len;) {
+        const SYSTEM_CPU_SET_INFORMATION *x = (const void *)((const BYTE *)e + at);
+        if (x->Size < 24 || x->CpuSet.Group) return;
+        if (x->Type == CpuSetInformation) st[x->CpuSet.CoreIndex] |= x->CpuSet.AllFlags & SYSTEM_CPU_SET_INFORMATION_PARKED ? 1 : 3;
+        at += x->Size;
+    }
+    parked = cores_all = 0;
+    for (int i = 0; i < 256; i++) { cores_all += st[i] & 1; parked += st[i] == 1; }
+}
+
 static void sample(void)
 {
     FILETIME idle, kern, user;
@@ -52,6 +77,7 @@ static void sample(void)
         bat_secs = ps.BatteryLifeTime != (DWORD)-1 ? (int)ps.BatteryLifeTime : -1;
     }
     bat_mw = ph_battery_mw();
+    count_parked();
 }
 
 /* ---------- formatters ---------- */
@@ -74,6 +100,15 @@ static void f_clock(const ph_ctl *c, int32_t v, wchar_t *b, int n)
     if (!d || !d->cur || d->cur(d, &mhz) || mhz <= 0) lstrcpynW(b, L"--", n);
     else ph_swprintf(b, n, L"%d MHz", mhz);
 }
+
+static void f_parked(const ph_ctl *c, int32_t v, wchar_t *b, int n)
+{
+    (void)c; (void)v;
+    if (parked < 0) lstrcpynW(b, L"--", n);
+    else ph_swprintf(b, n, L"%d of %d", parked, cores_all);
+}
+
+static void f_ram(const ph_ctl *c, int32_t v, wchar_t *b, int n) { (void)c; (void)v; ph_swprintf(b, n, L"%d MT/s", ram_mts); }
 
 static void gb(wchar_t *b, int n, uint64_t bytes)
 {
@@ -358,8 +393,8 @@ static void add_proxies(int page, int16_t order)
 static ph_ctl sec_hw = { .label = L"Hardware info", .type = CT_HEADER, .page = PG_SYSTEM, .order = O_SEC, .flags = CF_SECTION };
 
 enum { R_SYS, R_MAKER, R_MODEL, R_BOARD, R_BIOS, R_WIN,
-       R_CPU, R_NAME, R_CORES, R_TYPES, R_LOAD, R_CLOCK,
-       R_MEMH, R_MEM,
+       R_CPU, R_NAME, R_CORES, R_TYPES, R_LOAD, R_CLOCK, R_PARKED,
+       R_MEMH, R_MEM, R_RAM,
        R_GPU, R_DISP, R_DEV,
        R_BATH, R_SRC, R_BAT, R_DRAW, R_WEAR,
        R_SWH, R_PAWN, R_PM, R_FPS, R_N };
@@ -377,8 +412,10 @@ static ph_ctl rows[R_N] = {
     [R_TYPES] = ROW(L"Core types", O_CPU + 3, ok, f_str, s_types),
     [R_LOAD] = ROW(L"Load", O_CPU + 4, ok, f_load, NULL),
     [R_CLOCK] = ROW(L"Clock", O_CPU + 5, ok, f_clock, NULL),
+    [R_PARKED] = ROW(L"Parked cores", O_CPU + 6, ok, f_parked, NULL),
     [R_MEMH] = HDR(L"Memory", O_MEM),
     [R_MEM] = ROW(L"In use", O_MEM + 1, ok, f_mem, NULL),
+    [R_RAM] = ROW(L"Speed", O_MEM + 2, ok, f_ram, NULL),
     [R_GPU] = HDR(L"Graphics", O_GPU),
     [R_DISP] = HDR(L"Display", O_DISP),
     [R_DEV] = HDR(L"Fans and devices", O_DEV),
@@ -447,6 +484,9 @@ static int hw_init(void)
     if (!s_cores[0]) rows[R_CORES].flags |= CF_HIDDEN;
     if (!s_types[0]) rows[R_TYPES].flags |= CF_HIDDEN;
     if (!ph_cpu_clk() || !ph_cpu_clk()->cur) rows[R_CLOCK].flags |= CF_HIDDEN;
+    if (parked < 0) rows[R_PARKED].flags |= CF_HIDDEN;
+    ram_mts = ld_ram_speed();
+    if (!ram_mts) rows[R_RAM].flags |= CF_HIDDEN;
     if (!has_battery()) rows[R_BAT].flags |= CF_HIDDEN;
     if (bat_mw < 0) rows[R_DRAW].flags |= CF_HIDDEN;
     if (ph_battery_wear(&bat_wear)) rows[R_WEAR].flags |= CF_HIDDEN;

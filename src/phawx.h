@@ -587,6 +587,8 @@ void input_on_rawinput(HWND h, LPARAM lp);
 void input_on_timer(void);
 void input_on_devchange(void);
 uint32_t input_combo(void);
+enum { SW_RIGHT, SW_LEFT, SW_TOP, SW_OFF };
+void input_set_swipe(int s);            /* SW_*: the edge of the screen from which a swipe opens the menu */
 void input_set_combo(uint32_t mask);
 void combo_to_text(uint32_t mask, wchar_t *buf, int n);
 
@@ -608,7 +610,16 @@ int  ui_mode_trial(void);               /* "Keep this mode?" is open: nothing ab
 void ui_mode_revert(void);              /* ... nobody can answer it now: the old mode comes back; no "no" to the row that asked for ui_mode_ask */
 void ui_mode_note(void);                /* the screen mode now is a good one: never asked about again on this monitor */
 int  ui_mode_ask(ph_ctl *c);            /* c changed the mode: 0 = it is a known one, 1 = asks, "no" turns c off, -1 = cannot ask now */
+void ui_goto(int pg, const char *key);  /* another page of the open menu, and the row with this key there */
+void ui_refused(const ph_ctl *c);       /* a value was not taken: says so and why, and writes it into the log */
 void ui_drop(void);                     /* other settings take over: close an open question, forget a value not applied yet */
+
+/* ---------- what the menu says about its rows (guide.c) ---------- */
+int  ph_help(const ph_ctl *c, wchar_t *b, int n);       /* which way saves power, and what that costs; 0 = nothing to say */
+void ph_why_not(const ph_ctl *c, wchar_t *b, int n);    /* who refused a value of this row */
+extern ph_ctl guide_row;                /* "Get started" */
+void guide_update(void);
+void guide_hide(void);
 
 /* ---------- Radeon extras (gpu/amd_display.c, called by gpu/amd.c) ---------- */
 int  radeon_begin(void **sys, void ***gpus, int *n);

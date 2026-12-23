@@ -17,12 +17,13 @@ See [docs/FEATURES.md](docs/FEATURES.md) in the repository for the full feature 
 
 ## Features
 
-- **Overlay.** Slides in from the right edge, and gamepad, touch and mouse all work in it. The header reads **Phawx ON** (green) while AutoTDP runs and **Phawx OFF** otherwise; the words beside it say whether AutoTDP is on. Below it: whose settings you are changing (all games or one, plugged in or battery), and live FPS and clocks; while AutoTDP runs: FPS / target, power and its clock limits. Pages: Quick, CPU, GPU, Display, System, Plugins, Settings. System has the sections Power, Fan control, Lighting, Windows and Hardware info.
+- **Overlay.** Slides in from the right edge, and gamepad, touch and mouse all work in it. The header reads **Phawx ON** (green) while AutoTDP runs and **Phawx OFF** otherwise; the words beside it say whether AutoTDP is on. Below it: whose settings you are changing (all games or one, plugged in or battery), and live FPS and clocks; while AutoTDP runs: FPS / target, power and its clock limits. Two lines at the bottom say what the selected row does (which way saves power, and what that costs) and what the buttons do. Pages: Quick, CPU, GPU, Display, System, Plugins, Settings. System has the sections Power, Fan control, Lighting, Windows and Hardware info.
 - **Pins.** Every setting and action has a pin, except those on the Quick page itself and the Plugins page's own switches and links. Pinned ones appear on the Quick page, below its own rows.
 - **Hold to reset.** Hold X or R on a setting for half a second (or touch and hold it for 2 seconds) to put it back to Default.
 - **Fan control.** Auto, Manual, Full speed or **Curve** for the built-in GPD Win Mini fan and for plugin fans. In Curve mode you draw the fan speed against the CPU temperature on a graph. The GPD Win Mini fan shows only with *Show advanced options* on. Its first use runs the fan up for a few seconds to check that it follows.
 - **Lighting.** RGB lights from plugins: off, solid colour or the plugin's effects, colour and brightness.
-- **Hardware info.** A table of everything Phawx ON can read: system, BIOS and Windows version, CPU, load, power and temperature, memory, GPU clocks, load, power and temperature, display mode, fan speeds, battery, its discharge rate and health, and the state of PawnIO and PresentMon.
+- **Get started.** While something is missing, the first row of the Quick page names the next step (PawnIO, PresentMon, AutoTDP, a target, the GPU's clock, Test clocks, an undervolt) and A goes there. Hold it to hide it.
+- **Hardware info.** A table of everything Phawx ON can read: system, BIOS and Windows version, CPU, load, parked cores, power and temperature, memory and its speed, GPU clocks, load, power and temperature, display mode, fan speeds, battery, its discharge rate and health, and the state of PawnIO and PresentMon.
 - **Plugins.** DLLs in a `plugins` folder add controls, clock domains, fans and RGB lights. The Plugins page also shows whether PawnIO and PresentMon are installed and running. RyzenAdj, Intel extras and device plugins are included, all off. The plugin guide is [docs/PLUGINS.md](docs/PLUGINS.md) in the repository and `sdk\PLUGINS.md` in the release zip.
 - **TDP.**
   - Intel: PL1/PL2 and their time windows, through MSR 0x610 with the real power units.
@@ -59,7 +60,7 @@ See [docs/FEATURES.md](docs/FEATURES.md) in the repository for the full feature 
 - **Session log** for testers (off by default): one CSV line per second while AutoTDP runs a game.
 - **Display.** Resolution (the refresh rate is on the Quick page, and *Screen follows the FPS target* there picks the lowest one that shows every frame equally long), how lower resolutions fill the screen (Radeon and Intel), integer scaling, Virtual Super Resolution, the Vari-Bright level, the color depth (Radeon, advanced), and the range of the variable refresh rate (Intel). *More modes* adds resolutions that the screen does not list (Radeon and Intel) and refresh rates (Radeon only: Intel's driver has no call for them). A slower screen and a smaller picture save power before any clock goes down.
 - **Sleep.** When a sleeping PC hibernates, whether the network, timers and devices may wake it, how soon it sleeps again after waking by itself, and hibernating when it woke in a bag, also on handhelds without a lid. Each can have a value of its own on battery (hibernate on battery, sleep on the charger) and is the same in every game, except the two switches *No device may wake the PC* and *Hibernate if it wakes by itself*, which are the same for both.
-- **System.** The power plan, where Windows has more than one, *Calm CPU* (clocks go up late and come down early), Game Mode, Windows' own controller input (which can double button presses), Game Bar capture, GPU hardware scheduling, touch keyboard, Modern Standby override, and fan control on the GPD Win Mini and (advanced) Pocket 4, Win 5, Duo and Micro PC 2. Game Mode, Game Bar capture and the touch keyboard go back when Phawx ON exits. GPU hardware scheduling and Disable Modern Standby need a Windows restart, so they stay; Default puts the old value back, also later.
+- **System.** The power plan, where Windows has more than one, *Calm CPU* (clocks go up late and come down early), Game Mode, whether the Guide button opens Game Bar, Windows' own controller input (which can double button presses), Game Bar capture, GPU hardware scheduling, touch keyboard, Modern Standby override, and fan control on the GPD Win Mini and (advanced) Pocket 4, Win 5, Duo and Micro PC 2. With advanced options also the PC's clock in UTC, for a handheld that starts SteamOS or another Linux too. Game Mode, Game Bar and the touch keyboard go back when Phawx ON exits. The clock, GPU hardware scheduling and Disable Modern Standby need a Windows restart, so they stay; Default puts the old value back, also later.
 
 ## Requirements
 
@@ -103,11 +104,11 @@ To uninstall:
 | Input | Action |
 |---|---|
 | Gamepad | Press **Guide** (Xbox button, or PS on a DualSense or DualShock 4). **Back + Start** works too. On a ROG Ally the Armoury Crate and Command Center keys work too. To use your own combo, go to Settings → *Open menu combo*, then hold the buttons you want. Hold X on that row to go back to the default. |
-| Touch | Swipe left from the top-right edge of the screen. On Windows 11 the same swipe can open the notification centre. On Windows Pro, Group Policy *Allow edge swipe* (Computer Configuration → Administrative Templates → Windows Components → Edge UI) turns that off. |
+| Touch | Swipe left from the top-right edge of the screen. Settings → *Swipe opens the menu* has the left and the top edge too. Windows 11 has swipes of its own on the right (notifications) and left edge (widgets): use the top edge, or turn them off under Windows' Settings → Bluetooth & devices → Touch. |
 | Tray icon | Click to toggle. Right-click for AutoTDP, Start with Windows and Exit. |
 | Keyboard | **Ctrl + Alt + P** (and Ctrl + Alt + arrows to step TDP and GPU clock without opening it). If another program already uses Ctrl+Alt+P, Settings → *Open menu combo* says so; pick other keys at *Open the menu* under Hotkeys. Turn off Settings → *TDP and GPU hotkeys* if you need Ctrl+Alt+Up/Down elsewhere, for example in VS Code. |
 
-The overlay never takes focus from the game. **The game still sees the controller while the overlay is open**, so pause it first. In exclusive full screen the overlay can be open but hidden behind the game (Phawx ON plays a sound): use borderless or windowed full screen.
+The overlay never takes focus from the game. **The game still sees the controller while the overlay is open**, so pause it first. Over a game in exclusive full screen Windows shows nothing else, so the overlay stays shut: Phawx ON plays a sound, and says why once the desktop is back. Use borderless or windowed full screen.
 
 ### Inside the overlay
 
@@ -229,9 +230,9 @@ Each one checks the maker and model and does nothing on any other machine.
 
 ### Hotkeys
 
-Settings → **Hotkeys** lists every action: open the menu, TDP and GPU max clock up and down, AutoTDP, next FPS target, TDP presets, refresh rate, power mode, fan mode, per-game profiles, and *Start program 1* and *2*. Select one and press the new keys: Ctrl, Alt or Win with another key, or F13 to F24 alone. Keys that another program or another action already has are refused, with the reason. Hold X on a row to put it back.
+Settings → **Hotkeys** lists every action: open the menu, TDP and GPU max clock up and down, AutoTDP, next FPS target, TDP presets, refresh rate, power mode, fan mode, per-game profiles, and *Start program 1* and *2*. Select one and press the new keys: Ctrl, Alt or Win with another key, or F13 to F24 alone. The device's own keys (volume, media, Insert, Pause, Scroll Lock) work alone too, after a warning: such a key then does nothing else. Keys that another program or another action already has are refused, with the reason. Hold X on a row to put it back.
 
-- **Gamepad combinations.** Select an action and hold **Back, Start or Guide with one or more other buttons** instead, such as Back + D-pad up. None is set at first. They work with the menu closed, and only when no other button is down (a trigger may be). The game sees the buttons too, so Guide is the safest: games never get it, though Windows' Game Bar and Steam may react to it. When a combination contains the one that opens the menu, the menu opens as you let go instead of as you press.
+- **Gamepad combinations.** Select an action and hold **Back, Start or Guide with one or more other buttons** instead, such as Back + D-pad up. None is set at first. They work with the menu closed, and only when no other button is down (a trigger may be). The game sees the buttons too, so Guide is the safest: games never get it, though Windows' Game Bar (System → *Guide button opens Game Bar* turns that off) and Steam may react to it. When a combination contains the one that opens the menu, the menu opens as you let go instead of as you press.
 - **On battery** a hotkey changes the battery's value, as the menu does. While the menu shows the other set of values, that one is changed.
 - **Your own programs.** Pick a program, batch file or shortcut at *Program 1* or *2* (for a PowerShell script a .bat or a shortcut that starts it). It starts with your normal rights, not as administrator, the way a double click in Explorer would start it. Explorer has to be running for that.
 - **Sound for hotkeys** (off by default) plays Windows' own sounds when a hotkey worked or did not: over a game in exclusive full screen no message can be seen.
@@ -273,7 +274,7 @@ static int set_clk(ph_ctl *c, int32_t mhz)  { /* write hardware */ wrote = 1; re
 static void rel_clk(ph_ctl *c)              { if (wrote) set_clk(c, orig_mhz); }     /* back at Default */
 
 static ph_ctl ctls[] = {
-    { .key = "mygpu.maxclk", .label = L"Max GPU clock", .type = CT_SLIDER, .page = PG_GPU,
+    { .key = "mygpu.maxclk", .label = L"GPU max clock", .type = CT_SLIDER, .page = PG_GPU,
       .flags = CF_OPTIONAL | CF_REAPPLY | CF_PROFILE | CF_AUTOTDP,
       .min = 300, .max = 2000, .step = 50, .unit = L"MHz",
       .get = get_clk, .set = set_clk, .release = rel_clk, .fmt = fmt_mhz, .order = 10 },

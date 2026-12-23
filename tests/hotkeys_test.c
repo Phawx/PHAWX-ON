@@ -7,6 +7,8 @@
 #include "../src/config.c"
 #include "../src/registry.c"
 #undef L
+static SHORT key_state(int vk);
+#define GetAsyncKeyState key_state
 #include "../src/hotkeys.c"
 
 static int fails, checks;
@@ -29,6 +31,13 @@ void ui_toast(const wchar_t *m) { lstrcpynW(said, m, PH_ARRAY(said)); }
 void ui_refresh(void) {}
 void ph_lock(CRITICAL_SECTION *c) { EnterCriticalSection(c); }
 int uv_is(const ph_ctl *c) { (void)c; return 0; }
+static int refusals;
+void ui_refused(const ph_ctl *c) { (void)c; refusals++; }
+static int swipe_now;
+void input_set_swipe(int s) { swipe_now = s; }
+static uint8_t keyd[256];                       /* the keys that are down */
+static SHORT key_state(int vk) { return keyd[vk] ? (SHORT)0x8000 : 0; }
+#undef GetAsyncKeyState
 void ui_toggle(void) {}
 int ui_visible(void) { return 1; }
 int ui_mode_trial(void) { return trial; }
@@ -161,6 +170,22 @@ int main(void)
     hotkeys_steps(0); steps = 0; hotkeys_fire(2); IS(steps, 0); CHECK(rows[2].flags & CF_HIDDEN); IS(owner_of(HK(CA, VK_UP), 7), -1);
     hotkeys_steps(1); CHECK(!(rows[2].flags & CF_HIDDEN));
 
+    printf("the device's own keys, alone, after a warning\n");
+    waiting = 7; wait_end = ph_ms() + 8000; warned = 0;
+    keyd[VK_VOLUME_UP] = 1; hotkeys_tick(); IS(waiting, 7); IS(keys[7], 0); SAID(L"Volume up then does nothing else. Press it again to use it");
+    hotkeys_tick(); IS(waiting, 7);                                     /* still the same press */
+    keyd[VK_VOLUME_UP] = 0; hotkeys_tick(); keyd[VK_VOLUME_UP] = 1; hotkeys_tick(); keyd[VK_VOLUME_UP] = 0;
+    IS(waiting, -1); IS(keys[7], VK_VOLUME_UP); SAID(L"Next TDP preset: Volume up"); IS(cfg_get_int("global", "hk.preset", 0), VK_VOLUME_UP);
+    waiting = 7; warned = 0; keyd[VK_CONTROL] = keyd[VK_INSERT] = 1; hotkeys_tick(); keyd[VK_CONTROL] = keyd[VK_INSERT] = 0;
+    IS(keys[7], HK(MOD_CONTROL, VK_INSERT));                            /* with Ctrl it needs no warning */
+    waiting = 7; warned = 0; keyd['X'] = 1; hotkeys_tick(); IS(waiting, 7); SAID(L"Add Ctrl, Alt or Win to it"); keyd['X'] = 0; stop_waiting();
+    rel_keys(&rows[1 + 7]);
+    static const wchar_t *const tgt2[] = { L"Refresh rate", L"Half refresh", L"30 FPS", L"40 FPS", L"60 FPS", L"Custom", NULL };
+    printf("the FPS target, also where the row has numbers of its own\n");
+    t[2].choices = tgt2; t[2].max = 5; cfg_dc_edit(&t[2], 0, 0); hotkeys_fire(11); IS(t[2].val, 2); hotkeys_fire(11); IS(t[2].val, 3); hotkeys_fire(11); IS(t[2].val, 4);
+    hotkeys_fire(11); IS(t[2].val, 0); t[2].choices = tgt; t[2].max = 2;
+    t[2].val = 0; hotkeys_fire(11); IS(t[2].val, 2); IS(t[3].val, 30); hotkeys_fire(11); IS(t[3].val, 40); hotkeys_fire(11); IS(t[3].val, 60); hotkeys_fire(11); IS(t[2].val, 0);
+
     printf("gamepad combinations\n");
     waiting = 7; IS(hotkeys_pad_set(7, 0x1001), -1); SAID(L"Hold Back, Start or Guide with another button");
     IS(hotkeys_pad_set(7, 0x30), -1);                                   /* Back+Start opens the menu */
@@ -193,6 +218,11 @@ int main(void)
     display_follow(50); IS(hw_hz, 4);                                   /* none fits: the user's own */
     display_follow(40); ph_ctl_apply(&t[2], 0); display_follow_again(); IS(hw_hz, 4);    /* the target is the refresh rate */
     ph_ctl_apply(&t[2], 2); display_follow(40); ph_ctl_apply(&fol_row, 0); IS(hw_hz, 4);
+    printf("... and says why when it does not\n");
+#define WHY(want) do { fol_sub(&fol_row, b, 128); lstrcpynW(said, b, 200); SAID(want); } while (0)
+    WHY(L"For AutoTDP with a target in FPS"); ph_ctl_apply(&fol_row, 1); at_on = 0; WHY(L"Waits: turn on AutoTDP");
+    at_on = 1; ph_ctl_apply(&t[2], 0); WHY(L"Waits: pick a target in FPS"); ph_ctl_apply(&t[2], 2); display_follow(50); WHY(L"No refresh rate fits 50 FPS");
+    display_follow(40); WHY(L"40 Hz for 40 FPS"); ph_ctl_apply(&fol_row, 0); IS(hw_hz, 4);
     printf("... into a mode nobody has seen only with its question\n");
     known = 0; can_ask = 0; ph_ctl_apply(&fol_row, 1); IS(hw_hz, 4); CHECK(!HZ.lent);
     can_ask = 1; display_follow_again(); IS(hw_hz, 0); CHECK(HZ.lent);

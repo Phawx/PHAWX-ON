@@ -34,6 +34,11 @@ static const tweak tweaks[] = {
     { "sys.gamemode", L"Game Mode", 0, 0,
       { { HKCU, L"Software\\Microsoft\\GameBar", L"AutoGameModeEnabled" } },
       NULL, { 0, 1 }, 1, 0, 0, NULL, 0, L"May bring its own EPP and cores" },
+    /* the switch "Allow your controller to open Game Bar" (Microsoft's list of Windows 11 settings); its
+       default is not the same in every version, so a value that is not there shows none */
+    { "sys.guidebar", L"Guide button opens Game Bar", 0, 0,
+      { { HKCU, L"Software\\Microsoft\\GameBar", L"UseNexusForGameBarEnabled" } },
+      NULL, { 0, 1 }, UNK, 0, 0, NULL, 0, L"Off: it opens Phawx ON alone" },
     { "sys.padkeys", L"Controller as keyboard in Windows", 0, 0,
       { { HKLM, L"SOFTWARE\\Microsoft\\Input\\Settings\\ControllerProcessor\\ControllerToVKMapping", L"Enabled" } },
       NULL, { 0, 1 }, 1, 22000, 0, NULL, 0, L"Off: no double presses with Steam" },
@@ -52,7 +57,14 @@ static const tweak tweaks[] = {
       NULL, { 0, 1 }, 0, 0, 21999, NULL },
     { "sys.nomodernstandby", L"Disable Modern Standby", CF_DANGER | CF_ADVANCED, 1,
       { { HKLM, L"SYSTEM\\CurrentControlSet\\Control\\Power", L"PlatformAoAcOverride" } },
-      NULL, { DEL, 0 }, DEL, 0, 0, ms_avail },
+      NULL, { DEL, 0 }, DEL, 0, 0, ms_avail, 0, L"Stays after exit, needs a Windows restart",
+      L"After a restart Windows uses the old kind of sleep (S3), if this device's firmware still has it. Most new handhelds do not have it: "
+      L"Sleep is then gone from Windows, and the PC stays awake or hibernates instead. Some do not wake up from it. It stays "
+      L"until you turn this off and restart again." },
+    /* handhelds that start SteamOS or Bazzite too: Linux keeps the PC's clock in UTC */
+    { "sys.utc", L"PC clock in UTC", CF_ADVANCED, 1,
+      { { HKLM, L"SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation", L"RealTimeIsUniversal" } },
+      NULL, { DEL, 1 }, DEL, 0, 0, NULL, 0, L"For Linux beside Windows. Needs a restart" },
     /* Microsoft's own switch, documented (KB4073119) for Intel's TSX, MDS and L1TF flaws "with
        Hyper-Threading disabled": it also turns on every protection of that list */
     { "sys.nosmt", L"One thread per core (no SMT)", CF_DANGER | CF_ADVANCED, 1,

@@ -1230,7 +1230,9 @@ static ph_ctl rows[R_N] = {
     [R_CPU] = INFO(L"CPU", fmt_rail, 0), [R_GPU] = INFO(L"GPU", fmt_rail, 1), [R_UNC] = INFO(L"Uncore", fmt_rail, 2),
     [R_WHEN] = INFO(L"Tested", fmt_when, 0),
     [R_FORGET] = { .key = "auto.testforget", .label = L"Forget the results", .type = CT_ACTION, .page = PG_CPU, .order = 398, .set = act_forget,
-      .flags = CF_NOSAVE | CF_NOPIN | CF_HIDDEN },
+      .flags = CF_NOSAVE | CF_NOPIN | CF_HIDDEN | CF_CONFIRM,
+      .desc = L"The clocks that the test found go. AutoTDP then no longer knows which clocks save nothing, until you test again: "
+              L"two to four minutes on the charger." },
     [R_UHDR] = { .label = L"Undervolt test", .type = CT_HEADER, .page = PG_CPU, .order = 126 },
     [R_PART] = { .key = "uv.part", .label = L"Look for", .type = CT_CHOICE, .page = PG_CPU, .order = 127, .choices = part_ch, .set = set_part,
       .flags = CF_NOSAVE },

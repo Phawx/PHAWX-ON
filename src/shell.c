@@ -177,6 +177,7 @@ void ph_pick_file(int what, const wchar_t *title, const wchar_t *kinds)
     if (InterlockedExchange(&picking, 1)) return;
     asked = (pick){ what, title, kinds };
     ui_show(0);             /* the menu stays above every other window */
+    if (input_has_pad()) ui_toast(L"LB / RB: next part of the window  \x00B7  A: open  \x00B7  B: cancel");
     HANDLE t = CreateThread(NULL, 0, pick_thread, &asked, 0, NULL);
     if (t) CloseHandle(t);
     else InterlockedExchange(&picking, 0);

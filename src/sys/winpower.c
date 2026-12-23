@@ -772,15 +772,15 @@ static int calm_sub(const ph_ctl *c, wchar_t *b, int n)
 }
 
 static const wchar_t *const devidle_ch[] = { L"Stay ready", L"Save power", NULL };
-static const wchar_t *const net_ch[] = { L"Off", L"On", L"Managed by Windows", NULL };
+static const wchar_t *const net_ch[] = { L"Off", L"On", L"Windows decides", NULL };
 static const wchar_t *const timer_ch[] = { L"Off", L"On", L"Important only", NULL };
 static const wchar_t *const aspm_ch[] = { L"Off", L"Moderate", L"Maximum", NULL };
 static const wchar_t *const boost_ch[] = {
-    L"Disabled", L"Enabled", L"Aggressive", L"Efficient enabled", L"Efficient aggressive",
-    L"Aggressive at guaranteed", L"Efficient aggr. at guar.", NULL
+    L"Off", L"On", L"Aggressive", L"Efficient", L"Efficient, faster",
+    L"Above base only", L"Efficient above base", NULL
 };
 static const wchar_t *const sched_ch[] = {
-    L"All cores", L"Performant only", L"Prefer performant", L"Efficient only", L"Prefer efficient",
+    L"All cores", L"P-cores only", L"Prefer P-cores", L"E-cores only", L"Prefer E-cores",
     L"Automatic", NULL
 };
 static const wchar_t *const mode_ch[] = { L"Best efficiency", L"Balanced", L"Best performance", NULL };
@@ -824,7 +824,7 @@ static ph_ctl ctls[] = {
     { .key = "power.mode", .label = L"Power mode", .type = CT_CHOICE, .page = PG_QUICK, .order = 80, .flags = OPT,
       .choices = mode_ch, .def = 1, .get = mode_get, .set = mode_set, .release = wp_release, .arg = A_OV },
 
-    SL("cpu.freqcap", L"Max clock (Windows)", PG_CPU, 302, OPTA, 0, 6000, 100, 0, L"MHz", fmt_mhz, M_FREQ0, 0),
+    SL("cpu.freqcap", L"CPU max clock (Windows)", PG_CPU, 302, OPTA, 0, 6000, 100, 0, L"MHz", fmt_mhz, M_FREQ0, 0),
     SL("cpu.freqcap_p", L"P-core max clock", PG_CPU, 301, OPTA, 0, 6000, 100, 0, L"MHz", fmt_mhz, M_FREQ1, A_HYB),
 
     HD(L"Windows core control", PG_CPU, 300, 0, 0),
@@ -832,17 +832,17 @@ static ph_ctl ctls[] = {
     SL("cpu.epp_e", L"E-core EPP", PG_CPU, 304, OPTA, 0, 100, 5, 33, L"%", fmt_pct, M_EPP0, A_HYB | A_EPP),
 
     HD(L"Core parking", PG_CPU, 310, 0, 0),
-    SL("cpu.parkmin_p", L"P-core min unparked", PG_CPU, 312, OPTA, 0, 100, 5, 0, L"%", fmt_pct, M_CPMIN1, A_HYB),
-    SL("cpu.parkmin", L"Min unparked cores", PG_CPU, 314, OPTA, 0, 100, 5, 0, L"%", fmt_pct, M_CPMIN0, 0),
+    SL("cpu.parkmin_p", L"P-cores kept awake", PG_CPU, 312, OPTA | CF_ADVANCED, 0, 100, 5, 0, L"%", fmt_pct, M_CPMIN1, A_HYB),
+    SL("cpu.parkmin", L"Cores kept awake", PG_CPU, 314, OPTA | CF_ADVANCED, 0, 100, 5, 0, L"%", fmt_pct, M_CPMIN0, 0),
 
     HD(L"Hybrid scheduling", PG_CPU, 320, 0, A_HYB),
-    CH("cpu.sched", L"Long thread policy", PG_CPU, 321, OPT, sched_ch, 5, M_SCHED, A_HYB),
-    CH("cpu.shortsched", L"Short thread policy", PG_CPU, 322, OPT, sched_ch, 5, M_SHORT, A_HYB),
-    SL("cpu.heteropol", L"Hetero policy slot", PG_CPU, 323, ADV, 0, 4, 1, 0, NULL, NULL, M_HPOL, A_HYB),
-    SL("cpu.het_up", L"P-core unpark delay", PG_CPU, 324, ADV, 1, 100, 1, 3, NULL, fmt_checks, M_HINC, A_HYB),
-    SL("cpu.het_down", L"P-core park delay", PG_CPU, 325, ADV, 1, 100, 1, 3, NULL, fmt_checks, M_HDEC, A_HYB),
-    SL("cpu.het_pinit", L"P-core initial perf", PG_CPU, 326, ADV, 0, 100, 5, 100, L"%", fmt_pct, M_HC1, A_HYB),
-    SL("cpu.het_efloor", L"E-core floor perf", PG_CPU, 327, ADV, 0, 100, 5, 0, L"%", fmt_pct, M_HC0, A_HYB),
+    CH("cpu.sched", L"Cores for long tasks", PG_CPU, 321, OPT | CF_ADVANCED, sched_ch, 5, M_SCHED, A_HYB),
+    CH("cpu.shortsched", L"Cores for short tasks", PG_CPU, 322, OPT | CF_ADVANCED, sched_ch, 5, M_SHORT, A_HYB),
+    SL("cpu.heteropol", L"P- or E-core rules", PG_CPU, 323, ADV, 0, 4, 1, 0, NULL, NULL, M_HPOL, A_HYB),
+    SL("cpu.het_up", L"P-core wake delay", PG_CPU, 324, ADV, 1, 100, 1, 3, NULL, fmt_checks, M_HINC, A_HYB),
+    SL("cpu.het_down", L"P-core sleep delay", PG_CPU, 325, ADV, 1, 100, 1, 3, NULL, fmt_checks, M_HDEC, A_HYB),
+    SL("cpu.het_pinit", L"P-core start speed", PG_CPU, 326, ADV, 0, 100, 5, 100, L"%", fmt_pct, M_HC1, A_HYB),
+    SL("cpu.het_efloor", L"E-core lowest speed", PG_CPU, 327, ADV, 0, 100, 5, 0, L"%", fmt_pct, M_HC0, A_HYB),
 
     /* the first section of the System page */
     HD(L"Power", PG_SYSTEM, 10, CF_SECTION, 0),
@@ -1236,7 +1236,7 @@ static int wp_init(void)
     if (hyb) {
         for (int i = 0; i < PH_ARRAY(ctls); i++) {
             if (ctls[i].ctx == &M_FREQ0) ctls[i].label = L"E-core max clock";
-            if (ctls[i].ctx == &M_CPMIN0) ctls[i].label = L"E-core min unparked";
+            if (ctls[i].ctx == &M_CPMIN0) ctls[i].label = L"E-cores kept awake";
         }
     }
     for (int i = 0; i < PH_ARRAY(ctls); i++) {

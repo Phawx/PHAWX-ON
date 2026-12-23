@@ -1,7 +1,7 @@
 # Test clocks on the running program: it asks, covers the screen, and leaves nothing behind
 intel || return 0
 stay_up
-testclk() { ctl toggle; sleep 1; ctl nav 7; sleep 0.3; for i in $(seq ${1:-14}); do ctl nav 1; done; ctl nav 4; sleep 0.5; }   # to its row on the CPU page, and press it
+testclk() { ctl toggle; sleep 1; ctl nav 7; sleep 0.3; for i in $(seq ${1:-13}); do ctl nav 1; done; ctl nav 4; sleep 0.5; }   # to its row on the CPU page, and press it
 log() { grep -c "$1" "$APP/phawx.log"; }
 echo "Test clocks, stopped by the gamepad's B"
 set_hw tune 1; ini "[global]" "app.migrated=1" "cpu.tdp=9000"
@@ -26,5 +26,5 @@ echo "stopped"
 ini "[global]" "app.migrated=1" "cpu.tdp=9000" "cpu.uv=-5" "ask.cpu.uv=1"; start; testclk 10; ctl nav 3; ctl nav 4; sleep 6; ctl nav 5; sleep 3; shot uvstop; is "its own undervolt" "$(uv)" -5; is "TDP" "$(pl1)" 9; ctl nav 5; sleep 0.5; quit; is "after exit" "$(uv)" 0; is "journal keys left" "$(journal)" 0
 echo "what the test of 1.7.0 left"
 factory; ini "[global]" "app.migrated=1" "auto.cpuceil=2000" "auto.cpufloor=1400" "auto.uncfloor=900" "tc.result=2000 0 0 6400"
-start; ctl toggle; sleep 1; ctl nav 7; sleep 0.5; for i in $(seq 16); do ctl nav 1; done; sleep 0.3; shot old; is "dropped" "$(log 'from 1.7.0 dropped')" 2; quit
+start; ctl toggle; sleep 1; ctl nav 7; sleep 0.5; for i in $(seq 15); do ctl nav 1; done; sleep 0.3; shot old; is "dropped" "$(log 'from 1.7.0 dropped')" 2; quit
 is "ceiling and floor" "$(cfg global auto.cpuceil)$(cfg global auto.cpufloor)" ""; is "the user's own floor stays" "$(cfg global auto.uncfloor)" 900; is "it goes on saying so" "$(cfg global tc.result)" 1

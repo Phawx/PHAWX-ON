@@ -482,23 +482,23 @@ static void fmt_temp(const ph_ctl *c, int32_t v, wchar_t *b, int n)
    The low half of the register says what holds the cores below the clock Windows asked for, now
    (Intel's manual, from the 6th generation on; the names as in CoreFreq). On the newest chips the
    layout is not documented, so a value with a bit in it that means nothing is not used. */
-static int why = -1;
+static int slow_why = -1;
 
 static void sample_why(void)
 {
     uint64_t v;
-    why = drv_rdmsr(MSR_LIMIT_REASONS, &v) || (v & 0x820C) ? -1 : (int)(v & 0x7FFF);
+    slow_why = drv_rdmsr(MSR_LIMIT_REASONS, &v) || (v & 0x820C) ? -1 : (int)(v & 0x7FFF);
 }
 
-static int get_why(ph_ctl *c, int32_t *out) { *out = why; return why < 0 ? -1 : 0; }
+static int get_why(ph_ctl *c, int32_t *out) { *out = slow_why; return slow_why < 0 ? -1 : 0; }
 
 static void fmt_why(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 {
     static const struct { uint16_t bits; const wchar_t *t; } r[] = {
         { 0x0023, L"Heat" }, { 0x0C00, L"The power limit" }, { 0x0040, L"Heat of the voltage supply" }, { 0x0180, L"The current limit" },
     };
-    const wchar_t *t = why < 0 ? L"--" : L"Nothing";
-    for (int i = PH_ARRAY(r) - 1; why > 0 && i >= 0; i--) if (why & r[i].bits) t = r[i].t;
+    const wchar_t *t = slow_why < 0 ? L"--" : L"Nothing";
+    for (int i = PH_ARRAY(r) - 1; slow_why > 0 && i >= 0; i--) if (slow_why & r[i].bits) t = r[i].t;
     lstrcpynW(b, t, n);
 }
 
