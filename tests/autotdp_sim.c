@@ -404,6 +404,7 @@ typedef struct {
     int   turbo;                /* the user's turbo limit */
     int   vsync;                /* frames wait for a screen of `limit` Hz: a late one is shown a refresh later */
     float miss;                 /* so many a minute at most, over from..to */
+    int   keep_p;               /* Windows never parks the last P-core */
     int   no_game;              /* nothing in front is a game: nothing is tuned, and it hardly wakes */
 } scen;
 
@@ -452,7 +453,7 @@ static int allowed(int cls, int n)
     if (n <= 0) return 0;
     DWORD pct = ws_get(cls ? &G_CPMAX1 : &G_CPMAX0);
     int k = S->round_up ? (int)((pct * (DWORD)n + 99) / 100) : (int)(pct * (DWORD)n / 100);
-    return PH_CLAMP(k, 1, n);
+    return PH_CLAMP(k, cls && NE && !S->keep_p ? 0 : 1, n);
 }
 
 static int unc_at = UNC_TOP;        /* what eval_at runs with */
@@ -870,13 +871,13 @@ static best oracle(int target)
 {
     best b = { 1e9 };
     double w0 = tdp_at;
-    int pmin = NE ? 2 : 2, emin = NE ? 1 : 0;
+    int pmin = NE ? 0 : (NP + 1) / 2, emin = NE ? 1 : 0;
     for (double w = S->tdp_clk ? 5 : S->tdp; w <= S->tdp; w += 0.5)
     for (int c = 800; c <= 4800; c += 100)
         for (int g = S->no_gpu ? 2000 : 400; g <= 2000; g += 50)
             for (int np = pmin; np <= NP; np++)
-                for (int ne = emin; ne <= NE; ne++)
-                    for (int e = 0; e <= 60; e += 20)
+                for (int ne = IMAX(emin, 2 - np); ne <= NE; ne++)
+                    for (int e = 0; e <= 80; e += 20)
                         for (int u = S->unc ? 800 : UNC_TOP; u <= UNC_TOP; u += 400) {
                             pv o;
                             unc_at = u;
@@ -996,7 +997,8 @@ static const scen scens[] = {
     { "the TDP, firmware slows both parts alike", 0, 9, 16, 20, 4, 0, 45, 2000, 1, 1, 0, 1, 0, 600, 1, TDPCLK, .tdp = 25, .tdp_even = 1,
       .from = 240, .over = 0.14f, .sht = 0.03f },
     { "the TDP, the CPU is the limit", 0, 40, 60, 12, 4, 0, 60, 2000, 1, 1, 0, 1, 0, 700, 1, TDPCLK, .tdp = 25, .tdp_even = 1, .from = 60,
-      .over = 0.2f, .sht = 0.03f, .gap_s = 2 },
+      /* the best here is a TDP so low that it slows a GPU that would run at full clock with little to do: real ones slow by themselves */
+      .over = 0.28f, .sht = 0.03f, .gap_s = 2 },
     /* "best" knows no uneven frames: to have one in a thousand late takes an eighth more clock */
     { "V-Sync at 60 Hz", 0, 9, 16, 18, 4, 60, 60, 2000, 1, 1, 0, 1, 0, 700, 1, .vsync = 1, .miss = 15, .from = 240, .over = 0.25f },
     { "V-Sync at 40 Hz, hybrid", 1, 9, 16, 24, 4, 40, 40, 2000, 1, 1, 0, 1, 0, 700, 1, .vsync = 1, .miss = 15, .from = 240, .over = 0.19f },
@@ -1164,7 +1166,10 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
     ctls[K_GPUCEIL].val = s->gceil;
     ctls[K_CORES].val = cores;
     ctls[K_EPP].val = epp_mode;
-    if (s->user_pmax) wp_write(NULL, &G_CPMAX1, (DWORD)s->user_pmax, (DWORD)s->user_pmax);
+    if (s->user_pmax) {         /* as his plan has it, not as something that Phawx ON wrote */
+        wset *w = ws_find(plan, &G_CPMAX1);
+        w->ac = w->dc = (DWORD)s->user_pmax;
+    }
     if (s->turbo) ph_ctl_apply(ph_ctl_find("cpu.turbo_p"), s->turbo);
     if (s->user_epp) { ph_ctl_apply(ph_ctl_find("power.epp"), s->user_epp); ph_ctl_apply(ph_ctl_find("cpu.parkmin"), 20); }
     for (int i = 0; i < 20; i++) plant(50);
@@ -1273,7 +1278,7 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
 
     best b = oracle(s->target);
     double shortf = stat_all > 0 ? stat_short / stat_all : 0;
-    int floor_ok = s->hybrid ? min_p >= 2 && min_e >= 1 : min_total >= 2;
+    int floor_ok = s->hybrid ? min_e >= 1 && min_total >= 2 : min_total >= (NP + 1) / 2;
     int f_frames = s->reachable && shortf > 0.03, f_power = s->reachable && !s->quit_s && p > b.p * 1.12;
     int f_churn = s->dur_s >= 400 && churn > s->dur_s / 40;   /* a short run is still searching */
     int f_user = s->user_pmax && max_p > (s->user_pmax * NP + 99) / 100;
@@ -1339,7 +1344,7 @@ static int texts_fit(void)
     S = &none;
     machine(1);
     running = 1;
-    for (int trial = TK_NONE; trial <= TK_UNC; trial++)
+    for (int trial = TK_NONE; trial <= TK_ALL; trial++)
         for (int i = 0; i < 8; i++) {
             st = (ph_auto_state){ .fps = 188, .target = 188, .cpu_mhz = 5800, .gpu_mhz = i & 1 ? 2800 : 0,
                                   .bottleneck = i & 2 ? 1 : 2, .power_mw = i & 4 ? 88800 : 188000, .cores = 20, .cores_on = 20,
@@ -1422,9 +1427,9 @@ static int kept(void)
     enter(L"g\x00E4ME 39.exe", 60, T + AWAY_MS * 9);
     int near_ = dc.cur >= 2390 && dc.cur <= 2600 && dg.cur >= 1195 && dg.cur <= 1300;
     enter(L"G\x00E4me 39.exe", 40, T + AWAY_MS * 9);
-    int other = dc.cur == dc.ceil && dg.cur == dg.ceil;
+    int other = dc.cur == dc.soft && dg.cur == dg.soft;
     enter(L"G\x00E4me 2.exe", 60, T + AWAY_MS * 9);
-    int old = dc.cur == dc.ceil;
+    int old = dc.cur == dc.soft;
     /* a line that someone has edited */
     cfg_set_str(MEMO_SEC, "0", "60 0 99999999999 -5 1 1 1 1 broken.exe");
     cfg_set_str(MEMO_SEC, "1", "60 0 1");

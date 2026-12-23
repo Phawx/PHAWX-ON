@@ -401,6 +401,8 @@ typedef struct ph_fps {
     float  ft_p99_ms;
     float  gpu_busy_ms;  /* PresentMon only, else 0 */
     float  cpu_busy_ms;  /* PresentMon only, else 0 */
+    float  gpu_p95, cpu_p95;    /* what 19 of 20 frames in 2 s stay under, 0 = not known */
+    float  ft_now, cpu_now, gpu_now;    /* the frame time and the busy times of the newest frames (six, less an odd one), 0 = not known */
     uint32_t frames;     /* monotonically increasing */
     int    source;       /* 0 none, 1 PresentMon, 2 ETW */
     int    game;         /* AutoTDP may tune for it: it covers its screen, or it has a saved profile */
