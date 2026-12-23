@@ -1567,10 +1567,13 @@ static void layout_tabs(HDC m)
     tab_fit(w, ntabs, at, pw, S(7), tab_l, tab_r);
 }
 
+/* the footer says nothing of a row that is scrolled away */
+static ph_ctl *seen_row(void) { return sel >= 0 && sel < nrows && in_view(sel) ? rows[sel] : NULL; }
+
 /* why the selected row's value is not in force, else what the row does; the colour, 0 = nothing to say */
 static COLORREF foot_help(wchar_t *b, int n)
 {
-    ph_ctl *c = cur();
+    ph_ctl *c = seen_row();
     b[0] = 0;
     if (!c || conf) return 0;
     if (c->failed && vact(c) && in_force(c)) { ph_why_not(c, b, n); return C_DANGER; }
@@ -1581,7 +1584,7 @@ static COLORREF foot_help(wchar_t *b, int n)
 /* what the selected row reacts to, and how to close the menu */
 static void foot_hint(wchar_t *b, int n)
 {
-    ph_ctl *c = cur();
+    ph_ctl *c = seen_row();
     int pad = input_has_pad(), pin = c && ph_ctl_pinnable(c), pinned = pin && pin_has(c->key), hold = c && resettable(c);
     const wchar_t *t = L"LB / RB pages  \x00B7  B closes";
     if (conf) t = pad ? L"A confirms  \x00B7  B cancels" : L"";

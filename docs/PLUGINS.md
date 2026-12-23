@@ -331,7 +331,7 @@ A control is one row in the overlay. Register it with `host->add_control` during
 
 `host->add_clock` registers a CPU (`PHX_CLOCK_CPU`) or GPU (`PHX_CLOCK_GPU`) clock that AutoTDP can raise and lower between `min_mhz` and `max_mhz`.
 
-- **Which domain is used.** For the CPU, AutoTDP uses the domain with the highest `prio` (clamped to 0..100; Phawx ON's own domains use 10–30). For the GPU, the user picks one under **Quick → GPU clock control**, which is listed only when there are two or more GPU domains; the highest `prio` is the default. The choice is saved by `name`.
+- **Which domain is used.** For the CPU, AutoTDP uses the domain with the highest `prio` (clamped to 0..100; Phawx ON's own domains use 10–30). For the GPU, the user picks one under **Quick → GPU to control**, which is listed only when there are two or more GPU domains; the highest `prio` is the default. The choice is saved by `name`.
 - **Callbacks.** `set_max` (required) caps the clock; one that fails is tried again once a second. `reset` removes the cap. It is optional: without it the host calls `set_max(max_mhz)` instead, whenever the cap comes off (no game in front, AutoTDP stops, **CPU max clock** or **GPU max clock** goes back to *Auto*, exit). `cur` (current MHz) feeds the overlay's live line while AutoTDP is off. `util` (busy %) improves AutoTDP's bottleneck detection. `set_min` is reserved and never called.
 - **Range.** `0 <= min_mhz < max_mhz <= 20000`; `step_mhz` 0 means 50.
 - **Threads.** `set_max` and `reset` run on AutoTDP's worker while AutoTDP runs, on the UI thread for the max clock rows, a GPU domain switch and when AutoTDP stops, and on the exit thread. The worker has a 64 KiB stack, so keep large buffers off the stack.

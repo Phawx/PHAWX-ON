@@ -1468,6 +1468,16 @@ static void test_tweaks(void)
     CHECK(set("sys.gamemode", 0) == 0 && dw(HKEY_CURRENT_USER, GB, L"AutoGameModeEnabled") == 0);
     reset("sys.gamemode");
     CHECK(dw(HKEY_CURRENT_USER, GB, L"AutoGameModeEnabled") == -1 && journal() == 0);
+    /* the Guide button and Game Bar; the clock in UTC is only there or not there */
+    CHECK(set("sys.guidebar", 0) == 0 && dw(HKEY_CURRENT_USER, GB, L"UseNexusForGameBarEnabled") == 0);
+    reset("sys.guidebar");
+    CHECK(dw(HKEY_CURRENT_USER, GB, L"UseNexusForGameBarEnabled") == -1);
+#define TZ L"SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation"
+    CHECK(set("sys.utc", 1) == 0 && dw(HKEY_LOCAL_MACHINE, TZ, L"RealTimeIsUniversal") == 1);
+    reset("sys.utc");
+    CHECK(dw(HKEY_LOCAL_MACHINE, TZ, L"RealTimeIsUniversal") == -1 && journal() == 0);
+    ph_ctl *ms = ph_ctl_find("sys.nomodernstandby");
+    CHECK(!ms || (ms->desc && wcsstr(ms->desc, L"Sleep is then gone")));      /* the question says what can happen */
     /* on exit it goes back and stays saved; what needs a Windows restart stays, and can be undone in a later run */
     set("sys.gamemode", 0);
     set("sys.hags", 1);

@@ -22,7 +22,7 @@ factory; set_hw tune 1; set_hw uv_lock 1; ini "${INI1[@]}"; start; is "voltage" 
 echo "a yes to one value is for that value alone"
 down=("[global]" "app.migrated=1" "uv.wait=1" "uv.down.cpu.uv=-90" "uv.down.gpu.uv=-100" "cpu.uv=-90" "gpu.uv=-100" "ask.cpu.uv=1")
 set_hw tune 1; ini "${down[@]}" "uv.found=cpu.uv -45 -70 -80 3500"; start; ctl toggle; sleep 1; n=$(wc -l <"$HW/log.txt")
-for i in 1 2 3 4; do ctl nav 1; done; ctl nav 4; sleep 0.5; shot offer; ctl nav 3; ctl nav 4; sleep 1; shot after
+for i in 1 2 3; do ctl nav 1; done; ctl nav 4; sleep 0.5; shot offer; ctl nav 3; ctl nav 4; sleep 1; shot after
 is "cores" "$(volt 0)" -46; is "the iGPU's stays off" "$(volt 1)" 0; is "nothing deeper on the way" "$(tail -n +$((n + 1)) "$HW/log.txt" | grep -c 'voltage.*-9[0-9]\|voltage.*-10[0-9]')" 0; is "it still waits" "$(cfg global uv.wait)" 1; quit
 start; is "at the next start" "$(volt 0) $(volt 1)" "-46 0"; quit; factory
 echo "while they wait, none goes deeper"

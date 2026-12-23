@@ -4,12 +4,12 @@ curve() { cfg global dev.fancurve; }
 B='HKLM\HARDWARE\DESCRIPTION\System\BIOS'; wine reg add "$B" /v SystemManufacturer /d GPD /f >/dev/null 2>&1; wine reg add "$B" /v SystemProductName /d G1617-01 /f >/dev/null 2>&1
 echo "a slider"
 C=20,25,35,45,65,85,100
-ini "[global]" "app.migrated=1" "app.advanced=1" "dev.fanmode=3" "dev.fancurve=$C" "power.boost=6"; start; ctl toggle; sleep 1
-ctl mouse 250 362 252 300; sleep 0.8; is "a swipe that starts on the track" "$(pl1)" 15
-ctl mouse 190 362; sleep 0.8; is "a tap on it" "$(pl1)" 19; ctl mouse 190 362 158 364; sleep 0.8; is "a drag along it" "$(pl1)" 16
-echo "the arrow at the end of a list"; ctl mouse 374 704; sleep 2.5; is "Boost mode stays on its last entry" "$(cfg global power.boost)" 6
+ini "[global]" "app.migrated=1" "app.advanced=1" "app.started=1" "dev.fanmode=3" "dev.fancurve=$C" "power.boost=6"; start; ctl toggle; sleep 1
+ctl mouse 250 350 252 288; sleep 0.8; is "a swipe that starts on the track" "$(pl1)" 15
+ctl mouse 190 350; sleep 0.8; is "a tap on it" "$(pl1)" 19; ctl mouse 190 350 158 352; sleep 0.8; is "a drag along it" "$(pl1)" 16
+echo "the arrow at the end of a list"; ctl mouse 374 692; sleep 2.5; is "Boost mode stays on its last entry" "$(cfg global power.boost)" 6
 echo "a fan curve"      # Z: where its 0 % line is; 60 degrees is at x 217
-D=20; Z=1024
+D=20; Z=1008
 ctl nav 7; ctl nav 7; ctl nav 7; for i in $(seq $D); do ctl nav 1; done; sleep 0.5; shot curve
 ctl mouse 240 $((Z-14)) 240 $((Z+20)); sleep 0.5; is "a swipe beside the points" "$(curve)" $C; ctl nav 0; ctl nav 1; sleep 0.3      # it scrolls
 ctl mouse 240 $((Z-14)); sleep 0.5; is "a tap beside them" "$(curve)" $C
