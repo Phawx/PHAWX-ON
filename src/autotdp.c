@@ -2,23 +2,22 @@
 #include <powrprof.h>
 #include <string.h>
 
-
 /* AutoTDP ("Phawx ON"): hold the frame rate PresentMon reports at the target with
    as little power as the machine will do it on.
 
    What it moves:
-   - the CPU and GPU clock caps: up at once when frames fall short, down a step at a
-     time while the frame rate holds. Where there is no GPU clock to move, the TDP takes
-     its place (ph_tdp_clk): slowing only the CPU would hand its power to the GPU;
-   - how many cores Windows may keep unparked, per core type (CPMAXCORES);
+   - the CPU and GPU clock caps, straight to what a frame needs (steer): the time that the
+     CPU and the GPU worked on it says how much slower each could be. The GPU makes the frame
+     rate, as long as it has clock to give; the CPU stays a little ahead of it, below the
+     clocks where its voltage climbs, and goes there only when it is the limit. Where there is
+     no GPU clock to move, the TDP takes its place (ph_tdp_clk);
+   - how many cores Windows may keep unparked, per core type (CPMAXCORES), P-cores first;
    - EPP, how eagerly the CPU clocks up inside the cap;
    - the uncore clock (Intel), which costs power that few games need.
-   All of them are judged by what the machine then draws: the battery's discharge
-   rate (the whole machine) while it runs on battery, the CPU package or APU and a
-   discrete GPU otherwise. A lower clock is kept unless the draw goes up. Fewer cores
-   or a higher EPP is a trial: the clocks may catch up with it, and it is kept only
-   if the machine then draws clearly less at the same frame rate. Only one thing is
-   tried at a time, so each change is measured on its own.
+   The last three are tried once the clocks have come to rest, and judged by what the machine
+   then draws: the battery's discharge rate (the whole machine) while it runs on battery, the
+   CPU package or APU and a discrete GPU otherwise. A trial is kept only if that is clearly
+   less at the same frame rate, which the clocks go on holding meanwhile.
 
    A target out of reach is replaced by what the machine does reach (cap_target). The
    part that limits it stays at full speed then and only the other one is slowed: under
@@ -950,7 +949,8 @@ enum { BY_UNKNOWN, BY_CPU, BY_GPU, BY_GAME };
 static int tr_begin(int kind, int mode, const int *to, uint64_t now, float low1, int settle, int meas)
 {
     uint64_t a = now > (uint64_t)meas ? now - (uint64_t)meas : 0;
-    pw_ref = tr.ref = pw_n ? pw[(pw_i - 1 + PW_N) % PW_N].work : 0.0f;
+    /* a slower uncore makes the same frame more work for the GPU: that is part of what it costs */
+    pw_ref = tr.ref = pw_n && to[KN_UNC] == kn[KN_UNC].cur ? pw[(pw_i - 1 + PW_N) % PW_N].work : 0.0f;
     tr.bs_ok = pw_stat(1, a, now, &tr.bs) == 0;
     tr.bp_ok = pw_stat(0, a, now, &tr.bp) == 0;
     pw_ref = 0.0f;
@@ -980,9 +980,9 @@ static int tr_begin(int kind, int mode, const int *to, uint64_t now, float low1,
     return 1;
 }
 
-/* why: 0 = the power, 1 = the frames */
 static int unc_gpu;                 /* the GPU's clock when the uncore's was last proven, 0 = not known */
 
+/* why: 0 = the power, 1 = the frames */
 static void tr_end(int keep, int why, uint64_t now)
 {
     if (keep && tr.from[KN_UNC] != tr.to[KN_UNC]) unc_gpu = dg.d && !dg.mw ? dg.cur : 0;
@@ -1097,7 +1097,10 @@ static void memo_get(const wchar_t *exe, int target)
         for (int k = 0; k < KN_N; k++) {
             int lo = IMIN(kn[k].home, kn[k].limit), hi = IMAX(kn[k].home, kn[k].limit);
             if (k == KN_EPP && m->v[2 + k] < EPP_HOME) kn[k].home = lo = 0;
-            if (kn[k].on && (dg.d ? m->mw == dg.mw : m->mw < 0)) kn[k].cur = PH_CLAMP(m->v[2 + k], lo, hi);
+            if (kn[k].on && (dg.d ? m->mw == dg.mw : m->mw < 0)) {
+                kn[k].cur = PH_CLAMP(m->v[2 + k], lo, hi);
+                kn[k].won = kn[k].cur != kn[k].home ? kn[k].cur + 1 : 0;
+            }
         }
         ph_log("autotdp: starting where this game was last time");
         break;
@@ -1390,7 +1393,7 @@ static uint64_t chain_t;            /* a game that does the CPU's and the GPU's 
    own floor. Where a screen or a limiter holds the frames, both go by their slower frames. */
 static int steer(uint64_t now, const ph_fps *f, float eff, float rate, float cs_, float gs, int below)
 {
-    float T = 1000.0f / eff, goal = eff * (1.0f + 0.005f), fill = 0.90f;
+    float T = 1000.0f / eff, goal = eff * 1.005f, fill = 0.90f;
     float cms = cs_ * 1000.0f / f->fps, gms = gs * 1000.0f / f->fps;     /* what a frame costs each */
     uint64_t last = last_change;
     static uint64_t up_t;
@@ -1574,7 +1577,6 @@ static void retarget(int lower)
     tr_cancel();
     cap_target = 0.0f;
     if (!lower) return;
-    dc.bad = dg.bad = 0;
     for (int i = 0; i < KN_N; i++) kn[i].bad_t = kn[i].next_t = 0;
 }
 
@@ -1599,6 +1601,9 @@ static void enter(const wchar_t *exe, int target, uint64_t now)
     dc.cur = dc.soft;
     dg.cur = dg.soft;
     kn_reset();
+    squeeze = 0.0f;
+    sq_t = chain_t = lid_t = 0;
+    unc_gpu = 0;
     cap_target = 0.0f;
     for (int i = 0; i < 2; i++)
         if (away[i].t && now - away[i].t < AWAY_MS && away[i].target == target && !lstrcmpiW(away[i].exe, exe)) {
