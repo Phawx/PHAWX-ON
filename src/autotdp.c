@@ -2182,7 +2182,7 @@ int autotdp_live(const ph_ctl *c, int32_t *out)
     else if (k >= 0 && strncmp(c->key, "cpu.cores", 9) == 0) { v = s.cores_c[k]; kind = k ? TK_CORE1 : TK_CORE0; }
     if (v < 0) return 0;
     *out = v;
-    return s.fps > 0.0f && s.trial == kind ? 2 : 1;
+    return s.fps > 0.0f && kind && (s.trial == kind || s.trial == TK_ALL) ? 2 : 1;
 }
 
 /* ---------- control callbacks ---------- */
@@ -2530,6 +2530,7 @@ static void fmt_power(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 
 /* the numbers after the others, as the place in the list is what is saved */
 static const wchar_t *const target_ch[] = { L"Refresh rate", L"Half refresh", L"Custom", L"30 FPS", L"40 FPS", L"60 FPS", NULL };
+static const uint8_t target_sh[] = { TG_NUM, TG_NUM + 1, TG_NUM + 2, TG_HALF, TG_RATE, TG_CUSTOM };
 static const wchar_t *const epp_ch[] = { L"Windows", L"0 (costs power)", L"Tune for power", NULL };
 static const wchar_t *gpu_ch[9];
 
@@ -2541,7 +2542,7 @@ static ph_ctl ctls[K_COUNT] = {
     [K_ON] = { .key = "auto.on", .label = L"AutoTDP", .type = CT_TOGGLE, .page = PG_QUICK, .order = 1,
                .flags = CF_PROFILE, .set = set_on, .get = get_on, .fmt = fmt_onoff },
     [K_TARGET] = { .key = "auto.target", .label = L"Target", .type = CT_CHOICE, .page = PG_QUICK, .order = 2,
-                   .flags = QK, .choices = target_ch, .set = set_target },
+                   .flags = QK, .choices = target_ch, .shown = target_sh, .set = set_target },
     [K_FPS] = { .key = "auto.fps", .label = L"Target FPS", .type = CT_SLIDER, .page = PG_QUICK, .order = 3,
                 .flags = QK | CF_HIDDEN, .min = 20, .max = 240, .step = 1, .def = 60, .unit = L"FPS",
                 .fmt = fmt_fps, .set = set_fps },

@@ -68,6 +68,7 @@ struct ph_ctl {
     const wchar_t     *unit;
     const wchar_t     *desc;      /* optional: the confirmation text of a CF_DANGER / CF_CONFIRM row (not shown otherwise) */
     const wchar_t *const *choices; /* CT_CHOICE labels, NULL terminated */
+    const uint8_t     *shown;     /* optional: the places of all choices in the order to step through them; saved are the places */
     ph_get_fn          get;       /* optional: read current hardware value */
     ph_set_fn          set;       /* apply value; returns 0 on success */
     ph_fmt_fn          fmt;       /* optional custom value formatter */

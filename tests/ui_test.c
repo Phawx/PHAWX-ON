@@ -333,6 +333,13 @@ int main(void)
     ui_nav(IN_RIGHT | 50 << 8); CHECK(pend_v == 6);                     /* a value that needs care never jumps */
     pend = NULL;
 
+    printf("a list in another order than it is saved in\n");
+    static const uint8_t sh[] = { 2, 0, 1 };
+    t[4].shown = sh; t[4].val = 0; sel = row(&t[4]);
+    ui_nav(IN_LEFT); CHECK(t[4].val == 2); ui_nav(IN_LEFT); CHECK(t[4].val == 2);
+    ui_nav(IN_RIGHT); ui_nav(IN_RIGHT); CHECK(t[4].val == 1); ui_nav(IN_RIGHT); CHECK(t[4].val == 1);
+    t[4].shown = NULL; t[4].val = 0;
+
     printf("a row that shows what holds now\n");
     sel = row(&t[8]); apply_val(&t[8], 2, 0); CHECK(!t[8].active && state == 2);
     state = 0; refresh_hw(1); value_text(row(&t[8]), b, 128); TEXT_IS(b, L"1 s"); CHECK(!holdable(&t[8]));
