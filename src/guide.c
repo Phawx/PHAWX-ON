@@ -19,6 +19,7 @@ static const char help[] =
     H("ryzenadj.stapm", "Lower saves power; too low and the frame rate drops")
     H("cpu.tdpboost", "Lower saves power; loading takes a little longer")
     H("tdp.preset", "The lowest that still holds your FPS saves the most")
+    H("auto.keep", "AutoTDP still goes lower, never above these")
     H("auto.cpumax", "Lower saves power; too low and busy scenes stutter")
     H("auto.gpumax", "Lower saves power; too low and the frame rate drops")
     H("auto.gpudomain", "The GPU that AutoTDP and GPU max clock slow down")
@@ -179,6 +180,11 @@ static int no_drv(void) { return !drv_ok(); }
 static int no_pm(void) { return !fps_status(); }
 static int no_auto(void) { return !used("auto.on"); }
 static int no_target(void) { return !used("auto.target") && !used("auto.fps"); }
+static int no_follow(void)
+{
+    ph_ctl *t = ph_ctl_find("auto.target");
+    return t && t->active && t->val > 1 && shown("display.follow") && !used("display.follow");
+}
 static int no_gpu(void) { return shown("gpu.igpufix") && !used("gpu.igpufix"); }
 static int no_test(void) { return shown("auto.testclk") && !shown("auto.testforget"); }
 static int no_uv(void)
@@ -192,6 +198,7 @@ static const struct { int (*open)(void); const wchar_t *next; const char *key; u
     { no_pm, L"Next: get PresentMon, for the FPS", NULL, PG_PLUGINS },
     { no_auto, L"Next: turn on AutoTDP", "auto.on", PG_QUICK },
     { no_target, L"Next: pick a target, like 40 FPS", "auto.target", PG_QUICK },
+    { no_follow, L"Next: a screen that follows the target", "display.follow", PG_QUICK },
     { no_gpu, L"Next: let AutoTDP slow the GPU", "gpu.igpufix", PG_GPU },
     { no_test, L"Next: run Test clocks", "auto.testclk", PG_CPU },
     { no_uv, L"Next, if you like: an undervolt", "uv.find", PG_CPU },

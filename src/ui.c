@@ -849,6 +849,16 @@ static void switch_tab(int d)
 
 static ph_ctl *cur(void) { return (sel >= 0 && sel < nrows) ? rows[sel] : NULL; }
 
+/* the choice before (-1) or after (1) v, out of the range where there is none */
+static int32_t choice_by(const ph_ctl *c, int32_t v, int d)
+{
+    if (!c->shown) return v + d;
+    int i = 0;
+    while (i < c->max && c->shown[i] != v) i++;
+    i += d;
+    return i < 0 || i > c->max ? -1 : c->shown[i];
+}
+
 static void step_choice(ph_ctl *c, int32_t v)
 {
     if (v < c->min || v > c->max) return;
@@ -888,7 +898,7 @@ static void adjust(int d, int rep)
         if (ph_ctl_acts(c) ? b == v : vget(c, &cv) && cv == v) return;
         apply_val(c, v, 0);
         break;
-    case CT_CHOICE: step_choice(c, b + d); break;
+    case CT_CHOICE: step_choice(c, choice_by(c, b, d)); break;
     case CT_CURVE:
         cpt = PH_CLAMP(cpt + d, 0, FAN_PTS - 1);
         break;
@@ -913,7 +923,7 @@ static void activate(void)
     switch (c->type) {
     case CT_TOGGLE: apply_val(c, !b, 0); break;
     /* no jump from the end of a list to its start, except between two */
-    case CT_CHOICE: step_choice(c, b == c->max && c->max - c->min == 1 ? c->min : b + 1); break;
+    case CT_CHOICE: step_choice(c, b == c->max && c->max - c->min == 1 ? c->min : choice_by(c, b, 1)); break;
     case CT_ACTION: apply_val(c, c->val, 0); break;
     case CT_CURVE: cedit = cedit == c ? NULL : c; break;
     }
@@ -1422,9 +1432,9 @@ static void draw_row(HDC m, int i, int y)
         draw_label(m, f_body, lc, c, x0, lt, vx - S(8), lb);
         if (two) text(m, f_small, tone_color(tone), sub, x0, st, vx - S(8), sb, DT_LEFT);
         int32_t cv = pend == c ? pend_v : base_val(i);
-        text(m, f_body, lk || cv <= c->min ? C_TRACK : C_DIM, L"\x2039", vx, y, vx + aw, y + h, DT_LEFT);
+        text(m, f_body, lk || choice_by(c, cv, -1) < c->min ? C_TRACK : C_DIM, L"\x2039", vx, y, vx + aw, y + h, DT_LEFT);
         if (vw) text(m, vf, vc, v, vx + aw, y, x1 - aw, y + h, DT_CENTER);
-        text(m, f_body, lk || cv >= c->max ? C_TRACK : C_DIM, L"\x203A", x1 - aw, y, x1, y + h, DT_RIGHT);
+        text(m, f_body, lk || choice_by(c, cv, 1) < c->min || choice_by(c, cv, 1) > c->max ? C_TRACK : C_DIM, L"\x203A", x1 - aw, y, x1, y + h, DT_RIGHT);
         break;
     }
     case CT_ACTION: {
@@ -2122,8 +2132,8 @@ static void tap(int x, int y)
     if (c->type == CT_CHOICE) {
         int aw = S(24);
         int32_t v = pend == c ? pend_v : base_val(i);
-        if (x >= row_vx[i] - S(8) && x < row_vx[i] + aw) step_choice(c, v - 1);
-        else if (x >= pw - S(PAD) - aw) step_choice(c, v + 1);
+        if (x >= row_vx[i] - S(8) && x < row_vx[i] + aw) step_choice(c, choice_by(c, v, -1));
+        else if (x >= pw - S(PAD) - aw) step_choice(c, choice_by(c, v, 1));
         else activate();
     } else if (c->type == CT_TOGGLE || c->type == CT_ACTION) {
         activate();

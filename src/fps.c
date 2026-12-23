@@ -39,6 +39,7 @@ static struct {
 
 #define RING      1024
 #define RMASK     (RING - 1)
+#define NOW_N     5             /* pairs of frames that ph_fps.ft_now goes by: one odd frame among them does not count */
 #define POLL_MS   50
 #define IDLE_MS   500       /* with no game drawing: only looks at what is in front */
 #define BATCH     128
@@ -75,7 +76,7 @@ static volatile LONG profiles_new;      /* a profile was saved: look again */
 static wchar_t   cur_exe[64];
 static uint64_t  fg_check, track_retry, track_t, sess_retry;
 static int       errs;
-static float     scratch[RING];
+static float     scratch[RING], busy2[2][RING];
 
 static int under_dir(const wchar_t *path, const wchar_t *dir)
 {
@@ -479,8 +480,9 @@ static void publish(int running)
             s.fps_fast = win_fps(now, stalled, 150.0, 6, 1);
             s.frametime_ms = back(0)->ft;
             int64_t w05 = back(0)->qpc - (int64_t)(qpf / 2), w3 = back(0)->qpc - (int64_t)(qpf * 3);
+            int64_t w2 = back(0)->qpc - (int64_t)(qpf * 2);
             double cs = 0, gs = 0;
-            int cn = 0, gn = 0, n = 0;
+            int cn = 0, gn = 0, n = 0, c2 = 0, g2 = 0;
             for (int i = 0; i < rcount - 1; i++) {
                 frame *f = back(i);
                 if (f->qpc <= w3) break;
@@ -488,8 +490,27 @@ static void publish(int running)
                     if (f->cpu >= 0) { cs += f->cpu; cn++; }
                     if (f->gpu >= 0) { gs += f->gpu; gn++; }
                 }
+                if (f->qpc > w2) {
+                    if (f->cpu >= 0) busy2[0][c2++] = f->cpu;
+                    if (f->gpu >= 0) busy2[1][g2++] = f->gpu;
+                }
                 if (f->ft > 0) scratch[n++] = f->ft;
             }
+            if (rcount > NOW_N + 1) {
+                /* two by two: generated frames come unevenly, one short and one long */
+                float m[3][NOW_N];
+                for (int i = 0; i < NOW_N; i++) {
+                    frame *a = back(i), *b = back(i + 1);
+                    m[0][i] = (a->ft + b->ft) / 2;
+                    m[1][i] = (a->cpu + b->cpu) / 2;
+                    m[2][i] = (a->gpu + b->gpu) / 2;
+                }
+                s.ft_now = select_k(m[0], NOW_N, NOW_N / 2);
+                s.cpu_now = select_k(m[1], NOW_N, NOW_N / 2);
+                s.gpu_now = select_k(m[2], NOW_N, NOW_N / 2);
+            }
+            s.cpu_p95 = c2 >= 10 ? select_k(busy2[0], c2, c2 * 95 / 100) : 0.0f;
+            s.gpu_p95 = g2 >= 10 ? select_k(busy2[1], g2, g2 * 95 / 100) : 0.0f;
             s.cpu_busy_ms = cn ? (float)(cs / cn) : 0.0f;
             s.gpu_busy_ms = gn ? (float)(gs / gn) : 0.0f;
             if (n >= 10) {

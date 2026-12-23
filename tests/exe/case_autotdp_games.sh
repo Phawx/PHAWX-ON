@@ -8,7 +8,7 @@ start; app browser; front browser; sleep 5
 c=$(freqcap); ok "no clock cap ($c MHz)" [ "$c" = 0 -o "$c" -ge 5100 ]; is "EPP" "$(epp)" 33
 echo "a full-screen game is tuned, soon after it comes to the front"
 set_hw full 1; app game1; front browser; sleep 2; is "EPP back in the window" "$(epp)" 33
-t=$(date +%s%N); ctl fg game1; while [ "$(epp)" != 0 ] && [ $(($(date +%s%N) - t)) -lt 5000000000 ]; do sleep 0.1; done
+t=$(date +%s%N); ctl fg game1; while [ "$(epp)" != 50 ] && [ $(($(date +%s%N) - t)) -lt 5000000000 ]; do sleep 0.1; done
 ms=$((($(date +%s%N) - t) / 1000000)); ok "tuned within 2 s, with the time to switch ($ms ms)" [ $ms -lt 2000 ]
 sleep 14; c=$(freqcap); ok "clock lowered ($c MHz)" [ "$c" -gt 0 -a "$c" -lt 4700 ]
 echo "one stutter"

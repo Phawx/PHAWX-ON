@@ -1017,12 +1017,17 @@ static void test_tdp_clk(void)
     set("cpu.tdp", 12000);
     CHECK(all_limits(5000) && !t->get(t, &v) && v == 12000 && !b->get(b, &w) && w == 12000);
     reset("cpu.tdp");
-    /* the chip refuses when AutoTDP lets go: it says so, "all of the TDP" is no way around, and the watch makes up for it */
+    /* All of the TDP: the firmware's bursts above it cost watts that no frame needs, the user's own rows count */
+    CHECK(d->set_max(d, d->max_mhz) == 0 && all_limits(15000));
+    set("cpu.boostplus", 5000);
+    d->set_max(d, 5000);
+    CHECK(d->set_max(d, d->max_mhz) == 0 && smu_v[S_STAPM_LIMIT] == 15000 && smu_v[S_FAST_LIMIT] == 20000);
+    reset("cpu.boostplus");
+    CHECK(d->set_max(d, 5000) == 0);
+    /* the chip refuses when AutoTDP lets go: it says so, and the watch makes up for it */
     now_ms += 60000;
     sfail = 4;
     CHECK(d->reset(d) != 0 && all_limits(5000) && !t->get(t, &v) && v == 15000);
-    sfail = 4;
-    CHECK(d->set_max(d, d->max_mhz) != 0 && all_limits(5000));
     watch_for(60000);
     CHECK(smu_clean() && journal() == 0 && d->reset(d) == 0);
     watch_for(60000);
@@ -1030,7 +1035,7 @@ static void test_tdp_clk(void)
     d->set_max(d, 5000);
     sfail = 4;
     d->reset(d);
-    CHECK(d->set_max(d, d->max_mhz) == 0 && smu_clean());           /* the bursts too */
+    CHECK(d->reset(d) == 0 && smu_clean());         /* the bursts too */
     /* no answer, and it was not done: what is found there then is no original of the firmware */
     now_ms += 60000;
     d->set_max(d, 5000);
@@ -1075,6 +1080,22 @@ static void test_tdp_clk(void)
     CHECK(!ph_tdp_clk());
     set("cpu.tdp", 15000);
     CHECK(ph_tdp_clk() && d->set_max(d, 6000) == 0 && all_limits(6000) && d->reset(d) == 0 && all_limits(15000));
+    reset("cpu.tdp");
+    /* chips that do not tell their limits: what they are rated for counts until the user sets one, and is what they go back to */
+    smu_fam = AF_VANGOGH;
+    memcpy(smu_v, smu_factory, sizeof smu_v);
+    restart(&bk_amd);
+    CHECK(ph_tdp_clk() == d && d->max_mhz == 15000 && d->rated && !t->active);
+    CHECK(d->set_max(d, 7000) == 0 && all_limits(7000) && d->reset(d) == 0 && all_limits(15000));
+    CHECK(d->set_max(d, 6000) == 0);
+    bk_amd.shutdown();
+    CHECK(all_limits(15000));
+    restart(&bk_amd);
+    set("cpu.tdp", 9000);
+    CHECK(d->max_mhz == 9000 && !d->rated && d->set_max(d, 20000) == 0 && all_limits(9000));
+    d->reset(d);
+    reset("cpu.tdp");
+    smu_fam = AF_PHOENIX;
     auto_on = 0;
     bk_amd.shutdown();
     windows_restarts();

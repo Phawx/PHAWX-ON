@@ -7,6 +7,6 @@ echo "in PawnIO, during a TDP write"
 tuned; start; is "tuned" "$(pl1)" 7; set_hw fault_msrw 1; ctl hk 2; ok "it ended" gone; is "the fault happened" "$(logged FAULT)" 1; clean; factory
 echo "in NVIDIA's library while AutoTDP runs, which then hangs for every other thread"
 set_hw fps 5a; set_hw cpubusy 1e; set_hw gpubusy 14
-tuned; start; app game1; app browser; front game1; sleep 5; set_hw hang_nv 1; set_hw fault_nv 1; ok "it ended" gone; is "the fault happened" "$(logged FAULT)" 1; clean; is "GPU power" "$(get_hw nv_plim 80000)" 60000; factory
+tuned; start; app game1; app browser; front game1; sleep 5; set_hw hang_nv 1; set_hw fault_nv 1; set_hw gpubusy 60; set_hw fps 28; ok "it ended" gone; is "the fault happened" "$(logged FAULT)" 1; clean; is "GPU power" "$(get_hw nv_plim 80000)" 60000; factory
 echo "an ordinary crash"
 tuned; start; ctl crash; ok "it ended" gone; clean; is "GPU power" "$(get_hw nv_plim)" 80000; factory

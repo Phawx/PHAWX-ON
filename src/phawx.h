@@ -68,6 +68,7 @@ struct ph_ctl {
     const wchar_t     *unit;
     const wchar_t     *desc;      /* optional: the confirmation text of a CF_DANGER / CF_CONFIRM row (not shown otherwise) */
     const wchar_t *const *choices; /* CT_CHOICE labels, NULL terminated */
+    const uint8_t     *shown;     /* optional: the places of all choices in the order to step through them; saved are the places */
     ph_get_fn          get;       /* optional: read current hardware value */
     ph_set_fn          set;       /* apply value; returns 0 on success */
     ph_fmt_fn          fmt;       /* optional custom value formatter */
@@ -122,6 +123,7 @@ typedef struct ph_clk {
     int  fixed;                                   /* set_max fixes the clock instead of capping it; `cur` then shows whether it follows */
     uint16_t vendor;                              /* a GPU's PCI vendor, 0 = not known: whose adapter Test clocks loads */
     uint8_t igpu;                                 /* it is the integrated one */
+    uint8_t rated;                                /* the TDP in force cannot be read: max_mhz is what the chip is rated for */
     void (*refused)(struct ph_clk *d);            /* optional: the hardware takes the value but does not follow it */
     const unsigned int *list;                     /* optional: the only clocks it takes, the highest first */
     int  nlist;
@@ -401,6 +403,8 @@ typedef struct ph_fps {
     float  ft_p99_ms;
     float  gpu_busy_ms;  /* PresentMon only, else 0 */
     float  cpu_busy_ms;  /* PresentMon only, else 0 */
+    float  gpu_p95, cpu_p95;    /* what 19 of 20 frames in 2 s stay under, 0 = not known */
+    float  ft_now, cpu_now, gpu_now;    /* the frame time and the busy times of the newest frames (six, less an odd one), 0 = not known */
     uint32_t frames;     /* monotonically increasing */
     int    source;       /* 0 none, 1 PresentMon, 2 ETW */
     int    game;         /* AutoTDP may tune for it: it covers its screen, or it has a saved profile */
@@ -437,7 +441,8 @@ typedef struct ph_auto_state {
     int   target;             /* what is held: less than `asked` where that is out of reach */
     int   asked;
     int   limit;              /* what keeps it there: 1 the CPU, 2 the GPU, 3 the game, +4 = by the ceiling the user set */
-    int   ceil_mhz, turbo;    /* that ceiling; it is the turbo limit */
+    int   ceil_mhz, turbo;    /* that ceiling; 1 = it is the turbo limit, 2 = the user's max clock */
+    int   easier;             /* out of reach: a lower target that is not, 0 = none */
     float fps;
     int   cpu_util, gpu_util;
     int   bottleneck;     /* 0 none, 1 cpu, 2 gpu */
