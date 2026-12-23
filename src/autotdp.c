@@ -1393,7 +1393,7 @@ static uint64_t chain_t;            /* a game that does the CPU's and the GPU's 
    own floor. Where a screen or a limiter holds the frames, both go by their slower frames. */
 static int steer(uint64_t now, const ph_fps *f, float eff, float rate, float cs_, float gs, int below)
 {
-    float T = 1000.0f / eff, goal = eff * 1.005f, fill = 0.90f;
+    float T = 1000.0f / eff, goal = eff + 0.3f, fill = 0.90f;       /* a hair above, or half of all seconds would be a frame short */
     float cms = cs_ * 1000.0f / f->fps, gms = gs * 1000.0f / f->fps;     /* what a frame costs each */
     uint64_t last = last_change;
     static uint64_t up_t;
@@ -1419,7 +1419,7 @@ static int steer(uint64_t now, const ph_fps *f, float eff, float rate, float cs_
             /* A screen shows a frame that is only a little late a whole refresh later, so there the slower
                ones must be in time too. With a limiter it is enough if nearly all are: that is found out. */
             if (f->ft_p99_ms > T * 1.5f) { squeeze = 0.0f; sq_t = now + 60000; }
-            else if (below) { squeeze = IMAX(squeeze - 0.05f, 0.0f); sq_t = now + 60000; }
+            else if (below) { squeeze = IMAX(squeeze - 0.04f, 0.0f); sq_t = now + 20000; }
             else if (now > sq_t && now - last > 3000 && squeeze < 0.12f) { squeeze += 0.02f; sq_t = now + 5000; }
             cf = IMAX(cf, cms * cr / (T * (0.95f + squeeze)));
             gf = IMAX(gf, gms * gr / (T * (0.95f + squeeze)));
