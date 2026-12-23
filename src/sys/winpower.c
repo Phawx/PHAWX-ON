@@ -348,6 +348,7 @@ static void ov_back(void)
         if (!(ov.mod & (1u << i)) || ov_set(i, &ov.orig[i])) continue;
         ov.mod &= ~(1u << i);
         jdirty = 1;
+        ph_watch_plan();        /* the mode Windows shows now may hold a cap or a boost mode of ours */
     }
 }
 
@@ -814,7 +815,7 @@ void wp_release(ph_ctl *c)
     { .key = k, .label = l, .type = CT_TOGGLE, .page = pg, .order = o, .flags = fl, .def = dflt, \
       .fmt = fmt_onoff, .get = gen_get, .set = gen_set, .release = wp_release, .ctx = &m, .arg = a }
 #define HD(l, pg, o, fl, a) { .key = NULL, .label = l, .type = CT_HEADER, .page = pg, .order = o, .flags = fl, .arg = a }
-#define SLEEP (CF_OPTIONAL | CF_PROFILE)
+#define SLEEP (CF_OPTIONAL | CF_PROFILE)      /* and all_games, where they are registered */
 #define CO(k, l, o, w, a) \
     { .key = k, .label = l, .type = CT_SLIDER, .page = PG_QUICK, .order = o, .flags = OPTA, .min = 1, .max = 1, \
       .step = 1, .def = 1, .fmt = fmt_cores, .get = cores_get, .set = cores_set, .release = wp_release, .ctx = &w, .arg = a }
@@ -862,17 +863,17 @@ static ph_ctl ctls[] = {
     HD(L"Sleep", PG_SYSTEM, 13, 0, 0),
     SL("power.hibernate", L"Hibernate after sleeping", PG_SYSTEM, 14, SLEEP, 0, 43200, 900, 0, NULL, fmt_after, M_HIBER, A_TWO),
     SL("power.budget", L"Hibernate after battery loss", PG_SYSTEM, 15, SLEEP, 0, 50, 1, 5, L"%", fmt_pct, M_BUDGET, A_OLD | A_TWO),
-    SL("power.unattend", L"Sleep again after waking by itself", PG_SYSTEM, 15, SLEEP, 60, 1800, 60, 120, NULL, fmt_after, M_UNATT, A_TWO),
+    SL("power.unattend", L"Sleep again if it woke by itself", PG_SYSTEM, 15, SLEEP, 60, 1800, 60, 120, NULL, fmt_after, M_UNATT, A_TWO),
     CH("power.sleepnet", L"Network while asleep", PG_SYSTEM, 16, SLEEP, net_ch, 1, M_SBNET, A_TWO),
     CH("power.waketimer", L"Timers that wake the PC", PG_SYSTEM, 17, SLEEP, timer_ch, 1, M_WAKET, A_TWO),
 
     HD(L"Devices", PG_SYSTEM, 18, 0, 0),
-    CH("power.aspm", L"PCI Express power saving", PG_SYSTEM, 19, OPT, aspm_ch, 1, M_ASPM, 0),
+    CH("power.aspm", L"PCIe power saving", PG_SYSTEM, 19, OPT, aspm_ch, 1, M_ASPM, 0),
     CH("power.devidle", L"Idle devices", PG_SYSTEM, 19, OPT | CF_ADVANCED, devidle_ch, 0, M_DEVIDLE, 0),
     SL("power.nvmeidle", L"SSD idle after", PG_SYSTEM, 19, ADV, 0, 2000, 50, 100, NULL, fmt_ms, M_NVMEIDLE, 0),
     SL("power.nvmelat", L"SSD may take to wake", PG_SYSTEM, 19, ADV, 0, 500, 5, 50, NULL, fmt_ms, M_NVMELAT, 0),
     SL("power.nvmeidle2", L"SSD deep idle after", PG_SYSTEM, 19, ADV, 0, 10000, 250, 2000, NULL, fmt_ms, M_NVMEIDLE2, 0),
-    SL("power.nvmelat2", L"SSD may take to wake from that", PG_SYSTEM, 19, ADV, 0, 1000, 10, 100, NULL, fmt_ms, M_NVMELAT2, 0),
+    SL("power.nvmelat2", L"SSD may take from deep sleep", PG_SYSTEM, 19, ADV, 0, 1000, 10, 100, NULL, fmt_ms, M_NVMELAT2, 0),
     SL("power.diskmax", L"SSD power limit", PG_SYSTEM, 19, OPT | CF_ADVANCED, 10, 100, 10, 100, L"%", fmt_pct, M_DISKMAX, 0),
 
     HD(L"Processor tuning", PG_SYSTEM, 20, CF_ADVANCED, 0),
@@ -1249,6 +1250,8 @@ static int wp_init(void)
         }
         if (c->set == plan_set) { pl_ctl = c; c->max = nplans - 1; }
         if (c->ctx == &M_FREQ0 || c->ctx == &M_FREQ1) c->max = maxmhz;
+        /* a PC goes to sleep the same way whatever ran before */
+        c->all_games = c->ctx == &M_HIBER || c->ctx == &M_BUDGET || c->ctx == &M_UNATT || c->ctx == &M_SBNET || c->ctx == &M_WAKET;
         if (!hide && c->type != CT_HEADER) {
             int32_t v;
             if (c->get(c, &v)) hide = 1;

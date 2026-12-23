@@ -269,6 +269,11 @@ static int row_sub(const ph_ctl *c, wchar_t *b, int n)
         else lstrcpynW(b, L"Not in use until you allow it on Quick", n);
         return TONE_BAD;
     }
+    if (u->merged == 2) {
+        uv_text(u, u->before, t, PH_ARRAY(t));
+        ph_swprintf(b, n, L"Off: a game's profile had none. It was %s", t);
+        return TONE_BAD;
+    }
     if (u->merged) { lstrcpynW(b, L"Now one for all games: the smallest", n); return TONE_DIM; }
     lstrcpynW(b, u->sub ? u->sub : u->deepest > 0 ? L"Saves power together with a max GPU clock" : L"Further left is less voltage", n);
     return TONE_DIM;
@@ -492,16 +497,19 @@ void uv_start(void)
 /* ---------- values from 1.7.0 ----------
    It kept undervolts per game and on battery too, and one that a game or the battery held back was
    perhaps held back for a reason. So the one for all is the smallest there was, Default included.
-   Returns how many rows now have another value somewhere than they had. */
+   1.7.0 also wrote "Default" into every game's profile that was saved while none was set.
+   Returns 1 when a row now has another value somewhere than it had, 2 when one is off now. */
 int uv_cfg_loaded(void)
 {
     int k = 0;
     for (int i = 0; i < n_uv; i++) {
         ph_uv *u = list[i];
+        int had = u->row.active ? u->row.val : 0;
         if (!cfg_one_set(&u->row, side(u))) continue;
         ph_log("undervolt: %s is one for every game now: %d", u->key, u->row.active ? (int)u->row.val : u->orig);
-        u->merged = 1;
-        k++;
+        u->before = had;
+        u->merged = had && !u->row.active ? 2 : 1;
+        if (u->merged > k) k = u->merged;
     }
     return k;
 }

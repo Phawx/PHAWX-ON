@@ -2222,8 +2222,13 @@ void autotdp_limits_of_gpu(void)
     if (!cfg_get_str("global", "auto.gpulim", was, sizeof was) || strcmp(was, nm)) cfg_set_str("global", "auto.gpulim", nm);
 }
 
-void autotdp_cfg_loaded(void)
+int autotdp_cfg_loaded(void)
 {
+    /* what the chip can do is the same in every game */
+    static const int rail[] = { K_CPUFLOOR, K_CPUCEIL, K_GPUFLOOR, K_GPUCEIL, K_UNCFLOOR, K_UNCCEIL };
+    int gone = 0;
+    for (int i = 0; i < PH_ARRAY(rail); i++) gone += cfg_drop_sets(ctls[rail[i]].key);
+    if (gone) ph_log("autotdp: %d floors and ceilings kept per game or for battery are gone, the plain ones hold everywhere", gone);
     memo_load();
     follow_soon();
     ph_ctl *c = &ctls[K_GPUDOM];
@@ -2231,14 +2236,15 @@ void autotdp_cfg_loaded(void)
     wchar_t w[128];
     if (!c->active || !cfg_get_str("global", GPUDOM_NAME, name, sizeof name) || !name[0] ||
         !MultiByteToWideChar(CP_UTF8, 0, name, -1, w, PH_ARRAY(w)))
-        return;
+        return gone;
     /* the saved index still names it (two domains can share a name) */
     ph_clk *at = ph_gpu_clk_at(c->val);
-    if (at && at->name && !lstrcmpW(at->name, w)) return;
+    if (at && at->name && !lstrcmpW(at->name, w)) return gone;
     for (int i = 0; i < ph_gpu_clk_count(); i++) {
         ph_clk *d = ph_gpu_clk_at(i);
-        if (d->name && !lstrcmpW(d->name, w)) { c->val = i; return; }
+        if (d->name && !lstrcmpW(d->name, w)) { c->val = i; break; }
     }
+    return gone;
 }
 
 static void fmt_fps(const ph_ctl *c, int32_t v, wchar_t *b, int n)

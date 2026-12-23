@@ -1,3 +1,44 @@
+Phawx ON 1.8
+
+This version fixes what an independent review of 1.7 found, and adds what was still missing next to it. AutoTDP draws less at the same target. It was tried on simulated hardware only: **nothing in it has been confirmed on a real device yet.** Each hardware setting starts at Default, so nothing changes until you set it.
+
+Changed, please read
+- **The TDP is now a real cap.** *Boost TDP* at Default is the same as the TDP. If you set only the TDP before, short bursts above it are gone until you set *Boost TDP*.
+- **Undervolts are the same in every game now.** If you had different ones per game or on battery, the smallest is used everywhere. A game profile that says Default, which 1.7 also wrote by itself, turns it off for all; the row then says what it was.
+- **Floors and ceilings for AutoTDP are the same in every game**, and clocks that *Test clocks* stored in 1.7 could be wrong, so they are dropped at the first start. Run it again.
+
+AutoTDP
+- **Closer to the target.** It settles 1 to 2 % above the target instead of 4 to 5 %, and takes about 2 to 4 % less power in most simulated games. A light game with a low target takes about a fifth less.
+- **Newer AMD handhelds.** While their GPU clock is not in use, AutoTDP lowers the TDP in its place. A game far above its target then takes about 40 % less power in the simulation; 1.7 saved nothing there.
+- With V-Sync fewer frames come late. A single stutter no longer pushes the clocks up.
+- The status says when a target is out of reach, which target would save power, and which ceiling or limit is in the way.
+- Where a game settled is remembered for its next launch.
+- The target goes in steps of one, and *Screen follows the FPS target* picks the lowest refresh rate that shows every frame equally long.
+
+Undervolting and Test clocks
+- New: *Find an undervolt* and *Test my undervolts*. The PC may freeze or restart meanwhile; the next start knows what failed and never sets a value by itself.
+- An undervolt goes down one small step at a time and has to be kept within 10 seconds. After a crash or a failed test it can only be made smaller until you allow it again.
+- *Test clocks* no longer takes a power limit, heat, another program or your own limits for the chip's end.
+- New: a limit for the memory clock on NVIDIA cards from Ampere on, and on Raven, Picasso and Dali; the turbo limit by number of busy cores; Curve Optimizer for single cores (advanced).
+- Fixed in Intel extras: *Race to halt* and *Energy efficient turbo* were swapped.
+
+Power and sleep
+- A TDP or temperature limit that other software changes is put back within seconds, also with the menu closed.
+- EPP, core and clock settings also count when Windows' power mode is not Balanced, and stay when another program switches the power plan.
+- New: *Calm CPU*, the power plan, battery health, Windows' controller input, more SSD settings. Sleep settings can differ on battery.
+- Hibernating after a wake-up in the bag also works on handhelds without a lid.
+
+Presets, hotkeys and profiles
+- A TDP preset no longer comes back over your battery TDP, a game's TDP or a TDP you chose since.
+- Every hotkey can be changed, every action can get a gamepad combination, and two can start your own programs, with your normal rights.
+- Profiles can be seen, deleted and made for programs that are not in front.
+
+Screens
+- New: *More modes* adds resolutions (Radeon and Intel) and refresh rates (Radeon). Intel: the range of the variable refresh rate, within what the screen reports.
+- Scaling settings reach a screen that you plug in later and are not written again when nothing changed. They ask *Keep this mode?*.
+
+If 1.7 was ended in Task Manager, the first start of this version puts back what it had left behind.
+
 Phawx ON 1.7
 
 This version adds Test clocks, undervolting, and the clock, display and sleep controls that were still missing, and AutoTDP uses the new clocks. It was tried on simulated hardware only: **nothing in it has been confirmed on a real device yet.** Each hardware setting starts at Default, so nothing changes until you set it. Exit the old version from its tray icon before you copy the new files.

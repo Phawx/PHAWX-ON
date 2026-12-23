@@ -339,13 +339,17 @@ static void dc_sec_for(const wchar_t *exe, wchar_t *out, int n)
    differs from the file, and keeps the lines of rows that are not here now (a plugin
    that is off, another monitor). */
 
-enum { SV_ALL, SV_GAME, SV_REST, SV_DC };   /* every row; the per-game ones; the others; battery values */
+/* every row; the per-game ones; the others; and the battery values of each */
+enum { SV_ALL, SV_GAME, SV_REST, SV_DC = 4, SV_DC_GAME, SV_DC_REST };
+
+static int per_game(const ph_ctl *c) { return (c->flags & CF_PROFILE) && !c->all_games; }
 
 static int saves(const ph_ctl *c, int what)
 {
-    if (what == SV_DC) return cfg_dc_able(c);
     if (!c->key || (c->flags & CF_NOSAVE) || c->type == CT_ACTION || c->type == CT_INFO || c->type == CT_HEADER) return 0;
-    return what == SV_ALL || (what == SV_GAME) == !!(c->flags & CF_PROFILE);
+    if (what & SV_DC && !cfg_dc_able(c)) return 0;
+    what &= ~SV_DC;
+    return what == SV_ALL || (what == SV_GAME) == per_game(c);
 }
 
 static wchar_t *trim(wchar_t *s)
@@ -455,7 +459,7 @@ static void load_sec(const wchar_t *ws, int what, const ph_ctl *only)
             if (old && x > c->max) on = 0;
             x = PH_CLAMP(x, c->min, c->max);
         }
-        if (what == SV_DC) {
+        if (what & SV_DC) {
             c->dc = on != 0;
             if (on) c->dc_val = x;
         } else {
@@ -471,9 +475,9 @@ static void load_sec(const wchar_t *ws, int what, const ph_ctl *only)
 static int line_for(const ph_ctl *c, int what, wchar_t *b, int n)
 {
     int32_t v;
-    int on = (what != SV_DC || c->dc) && cfg_dc_get(c, what == SV_DC, &v);
+    int on = (!(what & SV_DC) || c->dc) && cfg_dc_get(c, what & SV_DC, &v);
     if (!on && c->held && !c->dirty) return 0;
-    if (!on && what == SV_DC) return -1;
+    if (!on && what & SV_DC) return -1;
     if (!on) lstrcpynW(b, L"d", n);
     else if (c->by_text || c->by_name) lstrcpynW(b, c->choices[v], n);
     else ph_swprintf(b, n, L"%d", (int)v);
@@ -557,12 +561,12 @@ static void load_from(const wchar_t *exe, const ph_ctl *only)
     load_sec(ws, exe ? SV_GAME : SV_ALL, only);
     for (int i = 0, n = ph_ctl_count(); i < n; i++) {
         ph_ctl *c = ph_ctl_at(i);
-        if (only && c != only) continue;
+        if ((only && c != only) || (exe && !per_game(c))) continue;
         c->dc = 0;
         c->dirty = 0;
     }
     dc_sec_for(exe, ws, PH_ARRAY(ws));
-    load_sec(ws, SV_DC, only);
+    load_sec(ws, exe ? SV_DC_GAME : SV_DC, only);
     cfg_dc_use(was);
 }
 
@@ -582,10 +586,8 @@ static void save_to(const wchar_t *exe, int what)
     cfg_open();
     sec_for(exe, ws, PH_ARRAY(ws));
     save_sec(ws, what);
-    if (what != SV_REST) {
-        dc_sec_for(exe, ws, PH_ARRAY(ws));
-        save_sec(ws, SV_DC);
-    }
+    dc_sec_for(exe, ws, PH_ARRAY(ws));
+    save_sec(ws, what | SV_DC);
     for (int i = 0, n = ph_ctl_count(); i < n; i++) {
         ph_ctl *c = ph_ctl_at(i);
         if (!saves(c, what)) continue;
@@ -632,7 +634,7 @@ static ph_was was_of(int i)
     const ph_ctl *c = ph_ctl_at(i);
     ph_was w = { 0 };
     int32_t v;
-    if (!cfg_dc_able(c)) return w;
+    if (!cfg_dc_able(c) || !per_game(c)) return w;
     if (cfg_dc_get(c, 0, &v)) { w.active = 1; w.val = v; }
     if (c->dc && cfg_dc_get(c, 1, &v)) { w.dc = 1; w.dc_val = v; }
     return w;
@@ -683,7 +685,7 @@ static void swap_rows(ph_was *k)
 {
     for (int i = 0, n = ph_ctl_count(); i < n; i++) {
         ph_ctl *c = ph_ctl_at(i);
-        if (!cfg_dc_able(c)) continue;
+        if (!cfg_dc_able(c) || !per_game(c)) continue;
         ph_was w = { c->val, c->dc_val, c->active, c->dc };
         c->val = k[i].val; c->dc_val = k[i].dc_val;
         c->active = (uint8_t)k[i].active; c->dc = (uint8_t)k[i].dc;
@@ -754,6 +756,29 @@ int cfg_one_set(ph_ctl *c, int side)
     c->val = on ? PH_CLAMP(v, c->min, c->max) : c->def;
     c->dirty = 1;
     return 1;
+}
+
+/* A row that is the same everywhere now: the lines of its own that games and the battery had go.
+   Returns how many of them held another value. */
+int cfg_drop_sets(const char *key)
+{
+    const DWORD cch = 32768;
+    char sec[400], a[32], g[32];
+    int k = 0;
+    cfg_open();
+    wchar_t *b = ph_alloc(cch * sizeof(wchar_t));
+    if (!b) return 0;
+    if (!cfg_get_str("global", key, g, sizeof g)) lstrcpyA(g, "d");
+    DWORD r = GetPrivateProfileSectionNamesW(b, cch, ini);
+    for (wchar_t *s = b; r && s < b + r && *s; s += lstrlenW(s) + 1) {
+        if (_wcsnicmp(s, L"dc:game:", 8) && lstrcmpiW(s, L"dc") && _wcsnicmp(s, L"game:", 5)) continue;
+        w2a(s, sec, sizeof sec);
+        if (!cfg_get_str(sec, key, a, sizeof a)) continue;
+        k += a[0] && a[0] != 'd' && strcmp(a, g);
+        cfg_set_str(sec, key, NULL);
+    }
+    ph_free(b);
+    return k;
 }
 
 /* ---------- high limits ask once ---------- */

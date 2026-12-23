@@ -90,6 +90,7 @@ struct ph_ctl {
     uint8_t            by_text : 2;
     uint8_t            by_name : 1;   /* saved by its text too, under its own key: the list is this PC's (power plans) */
     uint8_t            old_index : 1; /* by_text 1: a list position saved by 1.5 still means the same */
+    uint8_t            all_games : 1; /* may have a battery value (CF_PROFILE), but is the same in every game */
     uint8_t            held : 1;      /* ... and the file has a choice that is not offered now */
     uint8_t            two_src : 1;   /* Windows keeps a value for each power source: the row writes both (wp_sources) */
     uint8_t            zero_top : 2;  /* a clock limit (1 CPU, 2 GPU, 3 uncore): 0 is "No limit", past the highest value */
@@ -239,7 +240,8 @@ struct ph_uv {
     /* undervolt.c */
     int     now;                    /* in force */
     int     bad, why, down, slept;  /* the value the graphics driver or a test failed with; Windows went down with; sleep may have dropped it */
-    uint8_t ok, merged;             /* set anew since Windows went down; one value took the place of several */
+    uint8_t ok, merged;             /* set anew since Windows went down; one value took the place of several (2: none did) */
+    int     before;                 /* then: what the plain settings had */
     ph_ctl  row;
 };
 enum { UB_DRIVER = 1, UB_TEST, UB_DOWN };   /* the last: Windows went down in the test */
@@ -261,7 +263,7 @@ void uv_check(void);                /* has a graphics driver lost one? */
 void uv_slept(void);                /* sleep: a value that is gone now is no sign of a crash */
 void uv_fail(ph_uv *u, int why);    /* off until the user allows it */
 int  uv_proved(ph_uv *u, int good, int bad);    /* a search found where it ends: 1 = the user's own is deeper and is off now */
-int  uv_cfg_loaded(void);           /* the settings are read: undervolts 1.7.0 kept per game become one; how many changed */
+int  uv_cfg_loaded(void);           /* the settings are read: undervolts 1.7.0 kept per game become one; 0, 1 = one changed, 2 = one is off now */
 void uv_hold(int on);               /* all of them off for a test, and back */
 int  uv_pick(const ph_uv *u, int good);     /* clear of the deepest value that held */
 void uv_text(const ph_uv *u, int v, wchar_t *b, int n);
@@ -456,7 +458,7 @@ void autotdp_resume(void);                       /* after sleep: write everythin
 void autotdp_state(ph_auto_state *s);
 void autotdp_register_ctls(void);
 void autotdp_clks_changed(void);                 /* a clock domain was allowed or not: its rows come or go */
-void autotdp_cfg_loaded(void);                   /* after cfg_load: find the saved GPU domain by name */
+int  autotdp_cfg_loaded(void);                   /* after cfg_load: find the saved GPU domain by name; how many limits 1.7 kept per game are gone */
 int  autotdp_owns(const ph_ctl *c);              /* AutoTDP holds this setting now (locked in the UI) */
 int  autotdp_live(const ph_ctl *c, int32_t *out); /* the value it holds it at: 1, 2 = trying it now; 0 = none */
 
@@ -526,6 +528,7 @@ int  cfg_any(const char *sec);              /* the section has a line */
 void cfg_del_like(const char *sec, const char *head);   /* the keys that begin with this */
 void cfg_del_profile(const wchar_t *exe);  /* with its battery values */
 int  cfg_any_profile(void);                 /* any [game:*] section saved */
+int cfg_drop_sets(const char *key);        /* the same, but only the global value counts; how many others there were */
 int cfg_one_set(ph_ctl *c, int side);      /* a row that is no longer per game or for battery: the smallest of its values; 1 = that changes something */
 wchar_t *cfg_profiles(int *n);              /* "a.exe\0b.exe\0\0" and how many; ph_free */
 const wchar_t *cfg_dir(void);

@@ -244,7 +244,8 @@ static void limits_changed(void)
     for (int i = 0; i < PH_ARRAY(watched); i++) {
         int s = watched[i];
         on |= asked(s) || ((wrote >> s & 1) && orig[s] > 0);
-        late |= is_tdp(s) && behind(s);
+        /* one the chip never took holds nothing of ours */
+        late |= is_tdp(s) && (wrote >> s & 1) && behind(s);
     }
     owed &= late;
     tdp_clk.max_mhz = PH_CLAMP(tdp_now(), 0, ctls[C_TDP].max);
@@ -408,7 +409,7 @@ static int hold_all(int32_t mw)
     for (int i = 0; i < PH_ARRAY(tdp_set); i++) {
         int s = tdp_set[i];
         /* nothing to go back to where the limits cannot be read */
-        if (((wrote & (1u << s)) || asked(s)) && want(s) > 0 && send(s) && (!mw || s == S_STAPM_LIMIT)) r = -1;
+        if (((wrote & (1u << s)) || asked(s)) && want(s) > 0 && send(s) && (mw ? s == S_STAPM_LIMIT : wrote >> s & 1)) r = -1;
     }
     if (r && !mw) fight[0].redo = 0;            /* then the watch goes on trying */
     limits_changed();

@@ -312,10 +312,12 @@ int smu_has(int s)
 int smu_gfx_top(void) { return 2800; }
 static int32_t smu_most = 1 << 30;   /* the chip takes no more than this */
 static int32_t smu_tab[S_COUNT];     /* the power table, only as new as the last transfer */
+static int deny = -1;                /* a message this chip never takes */
 static int sfail, slost, co_bad;     /* so many messages are refused, or done without an answer; the core (from 1) that takes no count */
 int smu_init(void) { memcpy(smu_tab, smu_v, sizeof smu_v); return 0; }
 int smu_set(int s, uint32_t v)
 {
+    if (s == deny) return -1;
     if (sfail) { sfail--; return -1; }
     if (slost) { slost--; return -2; }
     if (s == S_CO_PER && co_bad && v >> 20 == (uint32_t)co_bad - 1) return -1;
@@ -1042,6 +1044,18 @@ static void test_tdp_clk(void)
     sfail = 0;
     watch_for(70000);
     CHECK(smu_clean() && journal() == 0);
+    /* a chip that never takes one of the limits: the others go down and back, and that is all there is to do */
+    static const int one[] = { S_APU_SLOW_LIMIT, S_FAST_LIMIT, S_SLOW_LIMIT };
+    for (int i = 0; i < 3; i++) {
+        now_ms += 60000;
+        deny = one[i];
+        set("cpu.tdp", 20000);
+        CHECK(d->set_max(d, 8000) == 0 && smu_v[S_STAPM_LIMIT] == 8000);
+        CHECK(d->reset(d) == 0 && d->reset(d) == 0 && smu_v[S_STAPM_LIMIT] == 20000);
+        deny = -1;
+        reset("cpu.tdp");
+        CHECK(smu_clean());
+    }
     bk_amd.shutdown();
     /* no TDP known: nothing to lower */
     table = 0;

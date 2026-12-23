@@ -169,6 +169,7 @@ void cfg_clear(const char *s)
     size_t n = strlen(s);
     for (int i = 0; i < nini; i++) if (!strncmp(ini[i].key, s, n) && ini[i].key[n] == '/') ini[i--] = ini[--nini];
 }
+int cfg_drop_sets(const char *k) { (void)k; return 0; }
 static int stale_ceil;              /* the ceiling is from a test under another TDP */
 int testclk_ceil_ok(int gpu, int mhz) { (void)gpu; (void)mhz; return !stale_ceil; }
 static int followed = -1;

@@ -308,6 +308,38 @@ static void test_one_set(void)
     }
 }
 
+/* the sleep rows: a battery value, but the same in every game */
+static void test_all_games(void)
+{
+    static ph_ctl sl = { .key = "power.hibernate", .type = CT_SLIDER, .max = 9999, .step = 1, .flags = CF_OPTIONAL | CF_PROFILE, .all_games = 1, .set = set_mode };
+    printf("one that may differ on battery but not per game\n");
+    ph_register_ctl(&sl);
+    ini_reset(); fresh(); cfg_load();
+    ph_ctl_apply(&sl, 3600);
+    cfg_dc_edit(&sl, 1, 900);
+    ph_ctl_apply(tdp, 12000);
+    cfg_save_all(L"g.exe");
+    CHECK(!wcscmp(ini_get(L"game:g.exe", L"cpu.tdp"), L"12000") && !wcscmp(ini_get(L"game:g.exe", L"power.hibernate"), L"<none>"));
+    CHECK(!wcscmp(ini_get(L"dc:game:g.exe", L"power.hibernate"), L"<none>"));
+    CHECK(!wcscmp(ini_get(L"global", L"power.hibernate"), L"3600") && !wcscmp(ini_get(L"dc", L"power.hibernate"), L"900"));
+    /* loaded with the game's profile over it; a line there means nothing */
+    ini_put(L"game:g.exe", L"power.hibernate", L"d");
+    ini_put(L"dc:game:g.exe", L"power.hibernate", L"5");
+    fresh(); cfg_load(); cfg_load_profile(L"g.exe");
+    CHECK(sl.active && sl.val == 3600 && sl.dc && sl.dc_val == 900 && tdp->val == 12000);
+    cfg_load_row(&sl, L"g.exe");
+    CHECK(sl.active && sl.val == 3600 && sl.dc && sl.dc_val == 900);
+    /* and floors of games go for good, counted where they said something else */
+    ini_reset();
+    ini_put(L"global", L"auto.cpuceil", L"3000");
+    ini_put(L"game:a.exe", L"auto.cpuceil", L"2500");
+    ini_put(L"dc", L"auto.cpuceil", L"3000");
+    ini_put(L"dc:game:b.exe", L"auto.cpuceil", L"d");
+    CHECK(cfg_drop_sets("auto.cpuceil") == 1 && cfg_drop_sets("auto.cpuceil") == 0);
+    CHECK(!wcscmp(ini_get(L"global", L"auto.cpuceil"), L"3000") && !wcscmp(ini_get(L"game:a.exe", L"auto.cpuceil"), L"<none>") &&
+          !wcscmp(ini_get(L"dc", L"auto.cpuceil"), L"<none>"));
+}
+
 int main(void)
 {
     ph_register_ctls(t_ctls, PH_ARRAY(t_ctls));
@@ -320,6 +352,7 @@ int main(void)
     test_profile_list();
     test_notes();
     test_one_set();
+    test_all_games();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }
