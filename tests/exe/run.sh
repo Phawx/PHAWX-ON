@@ -22,7 +22,7 @@ CASES=("$@"); [ $# = 0 ] && CASES=($(cd "$HERE" && ls case_*.sh | sed 's/^case_/
 [ "$(id -u)" = 0 ] && mkdir -p -m700 /run/user/0
 W=$(mktemp -d); CC=${CC:-x86_64-w64-mingw32-gcc}
 B=$W/bin; mkdir -p $B; cd "$HERE" || exit 2
-for l in pawnio:PawnIOLib powrprof:powrprof wevtapi:wevtapi presentmon:PresentMonAPI2 nvml:nvml atiadlxx:atiadlxx controllib:ControlLib taskschd:taskschd plug:plug inpoutx64:inpoutx64 winring0x64:WinRing0x64; do $CC -O1 -w -shared -o $B/${l#*:}.dll ${l%:*}.c -loleaut32 || exit 2; done
+for l in pawnio:PawnIOLib powrprof:powrprof wevtapi:wevtapi presentmon:PresentMonAPI2 nvml:nvml atiadlxx:atiadlxx controllib:ControlLib taskschd:taskschd plug:plug inpoutx64:inpoutx64 winring0x64:WinRing0x64; do $CC -O1 -w -shared -o $B/${l#*:}.dll ${l%:*}.c -loleaut32 -lgdi32 || exit 2; done
 $CC -O1 -w -mwindows -o $B/game.exe game.c && $CC -O1 -w -o $B/ctl.exe ctl.c && $CC -O1 -w -o $B/powercfg.exe powercfg.c && $CC -O1 -w -mwindows -o $B/svc.exe svc.c || exit 2
 export WINEDEBUG=-all; T=$W/template; C="$T/drive_c"
 WINEPREFIX=$T WINEDLLOVERRIDES='mscoree,mshtml=' DISPLAY= timeout 120 wineboot -i >/dev/null 2>&1; WINEPREFIX=$T wineserver -w

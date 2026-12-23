@@ -11,7 +11,7 @@ ctl nav 3; sleep 1.6; ctl toggle; sleep 0.7; is "so does closing the menu" "$(mo
 res; ctl nav 3; sleep 1.6; ctl nav 3; ctl nav 4; sleep 2.7; is "kept" "$(mode)" "1680x1050@60"
 is "saved by value" "$(cfg global display.res@PNL0001)" "1680x1050"; ctl toggle; sleep 0.5
 echo "another monitor does not get it"
-set_hw tv 1; for k in w h hz; do sed -i "/^disp_$k /d" "$HW/state.txt"; done; n=$(logged 'DISPLAY set'); ctl display; sleep 0.5
+set_hw tv 1 disp_w - disp_h - disp_hz -; n=$(logged 'DISPLAY set'); ctl display; sleep 0.5
 is "nothing switched on the TV" "$(logged 'DISPLAY set')" "$n"; quit
 is "the panel's choice is still saved" "$(cfg global display.res@PNL0001)" "1680x1050"
 sed -i '/^disp_/d' "$HW/state.txt"; start; is "nothing at a start on the TV" "$(mode)" "1920x1080@120"

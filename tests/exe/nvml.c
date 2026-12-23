@@ -67,14 +67,24 @@ X int nvmlDeviceSetPowerManagementLimit(void *d, u v)
     hlog("NV power limit %u", v);
     return 0;
 }
-X int nvmlDeviceSetGpuLockedClocks(void *d, u a, u b)
+/* "fault_nv 1": the next call that changes the clock crashes; with "hang_nv 1" the ones after that never come back, as in
+ * a library that its own crash left locked */
+static void trouble(void)
 {
-    if (st1("clk_fail")) return 999;
     if (st1("fault_nv")) {
         st_set("fault_nv", 0);
         hlog("FAULT in nvml");
         *(volatile int *)0 = 1;
     }
+    if (st1("hang_nv")) {
+        hlog("HANG in nvml");
+        Sleep(INFINITE);
+    }
+}
+X int nvmlDeviceSetGpuLockedClocks(void *d, u a, u b)
+{
+    if (st1("clk_fail")) return 999;
+    trouble();
     st_set("nv_max", b);
     hlog("NV lock %u-%u", a, b);
     return 0;
@@ -82,10 +92,7 @@ X int nvmlDeviceSetGpuLockedClocks(void *d, u a, u b)
 X int nvmlDeviceResetGpuLockedClocks(void *d)
 {
     if (st1("clk_fail")) return 999;
-    if (st1("hang_nv")) { /* a library that its own crash left locked */
-        hlog("HANG in nvml");
-        Sleep(INFINITE);
-    }
+    trouble();
     st_set("nv_max", 0);
     hlog("NV lock released");
     return 0;

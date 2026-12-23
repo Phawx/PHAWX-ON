@@ -1,12 +1,11 @@
 # 1.8.0 critique, 10, 11 and 16: phawx.ini that is held, damaged or lacks a line
 intel || return 0
-settings() { ctl toggle; sleep 1; ctl nav 6; for i in $(seq $1); do ctl nav 1; done; ctl nav 4; sleep 0.9; }
 echo "a profile without a TDP line, on battery"
 ini "[global]" "app.migrated=1" "app.profiles=1" "cpu.tdp=20000" "[dc]" "cpu.tdp=8000" "[game:game1.exe]" "display.vsync=1"
 set_hw onbat 1; start; app game1; app browser; front game1; is "in the game" "$(pl1)" 8; front browser; front game1; is "again" "$(pl1)" 8
 is "nothing was written into the profile" "$(cfg game:game1.exe cpu.tdp)" ""
 echo "phawx.ini is held by another program"
-set_hw inilock 1; ctl hk 3; settings 6; shot held; is "the profile is not in the file" "$(cfg game:game1.exe cpu.tdp)" ""
+set_hw inilock 1; ctl hk 3; settings; press "Save profile for current game"; shot held; is "the profile is not in the file" "$(cfg game:game1.exe cpu.tdp)" ""
 ctl toggle; sleep 0.6; front browser; is "global values" "$(pl1)" 8; front game1; is "and the profile is there all the same" "$(pl1)" 7
 sleep 4; shot told; n=$(logged "INI refused"); ok "tried again, not all the time" [ "$n" -lt 40 ]
 set_hw inilock 0; sleep 5; is "in the file as soon as it can be" "$(cfg dc:game:game1.exe cpu.tdp)" 7000; shot again

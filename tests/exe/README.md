@@ -21,7 +21,8 @@
 The "hardware" is `C:\hw\state.txt` (`key value`, hex). Every write to it is logged in `C:\hw\log.txt`.
 Files under Program Files have the owner and permissions Windows gives them there; a line `<end of a path> <SDDL>` in
 `C:\hw\sd.txt` gives one other ones (`powrprof.c` answers for `GetNamedSecurityInfoW`, since Wine keeps neither).
-`ctl.exe` stands in for Windows, a gamepad or a user: see the top of `ctl.c`.
+`ctl.exe` stands in for Windows, a gamepad or a user: see the top of `ctl.c`. `powrprof.c` also passes on what the menu draws, so a case picks
+a row by its name (`to_row`, `press`, `settings` and `at_y` in `lib.sh`) and does not count rows, which move with every new one.
 
 A case is `case_<name>.sh`; the helpers are in `lib.sh`. `V=1 tests/exe/run.sh <folder> <case>` shows one in full, and the
 folder can hold an older build, to see that a case fails there. This shows what Phawx ON does, not what real hardware or

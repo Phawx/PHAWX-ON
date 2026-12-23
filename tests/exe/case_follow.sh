@@ -12,8 +12,8 @@ quit; is "after exit" "$(m)" "1920x1080@120"; factory
 echo "exit while it asks"
 ini "${A[@]}"; start; sleep 1; is "on trial" "$(m)" "1920x1080@60"; quit; is "after exit" "$(m)" "1920x1080@120"; is "the row stays on" "$(cfg global display.follow)" 1; factory
 echo "another screen while it asks"
-ini "${A[@]}"; start; sleep 1; is "on trial" "$(m)" "1920x1080@60"; set_hw tv 1; for k in w h hz; do sed -i "/^disp_$k /d" "$HW/state.txt"; done; ctl display; sleep 1
+ini "${A[@]}"; start; sleep 1; is "on trial" "$(m)" "1920x1080@60"; set_hw tv 1 disp_w - disp_h - disp_hz -; ctl display; sleep 1
 set_hw tv 0; ctl display; sleep 1; is "asked again" "$(m)" "1920x1080@60"; sleep 1.5; ctl toggle; sleep 3; is "closed without a yes" "$(m) $(cfg global display.follow)" "1920x1080@120 0"; quit; factory
 echo "how the picture is fitted"
-intelgpu; ini "[global]" "app.migrated=1"; start; ctl toggle; sleep 1; ctl nav 7; ctl nav 7; ctl nav 7; sleep 0.5; for i in 1 2 3; do ctl nav 1; done; shot row; ctl nav 2; sleep 1.8
+intelgpu; ini "[global]" "app.migrated=1"; start; ctl toggle; sleep 1; ctl nav 7; ctl nav 7; ctl nav 7; sleep 0.5; to_row "Lower resolutions"; shot row; ctl nav 2; sleep 1.8
 is "Centered, on trial" "$(get_hw igcl1_fit 1)" 2; shot ask; sleep 15; is "nobody said Keep" "$(get_hw igcl1_fit 1)" 1; quit

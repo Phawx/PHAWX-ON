@@ -5,6 +5,9 @@
    crash: a thread of it that runs into a bad address | holdec <ms>: another program holds the fan controller's mutex | mutex <name> <ms>
    close <title> | display | grab <s> (another app that holds Ctrl+Alt+P) | mouse <x> <y> [<x2> <y2> [hold ms [<x3> <y3>]]]
    pick <title> <path>: types a path into the file dialog and presses Open
+   row <label>: moves the selection, down and then up, until the row of that name has it | menu: what the menu shows (powrprof.c)
+   at <label> [track]: the middle of it, or of its slider's track, "x y" for mouse
+   set <key> <hex> ...: the hardware's state, all of them at once; "-" forgets one
    (mouse, in the open overlay: press, move there in steps, wait, maybe move on, release) */
 #include <windows.h>
 #include <stdio.h>
@@ -19,6 +22,59 @@ static BOOL CALLBACK edit_of(HWND w, LPARAM l)
     if (lstrcmpiA(n, "Edit") || !IsWindowVisible(w)) return TRUE;
     *(HWND *)l = w;
     return FALSE;
+}
+
+/* the menu's last frame; after "than" (0: any), waits for a newer one, NULL if none comes */
+static char *frame(LONG than, LONG *n)
+{
+    static char t[SEEN_MAX];
+    static struct seen { volatile LONG n; char t[SEEN_MAX]; } *s;
+    for (int i = 0; i < 100; i++, Sleep(10)) {
+        if (!s) s = MapViewOfFile(OpenFileMappingA(FILE_MAP_READ, FALSE, "hw_menu"), FILE_MAP_READ, 0, 0, 0);
+        if (!s || (*n = s->n) & 1 || *n <= than) continue;
+        memcpy(t, (void *)s->t, sizeof t);
+        if (s->n == *n) return t;
+    }
+    return NULL;
+}
+
+/* one that shows what was done until now: a paint may be under way */
+static char *new_frame(void)
+{
+    LONG k = 0;
+    if (!frame(0, &k)) return NULL;
+    InvalidateRect(FindWindowW(L"PhawxON.panel", NULL), NULL, FALSE);
+    return frame(k, &k);
+}
+
+/* the line of a text there; sel: only if it is in the selected row */
+static char *line_of(char *f, const char *label, int sel)
+{
+    for (char *p = f, *t; p && *p; p = strchr(p, '\n'), p += p != NULL) {
+        size_t k = strlen(label);
+        t = strchr(p, '\t') + 1;
+        if ((!sel || *p == '*') && !strncmp(t, label, k) && t[k] == '\n') return p;
+    }
+    return NULL;
+}
+/* A press at the end of the page changes nothing: it is the end when the selected row stays and the page does not scroll */
+static int go_row(HWND w, const char *label)
+{
+    static char was[SEEN_MAX], a[SEEN_MAX];
+    for (int d = 1; d >= 0; d--)
+        for (int same = 0, i = 0; same < 4 && i < 200; i++) {
+            char *f = new_frame();
+            if (!f) break;
+            if (line_of(f, label, 1)) return 0;
+            int m = a[0] = 0;
+            for (char *p = f; *p; p = strchr(p, '\n') + 1)               /* only names and places: values change by themselves */
+                if (*p == '*' && m < SEEN_MAX - 900) m += sprintf(a + m, "%.*s;", (int)(strchr(p, '\n') - p), p);
+            same = strcmp(a, was) ? 0 : same + 1;
+            strcpy(was, a);
+            SendMessageW(w, WM_APP + 3, d, 0);
+        }
+    printf("no row %s\n", label);
+    return 1;
 }
 
 int main(int c, char **v)
@@ -42,6 +98,12 @@ int main(int c, char **v)
         return 0;
     }
     if (IS("touch")) { st_set("touched", GetTickCount()); return 0; }
+    if (IS("set")) {                                                    /* under the lock of the fakes, so that nothing they write at that moment is lost */
+        lk();
+        for (int i = 2; i + 1 < c; i += 2) st_put(v[i], strtoull(v[i + 1], NULL, 16), strcmp(v[i + 1], "-"));
+        ul();
+        return 0;
+    }
     if (IS("mutex")) {                                                  /* mutex <name> <ms>: another copy has it */
         CreateMutexA(NULL, TRUE, v[2]);
         Sleep(ARG(3));
@@ -77,6 +139,18 @@ int main(int c, char **v)
         GetWindowThreadProcessId(w, &pid);
         HANDLE p = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
         return CreateRemoteThread(p, NULL, 0, (LPTHREAD_START_ROUTINE)(ULONG_PTR)16, NULL, 0, NULL) ? 0 : 1;
+    }
+    if (IS("row")) return go_row(w, v[2]);
+    if (IS("menu") || IS("at")) {
+        int l, t, r, b, l2, t2, r2, b2;
+        char *f = new_frame(), *p = f && c > 2 ? line_of(f, v[2], 0) : NULL;
+        if (!f) return 1;
+        if (IS("menu")) { fputs(f, stdout); return 0; }
+        if (!p || sscanf(p + 1, "%d %d %d %d", &l, &t, &r, &b) != 4) return 1;
+        for (char *q = p; c > 3 && q && *q; q = strchr(q, '\n'), q += q != NULL)
+            if (*q == '=' && sscanf(q + 1, "%d %d %d %d", &l2, &t2, &r2, &b2) == 4) { l = l2; t = t2; r = r2; b = b2; break; }
+        printf("%d %d\n", (l + r) / 2, (t + b) / 2);
+        return 0;
     }
     if (IS("mouse")) {
         HWND p = FindWindowW(L"PhawxON.panel", NULL);

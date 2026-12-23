@@ -9,9 +9,9 @@ set_hw wake_0 1; set_hw plugged 1; ctl devices; sleep 3.5; is "keyboard" "$(w 0)
 set_hw wake_1 1; ctl suspend; ctl wake; sleep 1.5; is "also at waking up" "$(w 1)" 0
 quit; is "all back at the end" "$(w 0) $(w 1) $(w 4)" "1 1 1"; is "the others not" "$(w 2) $(w 3)" "0 0"; is "journal keys left" "$(journal)" 0
 echo "a driver that does not let go"
-set_hw wake_1 2; start; page; for i in $(seq 10); do ctl nav 1; done; sleep 0.4; shot stuck; is "keyboard" "$(w 0)" 0; quit; is "back" "$(w 0)" 1; set_hw wake_1 1
+set_hw wake_1 2; start; page; to_row "Realtek 2.5GbE"; shot stuck; is "keyboard" "$(w 0)" 0; quit; is "back" "$(w 0)" 1; set_hw wake_1 1
 echo "one of them may"
-start; page; for i in $(seq 9); do ctl nav 1; done; sleep 0.3; ctl nav 3; sleep 1.5; shot allowed; is "keyboard" "$(w 0) $(w 1)" "1 0"; is "written down" "$(cfg sleep dev.0)" '1|HID\VID_0B05|HID Keyboard Device'
+start; page; to_row "HID Keyboard Device"; ctl nav 3; sleep 1.5; shot allowed; is "keyboard" "$(w 0) $(w 1)" "1 0"; is "written down" "$(cfg sleep dev.0)" '1|HID\VID_0B05|HID Keyboard Device'
 quit; is "back" "$(w 0) $(w 1)" "1 1"; start; is "the next start knows" "$(w 0) $(w 1) $(w 4)" "1 0 0"; kill_app; ini "[global]" "app.migrated=1"; start; is "ended" "$(w 0) $(w 1) $(w 4)" "1 1 1"; quit
 echo "only one of them not, and one that never could"
 ini "[global]" "app.migrated=1" "[sleep]" 'dev.0=0|PCI\VEN_10EC|Realtek 2.5GbE' 'dev.1=1|HID\VID_046D|Mouse'; start; is "network card" "$(w 1)" 0; is "keyboard" "$(w 0)" 1; is "mouse" "$(w 3)" 1

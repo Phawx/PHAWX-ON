@@ -170,7 +170,7 @@ int main(void)
     hotkeys_steps(0); steps = 0; hotkeys_fire(2); IS(steps, 0); CHECK(rows[2].flags & CF_HIDDEN); IS(owner_of(HK(CA, VK_UP), 7), -1);
     hotkeys_steps(1); CHECK(!(rows[2].flags & CF_HIDDEN));
 
-    printf("the device's own keys, alone, after a warning\n");
+    printf("the device's own keys, alone, once the user was told what that means\n");
     waiting = 7; wait_end = ph_ms() + 8000; warned = 0;
     keyd[VK_VOLUME_UP] = 1; hotkeys_tick(); IS(waiting, 7); IS(keys[7], 0); SAID(L"Volume up then does nothing else. Press it again to use it");
     hotkeys_tick(); IS(waiting, 7);                                     /* still the same press */

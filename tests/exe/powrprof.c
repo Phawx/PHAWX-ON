@@ -512,6 +512,46 @@ static HRESULT WINAPI my_quns(int *q)
     *q = v ? 3 : 5;
     return 0;
 }
+/* what the menu shows, for ctl (row, at, menu): the texts of its last frame, "*" in front of those in the selected row, "-" before
+ * the others and "=" for a slider's track, then left, top, right, bottom, the text */
+static struct seen { volatile LONG n; char t[SEEN_MAX]; } *seen;
+static char fr[SEEN_MAX];
+static int frn;
+static RECT fsel;
+static void frame_line(char c, const RECT *r, const char *t)
+{
+    if (frn < (int)sizeof fr - 900) frn += sprintf(fr + frn, "%c %ld %ld %ld %ld\t%s\n", c, r->left, r->top, r->right, r->bottom, t);
+}
+static int WINAPI my_text(HDC m, LPCWSTR s, int n, RECT *r, UINT f)
+{
+    char b[800] = "";
+    if (!(f & DT_CALCRECT) && WideCharToMultiByte(CP_UTF8, 0, s, n, b, sizeof b, NULL, NULL)) {
+        for (char *m; (m = strstr(b, "\xE2\x88\x92"));) { *m = '-'; memmove(m + 1, m + 3, strlen(m + 2)); }      /* a minus that can be typed */
+        for (char *m = b; *m; m++) if (*m == '\n' || *m == '\t') *m = ' ';
+        frame_line(r->top >= fsel.top && r->bottom <= fsel.bottom ? '*' : '-', r, b);
+    }
+    return DrawTextW(m, s, n, r, f);
+}
+static BOOL WINAPI my_round(HDC m, int l, int t, int r, int b, int w, int h)
+{
+    RECT q = {l, t, r, b};
+    if (GetDCBrushColor(m) == RGB(38, 40, 48)) SetRect(&fsel, l, t - 6, r, b + 6);      /* C_SEL and C_TRACK in src/ui.c; the frame is inside the row */
+    if (GetDCBrushColor(m) == RGB(74, 74, 86)) frame_line('=', &q, "");
+    return RoundRect(m, l, t, r, b, w, h);
+}
+static BOOL WINAPI my_blt(HDC d, int x, int y, int w, int h, HDC s, int sx, int sy, DWORD op)
+{
+    BOOL ok = BitBlt(d, x, y, w, h, s, sx, sy, op);
+    if (!seen) {
+        HANDLE f = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof *seen, "hw_menu");
+        seen = MapViewOfFile(f, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    }
+    if (seen) { InterlockedIncrement(&seen->n); memcpy(seen->t, fr, sizeof fr); InterlockedIncrement(&seen->n); }      /* odd while it is written */
+    memset(fr, 0, sizeof fr);
+    frn = 0;
+    SetRectEmpty(&fsel);
+    return ok;
+}
 static BOOL WINAPI my_beep(UINT t)
 {
     hlog("BEEP");
@@ -525,7 +565,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID p)
         IMAGE_IMPORT_DESCRIPTOR *d = (void *)(b + nt->OptionalHeader.DataDirectory[1].VirtualAddress);
         for (; d->Name; d++)
             if (!_stricmp(b + d->Name, "KERNEL32.dll") || !_stricmp(b + d->Name, "USER32.dll") ||
-                !_stricmp(b + d->Name, "ADVAPI32.dll") || !_stricmp(b + d->Name, "SHELL32.dll")) {
+                !_stricmp(b + d->Name, "ADVAPI32.dll") || !_stricmp(b + d->Name, "SHELL32.dll") || !_stricmp(b + d->Name, "GDI32.dll")) {
                 IMAGE_THUNK_DATA *o = (void *)(b + d->OriginalFirstThunk), *t = (void *)(b + d->FirstThunk);
                 for (; o->u1.AddressOfData; o++, t++) {
                     if (o->u1.Ordinal >> 63) continue;
@@ -546,6 +586,9 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID p)
                                 : !strcmp((char *)n->Name, "RegisterSuspendResumeNotification") ? (void *)my_rsrn
                                 : !strcmp((char *)n->Name, "UnregisterSuspendResumeNotification") ? (void *)my_ursrn
                                 : !strcmp((char *)n->Name, "GetLastInputInfo") ? (void *)my_glii
+                                : !strcmp((char *)n->Name, "DrawTextW") ? (void *)my_text
+                                : !strcmp((char *)n->Name, "RoundRect") ? (void *)my_round
+                                : !strcmp((char *)n->Name, "BitBlt") ? (void *)my_blt
                                 : !strcmp((char *)n->Name, "GetProcAddress") ? (void *)my_gpa
                                                                                          : NULL;
                     if (rep) {

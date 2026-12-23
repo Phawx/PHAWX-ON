@@ -2,9 +2,8 @@
 stay_up; handheld
 ov() { reg_get "$OVR\\$1" "$2"; }
 page() { ctl toggle; sleep 1; for i in 1 2 3 4; do ctl nav 7; done; sleep ${1-1.5}; }
-down() { for i in $(seq $1); do ctl nav 1; done; sleep 0.3; }
 wine sc create HandheldSvc binPath= '"C:\fakes\svc.exe" -x' >/dev/null 2>&1; wine sc start HandheldSvc >/dev/null 2>&1
-ini "[global]" "app.migrated=1"; app game1; start; page; down 13; shot more
+ini "[global]" "app.migrated=1"; app game1; start; page; to_row More; shot more
 echo "sound"
 ctl nav 3; sleep 1.2; shot audio; ctl nav 1; ctl nav 2; sleep 0.4; is "asks" "$(ov Driver 'AMD High Definition Audio Device')" ""; ctl nav 3; ctl nav 4; sleep 1.5; is "blocked" "$(ov Driver 'AMD High Definition Audio Device')" 0x3
 echo "the other groups"

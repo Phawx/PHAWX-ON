@@ -4,7 +4,7 @@
 FAILS=0; CHECKS=0
 APP="$WINEPREFIX/drive_c/Program Files/PhawxON"; HW="$WINEPREFIX/drive_c/hw"; INI="$APP/phawx.ini"
 ctl() { wine "$HW/ctl.exe" "$@" 2>/dev/null | tr -d '\r'; }
-apppid() { for p in $(pgrep PhawxON.exe); do tr '\0' '\n' </proc/$p/environ 2>/dev/null | grep -qx "WINEPREFIX=$WINEPREFIX" && echo $p; done; }
+apppid() { for p in $(pgrep PhawxON.exe); do { tr '\0' '\n' </proc/$p/environ; } 2>/dev/null | grep -qx "WINEPREFIX=$WINEPREFIX" && echo $p; done; }
 kill_app() { for p in $(apppid); do kill -9 $p; done; sleep 0.5; }
 factory() { rm -f "$HW/state.txt" "$HW/log.txt" "$INI"* "$APP/phawx.log"; }
 # ini "[global]" "cpu.tdp=9000" ...
@@ -13,9 +13,17 @@ ini() { printf '%s\r\n' "$@" | { [ -n "$KEEP" ] && cat || sed 's/^\[global\]\r$/
 start() { (cd "$APP" && exec setsid wine PhawxON.exe ${1-/tray} >/dev/null 2>&1) & for i in $(seq 40); do [ -n "$(apppid)" ] && break; sleep 0.25; done; sleep 2.5; }
 quit() { ctl quit; for i in $(seq 40); do [ -z "$(apppid)" ] && return 0; sleep 0.25; done; echo "  still running"; return 1; }
 app() { (setsid wine "$WINEPREFIX/drive_c/games/$1.exe" "$1" >/dev/null 2>&1 &); sleep 1.5; }       # start game1 | game2 | browser
+settings() { ctl toggle; sleep 1; ctl nav 6; sleep 0.3; [ -z "$1" ] || to_row "$1"; }                # the menu's Settings page, and a row there
+to_row() { local e; e=$(ctl row "$1"); [ -z "$e" ] || { FAILS=$((FAILS + 1)); echo "  FAIL $e"; }; sleep 0.2; }     # select the row of that name on the page shown
+press() { to_row "$1"; ctl nav 4; sleep 0.8; }                                                   # ... and A on it
+at_y() { local p; p=$(ctl at "$@"); echo ${p#* }; }                                              # how far down a text of the menu is, or with "track" the slider under it
 front() { ctl fg "$1"; ctl profile; sleep 0.7; }                                                 # bring it to the front
-set_hw() { sed -i "/^$1 /d" "$HW/state.txt" 2>/dev/null; echo "$1 $2" >>"$HW/state.txt"; }       # set_hw onbat 1 (values are hex)
-hw_val() { tr -d '\r' <"$HW/state.txt" 2>/dev/null | awk -v k="$1" '$1==k{print $2}' | tail -1; }
+# set_hw onbat 1 (values are hex, - forgets it), or more at once. The fakes write the whole file anew, so while the app runs it takes their lock
+set_hw() {
+    if [ -n "$(apppid)" ]; then ctl set "$@"; return; fi
+    while [ $# -gt 1 ]; do sed -i "/^$1 /d" "$HW/state.txt" 2>/dev/null; [ "$2" = - ] || echo "$1 $2" >>"$HW/state.txt"; shift 2; done
+}
+hw_val() { tr -d '\r' 2>/dev/null <"$HW/state.txt" | awk -v k="$1" '$1==k{print $2}' | tail -1; }
 # a key that is not there is looked for twice: the fakes write the whole file anew for each change
 get_hw() { local v; v=$(hw_val "$1"); [ -n "$v" ] || { sleep 0.05; v=$(hw_val "$1"); }; [ -n "$v" ] && echo $((16#$v)) || echo "${2-}"; }
 pl1() { local v; v=$(get_hw msr_610); [ -z "$v" ] && echo 15 || echo $(((v & 0x7fff) / 8)); }
@@ -25,7 +33,7 @@ freqcap() { get_hw pw_ac_${PLAN}_75b0ae3f00 0; }      # MHz, 0 = none
 CORES=$(lscpu -p=CORE,SOCKET | grep -v '#' | sort -u | wc -l)     # of the machine this runs on: 4, or 2 on some runners
 coresmax() { get_hw pw_ac_${PLAN}_ea06203128 100; }   # %
 coresmin() { get_hw pw_ac_${PLAN}_0cc5b64783 10; }
-logged() { tr -d '\r' <"$HW/log.txt" 2>/dev/null | grep -c "$1"; }
+logged() { tr -d '\r' 2>/dev/null <"$HW/log.txt" | grep -c "$1"; }
 # phawx.ini as plain text: it is UTF-16 once the app has run
 initext() { if [ "$(head -c2 "$INI" | od -An -tx1 | tr -d ' ')" = fffe ]; then iconv -f UTF-16 -t UTF-8 "$INI"; else cat "$INI"; fi; }
 cfg() { initext | awk -v s="[$1]" -v k="$2" -F= '{sub(/\r$/,"")} $0==s{f=1;next} /^\[/{f=0} f&&$1==k{print $2}'; }

@@ -12,4 +12,4 @@ echo "a mode and a rate were set: both come back after a mode on trial that has 
 ini "[global]" "app.migrated=1" "display.res@PNL0001=1920x1080" "display.refresh@PNL0001=144 Hz" "auto.cpumax=3000" "cpu.freqcap=2000"
 start; ctl toggle; sleep 1; ctl nav 7; ctl nav 7; ctl nav 3; sleep 1.6; is "on trial" "$(mode)" "1680x1050@60"; ctl nav 4; sleep 0.7; is "no" "$(mode)" "1920x1080@144"
 echo "Max clock (Windows) held to Default: the CPU max clock is still in force"
-is "both set, the lower one counts" "$(freqcap)" 2000; ctl nav 6; sleep 0.5; for i in $(seq 14); do ctl hold 700; sleep 0.1; ctl nav 1; done; is "one reset" "$(freqcap)" 3000; quit; is "after exit" "$(freqcap)" 0
+is "both set, the lower one counts" "$(freqcap)" 2000; ctl nav 6; sleep 0.5; to_row "CPU max clock (Windows)"; ctl hold 700; sleep 0.3; is "one reset" "$(freqcap)" 3000; quit; is "after exit" "$(freqcap)" 0

@@ -18,4 +18,4 @@ ini "[global]" "app.migrated=1" "dev.fanok=1" "dev.fanmode=1" "dev.fanspeed=20";
 reboot; gpd; ini "[global]" "app.migrated=1" "dev.fanok=1"; start; is "handed back" "$(fan)" 0; quit
 echo "nobody sees how hot it gets"
 ini "[global]" "app.migrated=1" "dev.fanok=1" "dev.fanmode=1" "dev.fanspeed=20"; start; is "slow" "$(fan)" 49
-set_hw fail_temp 1; set_hw fail_msr 0; sed -i '/^cputemp /d' "$HW/state.txt"; sleep 12; is "the firmware has it" "$(fan)" 0; set_hw fail_temp 0; sleep 4; is "and gives it back" "$(fan)" 49; quit; factory
+set_hw fail_temp 1 fail_msr 0 cputemp -; sleep 12; is "the firmware has it" "$(fan)" 0; set_hw fail_temp 0; sleep 4; is "and gives it back" "$(fan)" 49; quit; factory

@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#define SEEN_MAX 24000
 static HANDLE mx;
 static void lk(void)
 {
@@ -47,7 +48,7 @@ static void hlog(const char *fmt, ...)
     ul();
     va_end(a);
 }
-static void st_set(const char *k, unsigned long long v)
+static void st_put(const char *k, unsigned long long v, int keep)
 {
     static char buf[65536];
     char line[256], kk[128];
@@ -61,7 +62,7 @@ static void st_set(const char *k, unsigned long long v)
             if (sscanf(line, "%127s %llx", kk, &x) == 2 && strcmp(kk, k)) n += sprintf(buf + n, "%s %llx\n", kk, x);
         fclose(f);
     }
-    n += sprintf(buf + n, "%s %llx\n", k, v);
+    if (keep) n += sprintf(buf + n, "%s %llx\n", k, v);
     f = fopen("C:\\hw\\state.txt", "w");
     if (f) {
         fwrite(buf, 1, n, f);
@@ -69,3 +70,4 @@ static void st_set(const char *k, unsigned long long v)
     }
     ul();
 }
+static void st_set(const char *k, unsigned long long v) { st_put(k, v, 1); }
