@@ -52,7 +52,7 @@ See [docs/FEATURES.md](docs/FEATURES.md) in the repository for the full feature 
   - Target can be the refresh rate, half the refresh rate, or a custom value.
   - Holds the target with the clocks themselves. It uses no frame limiter.
 - **Test clocks.** Finds the highest clocks that still add speed, and the lowest that still save energy, for the CPU, the GPU and the uncore of your PC, so that AutoTDP stays between them.
-- **Per-game profiles** (off by default). Save the current settings for the game in front, including whether AutoTDP is on. They load automatically whenever that game is in the foreground.
+- **Per-game profiles** (off by default). Save the current settings for the game in front, including whether AutoTDP is on. They load automatically when that game comes to the front, and stay while it runs with an overlay or another small window over it.
 - **Plugged in and on battery.** A setting can have its own value on battery. The switch at the top of the Quick page picks which set you are editing, and Phawx ON swaps them when you plug in or unplug.
 - **Hotkeys.** Ctrl+Alt+Up/Down step the TDP and Ctrl+Alt+Shift+Up/Down the GPU max clock, with a toast showing the new value. Every action, these too, can get keys of your own or a gamepad combination in Settings. Two of them start a program or batch file of yours. See [Hotkeys](#hotkeys).
 - **Session log** for testers (off by default): one CSV line per second while AutoTDP runs a game.
@@ -87,11 +87,11 @@ See [docs/FEATURES.md](docs/FEATURES.md) in the repository for the full feature 
 
 If you install PawnIO while Phawx ON runs, open the Plugins page: it notices and offers the restart.
 
-Settings are stored in `phawx.ini` next to the exe, or in `%APPDATA%\PhawxON\` if that folder cannot be written. Resolution and refresh rate are saved per monitor. To get a debug log (`phawx.log` in the same folder), set the environment variable `PHAWX_LOG=1`.
+Settings are stored in `phawx.ini` next to the exe, or in `%APPDATA%\PhawxON\` if that folder cannot be written. Resolution and refresh rate are saved per monitor. Every change is written as a whole new file, so a freeze does not leave half a one, and `phawx.ini.bak` is a copy from the last good start. Should the file be damaged all the same, Phawx ON uses the copy, says so, and keeps the damaged one as `phawx.ini.damaged`. To start anew, close Phawx ON and delete `phawx.ini`. To get a debug log (`phawx.log` in the same folder), set the environment variable `PHAWX_LOG=1`.
 
 To uninstall:
 1. On Windows 10, if you used *Power mode* both plugged in and on battery: exit Phawx ON once on each first. Windows 10 lets a program set only the mode of the source in use.
-2. Press Win+R and run `"C:\Program Files\PhawxON\PhawxON.exe" /uninstall`. It closes Phawx ON, puts back what it had changed (GPU hardware scheduling and Modern Standby too), and removes the startup task and its registry keys. AMD limits that cannot be read (see FEATURES) last until Windows restarts. If you had changed GPU hardware scheduling or Modern Standby, restart Windows afterwards.
+2. Choose *Uninstall Phawx ON*, the last row under Settings (or press Win+R and run `"C:\Program Files\PhawxON\PhawxON.exe" /uninstall`). It closes Phawx ON, puts back what it had changed (GPU hardware scheduling and Modern Standby too), and removes the startup task and its registry keys. AMD limits that cannot be read (see FEATURES) last until Windows restarts. If you had changed GPU hardware scheduling or Modern Standby, restart Windows afterwards.
 3. Delete the folder. If `%APPDATA%\PhawxON` or `%LOCALAPPDATA%\PhawxON` exists, delete it too.
 4. Only if you turned on the RyzenAdj plugin's *Read power table*, or put `inpoutx64.dll` into the Intel extras plugin's folder: remove the InpOut driver it installed (`sc delete inpoutx64` as administrator, restart, then delete `C:\Windows\System32\drivers\inpoutx64.sys`).
 
@@ -193,9 +193,13 @@ Per-game profiles are off until you turn on **Settings → Per-game profiles**, 
 
 A profile also remembers whether AutoTDP is on, and its target. Settings with an on-battery value keep it per profile too.
 
-**Without the game in front:** Settings → *Profiles of other programs* → *New profile for* lists the last programs that were in front since Phawx ON started, and *Pick a file* takes any other. *Save the settings now as its profile* saves what is in force. *Saved profiles* lists all of them, and *Delete this profile* deletes the one shown.
+**Without the game in front:** Settings → *Profiles of other programs* → *New profile for* lists the last programs that were in front since Phawx ON started, and *Pick a file* takes any other. *Save the settings now as its profile* saves what is in force. *Saved profiles* lists all of them, *Delete this profile* deletes the one shown, and *Copy this profile* gives the same settings to the program under *New profile for*.
 
-Phawx ON switches to a profile when its game comes to the front and back to your global settings when another program does, or when the game has closed. A look at the desktop or File Explorer does not switch while the game runs. *Delete current game profile* shows whose it is and asks first. *Revert everything to defaults* keeps saved profiles but turns per-game profiles off. Profiles work without PresentMon. If you saved profiles with Phawx ON 1.0, profiles stay on after the update.
+**Two games with the same file name.** A profile notes the file it was saved for. A second `Game.exe` in another folder does not use it, and gets a profile of its own, `Game.exe (folder)`, when you save one. A profile from 1.8.0 or older, or one whose game was moved, still counts for every program of that name.
+
+A profile holds every setting as it was when you saved it. A setting that came with a later version follows the global one until you change it in that game.
+
+Phawx ON switches to a profile when its game comes to the front and back to your global settings when the game has closed or another program takes the whole screen. An overlay, a chat, a small window, the desktop or File Explorer do not end it while the game runs. With *Keep a game's profile* off, any other program in front does. *Delete current game profile* shows whose it is and asks first. *Revert everything to defaults* keeps saved profiles but turns per-game profiles off. Profiles work without PresentMon. If you saved profiles with Phawx ON 1.0, profiles stay on after the update.
 
 ### Plugins
 

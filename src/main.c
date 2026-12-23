@@ -143,11 +143,14 @@ static void app_save(void)
    for a moment is not worth a word */
 static void save_again(void)
 {
-    static int told;
-    int n = cfg_unsaved();
-    if (n && n < 12) SetTimer(g_main, TM_SAVE, n < 5 ? 3000 : 60000, NULL);
-    if (n > 1 && !told) { told = 1; ui_toast(cfg_why()); }
-    else if (!n && told) { told = 0; ui_toast(L"Settings are saved again"); }
+    static int tries;
+    if (!cfg_unsaved()) {
+        if (tries) ui_toast(L"Settings are saved again");
+        tries = 0;
+        return;
+    }
+    if (!tries++) ui_toast(cfg_why());
+    if (tries < 40) SetTimer(g_main, TM_SAVE, tries < 10 ? 3000 : 60000, NULL);
 }
 
 /* saved values the hardware refused, in one toast: their rows say it too */
@@ -766,7 +769,7 @@ static ph_ctl app_ctls[] = {
               L"Windows may ask for the BitLocker recovery key.",
       .flags = CF_NOSAVE | CF_NOPIN | CF_CONFIRM | CF_HIDDEN, .order = 31 },
     { .key = "app.uninstall", .label = L"Uninstall Phawx ON", .type = CT_ACTION, .page = PG_SETTINGS, .set = act_uninstall,
-      .desc = L"Put back everything that Phawx ON changed and take it out of the Windows start? It closes. "
+      .desc = L"Put back everything that Phawx ON changed, and no longer start it with Windows? It closes. "
               L"Its folder stays, with your settings and profiles, until you delete it.",
       .flags = CF_NOSAVE | CF_NOPIN | CF_DANGER, .order = 32 },
 };
@@ -1193,7 +1196,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     else if (cmd && !wcsstr(cmd, L"/tray") && !cfg_get_int("global", "app.silent", 0)) ui_show(1);
     /* One message, after the menu has opened: that hides an earlier one. First what is said only once,
        about the settings file and what 1.7.0 had set and this version does not go on with */
-    static const wchar_t *const found[] = { [CFG_COPY] = L"phawx.ini was damaged: the last good copy is used",
+    static const wchar_t *const found[] = { [CFG_COPY] = L"phawx.ini was damaged. A copy is used",
         [CFG_DAMAGED] = L"phawx.ini was damaged: check your settings", [CFG_IN_USE] = L"phawx.ini is in use: changes are not saved" };
     if (cfg_found() >= CFG_COPY) ui_toast(found[cfg_found()]);
     else if (cfg_odd()) ui_toast(L"Undervolt off: its number in phawx.ini is wrong");

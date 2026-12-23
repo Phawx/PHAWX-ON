@@ -145,7 +145,7 @@ static int get_line(const wchar_t *ws, const wchar_t *key, wchar_t *out, int n)
 }
 
 /* one line for this key, or none when v is NULL. A section without any is gone as well */
-static void set_line(const wchar_t *ws, const wchar_t *key, const wchar_t *v)
+static void set_value(const wchar_t *ws, const wchar_t *key, const wchar_t *v)
 {
     int b, e, at, n, p, sec = find_sec(ws, &b, &e);
     if (sec < 0) {
@@ -301,7 +301,7 @@ static int write_ini(void)
     if (attrs(ini, &a) && a.dwFileAttributes & FILE_ATTRIBUTE_READONLY) return -1;
     why = L"Not saved: phawx.ini cannot be written";
     if (put_file(tmp) || !attrs(tmp, &a)) return -1;
-    why = L"Not saved yet: another program uses phawx.ini";
+    why = L"Not saved yet: phawx.ini is in use";
     for (int i = 0; !MoveFileExW(tmp, ini, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH); i++) {
         if (i == 2) return -1;
         Sleep(20);
@@ -483,7 +483,7 @@ int cfg_set_str(const char *sec, const char *key, const char *v)
     if (v && !MultiByteToWideChar(CP_UTF8, 0, v, -1, wv, 512)) return -1;
     for (wchar_t *p = wv; v && *p; p++) if (*p == L'\r' || *p == L'\n') { *p = 0; break; }      /* it is one line */
     enter();
-    set_line(ws, wk, v ? wv : NULL);
+    set_value(ws, wk, v ? wv : NULL);
     flush_ini();
     leave();
     return 0;
@@ -679,7 +679,7 @@ void cfg_profile_path(const wchar_t *name, const wchar_t *path)
     if (!path[0] || lstrlenW(path) > 511) return;
     sec_for(name, ws, PH_ARRAY(ws));
     enter();
-    set_line(ws, L"app.path", path);
+    set_value(ws, L"app.path", path);
     flush_ini();
     leave();
 }
@@ -867,7 +867,7 @@ void cfg_del_like(const char *sec, const char *head)
     enter();
     b = read_sec(ws, &r);
     for (wchar_t *l = b; b && l < b + r; l = eq + lstrlenW(eq) + 1)
-        if (split(l, &eq)) { eq++; if (!_wcsnicmp(l, h, n)) set_line(ws, trim(l), NULL); }
+        if (split(l, &eq)) { eq++; if (!_wcsnicmp(l, h, n)) set_value(ws, trim(l), NULL); }
     flush_ini();
     leave();
     ph_free(b);
@@ -960,17 +960,20 @@ static void save_sec(const wchar_t *ws, int what, const uint8_t *own)
         if (!(v = split(l, &eq))) continue;
         eq = v;
         i = row_of(k = trim(l), what, &old);
-        if (forget && i < 0 && wcschr(k, L'@')) set_line(ws, k, NULL);
-        if (i < 0 || done[i] || (old && !ph_ctl_at(i)->old_index)) continue;
+        if (forget && i < 0 && wcschr(k, L'@')) set_value(ws, k, NULL);
+        if (i < 0 || done[i] > 1 || (old && !ph_ctl_at(i)->old_index)) continue;
         w = line_for(ph_ctl_at(i), what, t, PH_ARRAY(t));
-        if (!old) { done[i] = 1; set_line(ws, k, w > 0 ? t : w < 0 ? NULL : v + (int)wcsspn(v, L" \t")); }
-        else if (w) set_line(ws, k, NULL);          /* written again below, by value */
+        v = trim(v);
+        if (old) { if (w) set_value(ws, k, NULL); continue; }     /* written again below, by value */
+        /* only what differs is looked up in the text again, and a second line for the same key */
+        if (done[i]++ && !w) w = get_line(ws, k, t, PH_ARRAY(t));
+        if (done[i] > 1 || (w && (w < 0 || lstrcmpW(t, v)))) set_value(ws, k, w > 0 ? t : NULL);
     }
     for (i = 0; b && done && i < n; i++) {
         const ph_ctl *c = ph_ctl_at(i);
         if (done[i] || (own && !own[i]) || !saves(c, what) || line_for(c, what, t, PH_ARRAY(t)) <= 0) continue;
         if (what != SV_GAME && !lstrcmpW(t, L"d")) continue;      /* no line means Default, except in a profile */
-        if (MultiByteToWideChar(CP_UTF8, 0, save_key(c), -1, key, PH_ARRAY(key))) set_line(ws, key, t);
+        if (MultiByteToWideChar(CP_UTF8, 0, save_key(c), -1, key, PH_ARRAY(key))) set_value(ws, key, t);
     }
     ph_free(done);
     ph_free(b);
@@ -1114,7 +1117,7 @@ static ph_was was_of(int i)
 }
 
 /* takes over what changed since then, the plugged-in value and the battery one each for itself. Returns whether any did */
-static int moved(ph_was *to, const ph_was *now, const ph_was *then)
+static int took(ph_was *to, const ph_was *now, const ph_was *then)
 {
     int ac = now->val != then->val || now->active != then->active, dc = now->dc_val != then->dc_val || now->dc != then->dc;
     if (to && ac) { to->val = now->val; to->active = now->active; }
@@ -1138,13 +1141,13 @@ void cfg_front(const wchar_t *exe)
     int own = front_on && front[0] ? apart_of(front) : -1;
     for (int i = 0; front_on && i < n; i++) {
         ph_was w = was_of(i);
-        if (!moved(NULL, &w, &since[i])) continue;
+        if (!took(NULL, &w, &since[i])) continue;
         if (own < 0 && front[0]) {
             if ((own = apart_of(L"")) < 0) own = next++ % MAX_APART;
             memcpy(rows_of(own), since, (size_t)n * sizeof *since);
             lstrcpyW(apart[own], front);
         }
-        for (int k = 0; k < MAX_APART; k++) if (k != own) moved(&rows_of(k)[i], &w, &since[i]);
+        for (int k = 0; k < MAX_APART; k++) if (k != own) took(&rows_of(k)[i], &w, &since[i]);
     }
     front_on = exe && (since || (since = ph_alloc((size_t)n * (MAX_APART + 1) * sizeof *since)));
     if (!front_on) return;
@@ -1326,7 +1329,7 @@ void cfg_copy_profile(const wchar_t *from, const wchar_t *to)
         for (wchar_t *l = b; b && l < b + r; l = eq + lstrlenW(eq) + 1) {
             if (!(v = split(l, &eq))) continue;
             eq = v;
-            if (lstrcmpiW(trim(l), L"app.path")) set_line(z, trim(l), v + wcsspn(v, L" \t"));
+            if (lstrcmpiW(trim(l), L"app.path")) set_value(z, trim(l), v + wcsspn(v, L" \t"));
         }
         ph_free(b);
     }
