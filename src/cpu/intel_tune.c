@@ -280,8 +280,9 @@ static int plane_open(int p)
 static void volts_init(void)
 {
     volts j;
-    int n = 0;
-    if (jr_get(JR_BOOT, L"IntelVolts", &j, sizeof j) == sizeof j) {
+    int n = 0, len = jr_get(JR_BOOT, L"IntelVolts", &j, sizeof j);
+    if (len == sizeof j - sizeof j.orig[0]) { j.mask = (uint32_t)j.orig[PL_ALL - 1]; len = sizeof j; }      /* 1.7.0: five planes */
+    if (len == sizeof j) {
         for (int p = 0; p < PL_ALL; p++) if (j.mask & (1u << p)) plane_put(p, j.orig[p]);
         ph_log("intel: voltages put back after an unclean exit");
     }

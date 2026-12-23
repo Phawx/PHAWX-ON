@@ -651,6 +651,12 @@ static void test_intel(void)
     set("cpu.uv", -80); set("cpu.turbo_p", 3000); set("cpu.uncmax", 2000);
     bk_inteltune.shutdown();
     CHECK(i_turbo == TURBO0 && i_unc == UNC0 && !i_uv[0] && !i_uv[2] && journal() == 0);
+    /* ended while it was 1.7.0, which knew five planes: here -60 mV on the cores and cache, over the firmware's -10 */
+    int32_t old[] = { -10, 0, -10, 0, 0, 5 };
+    jr_put(JR_BOOT, L"IntelVolts", old, sizeof old);
+    i_uv[0] = i_uv[2] = -61 & 0x7FF;
+    restart(&bk_inteltune);
+    CHECK(i_uv[0] == (-10 & 0x7FF) && i_uv[2] == (-10 & 0x7FF) && !i_uv[1] && !i_uv[4] && journal() == 0);
     /* the firmware had an undervolt of its own: that is what "back" means */
     i_uv[0] = i_uv[2] = -31 & 0x7FF;
     restart(&bk_inteltune);
@@ -1075,6 +1081,16 @@ static void test_moves(void)
     CHECK(pws(&plan_b, &EPP0)[0] == 33 && pws(&plan_b, &HIBER)[0] == 0 && pw(&EPP0)[0] == 20 && pw(&HIBER)[1] == 7200);
     reset("cpu.cores_e"); reset("power.hibernate"); reset("power.epp");
     CHECK(pw(&EPP0)[0] == 33 && journal() == 0);
+    /* the CPU max clock goes along too, and as at a start a frequency cap of its own comes after it */
+    set("auto.cpumax", 2000); set("cpu.freqcap", 3000);
+    plan = plan_b;
+    ph_watch_plan();
+    CHECK(pw(&FREQ0)[0] == 3000 && pw(&FREQ1)[0] == 2000 && pws(&plan_a, &FREQ0)[0] == 0);
+    plan = plan_a;
+    ph_watch_plan();
+    CHECK(pw(&FREQ0)[0] == 3000 && pw(&FREQ1)[0] == 2000 && pws(&plan_b, &FREQ0)[0] == 0);
+    reset("cpu.freqcap"); reset("auto.cpumax");
+    CHECK(pw(&FREQ0)[0] == 0 && journal() == 0);
     /* what AutoTDP holds is its own to put back first (plan_check, at most 2 s later) */
     auto_on = auto_epp = 1;
     wp_set_epp(-1, 0);

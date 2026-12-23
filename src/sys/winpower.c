@@ -867,9 +867,9 @@ int wp_moved(void)
         if (todo[i]->two_src) wp_sources(todo[i]);
         else todo[i]->set(todo[i], todo[i]->val);
     }
-    /* the CPU max clock where it works through the frequency caps */
-    ph_ctl *x = ph_ctl_find("auto.cpumax");
-    if (other && x && x->active && x->val > 0 && ph_cpu_clk() == &winclk && !autotdp_owns(x)) x->set(x, x->val);
+    /* the CPU max clock where it works through the frequency caps, and what their own rows make of it */
+    ph_ctl *x = ph_ctl_find("auto.cpumax"), *cap = ph_ctl_find("cpu.freqcap");
+    if (other && cap && x && x->active && x->val > 0 && ph_cpu_clk() == &winclk && !autotdp_owns(x)) reapply_shared(cap);
     if (other && hint_off) { hint_off = 0; wp_latency_hint(1); }
     LK();
     if (pending) arm_commit();

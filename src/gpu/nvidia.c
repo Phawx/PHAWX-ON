@@ -547,9 +547,9 @@ static int nv_init(void)
         lstrcpynW(dev_name, L"NVIDIA GPU", PH_ARRAY(dev_name));
 
     unsigned int pmin = 0, pmax = 0, pcur = 0;
-    /* left by a run that was ended */
-    saved j;
-    if (jr_get(JR_BOOT, L"Nvidia", &j, sizeof j) == sizeof j) {
+    /* left by a run that was ended; one of an older version has fewer fields */
+    saved j = { 0 };
+    if (jr_get(JR_BOOT, L"Nvidia", &j, sizeof j) >= (int)offsetof(saved, vf_set)) {
         int v, lo, hi;
         if (j.vf_set && !vf_get(&v, &lo, &hi)) vf_set(j.vf);
         if (j.locked && nv.resetlock) nv.resetlock(dev);
