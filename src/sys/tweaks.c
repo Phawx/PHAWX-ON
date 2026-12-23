@@ -61,7 +61,7 @@ static const tweak tweaks[] = {
       NULL, { 0, 1 }, 0, 0, 21999, NULL },
     { "sys.nomodernstandby", L"Disable Modern Standby", CF_DANGER | CF_ADVANCED, 1,
       { { HKLM, POWER, L"PlatformAoAcOverride" } },
-      NULL, { DEL, 0 }, DEL, 0, 0, ms_avail, 0, L"Stays after exit, needs a Windows restart",
+      NULL, { DEL, 0 }, DEL, 0, 0, ms_avail, 0, L"Stays after exit. Needs a restart",
       L"Most handhelds have no other kind of sleep. After a restart the power button may then only turn off the screen, or hibernate. "
       L"Some do not wake up from the old kind of sleep. Try it when you can do without this PC for a while. It stays until you turn "
       L"this off and restart again.", SO_OTHER + 9 },
@@ -79,7 +79,7 @@ static const tweak tweaks[] = {
     /* handhelds that start SteamOS or Bazzite too: Linux keeps the PC's clock in UTC */
     { "sys.utc", L"PC clock in UTC", CF_ADVANCED, 1,
       { { HKLM, L"SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation", L"RealTimeIsUniversal" } },
-      NULL, { DEL, 1 }, DEL, 0, 0, NULL, 0, L"For Linux beside Windows. Needs a restart" },
+      NULL, { DEL, 1 }, DEL, 0, 0, NULL, 0, L"For Linux too. Needs a restart" },
     /* Microsoft's own switch, documented (KB4073119) for Intel's TSX, MDS and L1TF flaws "with
        Hyper-Threading disabled": it also turns on every protection of that list */
     { "sys.nosmt", L"One thread per core (no SMT)", CF_DANGER | CF_ADVANCED, 1,
@@ -208,7 +208,7 @@ static int sub_text(const ph_ctl *c, wchar_t *b, int n)
         lstrcpynW(b, L"This PC has no other sleep: turn it off", n);
         return TONE_BAD;
     }
-    lstrcpynW(b, t->sub ? t->sub : L"Stays after exit, needs a Windows restart", n);
+    lstrcpynW(b, t->sub ? t->sub : L"Stays after exit. Needs a restart", n);
     return TONE_DIM;
 }
 

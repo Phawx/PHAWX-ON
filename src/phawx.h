@@ -697,10 +697,12 @@ void hotkeys_pad(int act);              /* WM_PH_PAD */
 int  hotkeys_pad_set(int act, uint32_t mask);   /* recorded: 0 = taken over; else it has said why not */
 const wchar_t *hotkeys_pad_of(uint32_t mask, int act);  /* the other action these buttons, for act, would also start; act -1: for the menu */
 const wchar_t *hotkeys_menu(void);      /* the key that opens the menu, NULL = another program has it */
+void hotkeys_tdp_text(const ph_ctl *t, int32_t v, wchar_t *b, int n);   /* the TDP in the set shown, with the cap that holds it on battery */
 void hotkeys_steps(int on);             /* the TDP and GPU step keys */
 void hotkeys_picked(int i, const wchar_t *path);
 /* "Screen follows the FPS target": the lowest refresh rate that is a whole multiple of fps, 0 = as
    it was. Main thread. AutoTDP says its target here, whether the row is on or not. */
+int  display_follow_saves(void);       /* it would let the screen run slower for the target that was picked */
 void display_follow(int fps);
 void display_follow_back(void);         /* the user's own rate for now; the row stays as it is */
 void display_follow_again(void);        /* the screen, its rate or the target's kind changed */

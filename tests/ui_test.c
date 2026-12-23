@@ -95,6 +95,8 @@ void jr_flush(void) {}
 void ph_lock(CRITICAL_SECTION *c) { EnterCriticalSection(c); }
 int testclk_running(void) { return 0; }
 int testclk_cycling(void) { return 0; }
+static int slower;
+int display_follow_saves(void) { return slower; }
 
 /* ---------- rows ---------- */
 static int uv_mv;
@@ -393,6 +395,11 @@ int main(void)
         if (text_w(dc, f_small, b) * 108 / 100 > pw - S(2 * PAD)) { printf("  \"%ls\"\n", b); CHECK(!"one line"); }
     }
 
+    printf("the line under a Windows switch is not cut\n");
+    int left = pw - S(PAD) - S(44) - 2 * S(8) - text_w(dc, f_small, L"Default") - S(PAD) - S(IND);
+    CHECK(widest(dc, f_small, "src/sys/tweaks.c", "_avail, ", left) >= 4 && widest(dc, f_small, "src/sys/tweaks.c", "NULL, 0, ", left) >= 1 &&
+          widest(dc, f_small, "src/sys/tweaks.c", "t->sub : ", left) == 1);
+
     printf("the row that is selected can be told, and read\n");
 #define RATIO(x, y) ((lum(x) + 0.05) / (lum(y) + 0.05))
     CHECK(RATIO(C_ACC, C_BG) >= 3 && RATIO(C_ACC, C_SEL) >= 3 && RATIO(C_DIM, C_SEL) >= 4.5 && RATIO(C_DANGER, C_SEL) >= 4.5);
@@ -465,11 +472,16 @@ int main(void)
     CHECK(rows[0] == &guide_row && rows[1] == &for_row && sel == 2);    /* a press there turns AutoTDP on, and does not change to battery */
 
     printf("Get started\n");
-    drv = 0; f_next(&guide_row, b, 128); TEXT_IS(b, L"Next: get PawnIO, for the TDP");
+    drv = pm = 0; f_next(&guide_row, b, 128); TEXT_IS(b, L"Next: get PawnIO and PresentMon");
+    pm = 2; f_next(&guide_row, b, 128); TEXT_IS(b, L"Next: get PawnIO, for the TDP");
     drv = 1; pm = 0; f_next(&guide_row, b, 128); TEXT_IS(b, L"Next: get PresentMon, for the FPS"); f_left(&guide_row, 0, b, 128);
     pm = 2; t[0].active = 0; f_next(&guide_row, b, 128); TEXT_IS(b, L"Next: turn on AutoTDP");
-    t[0].active = 1; f_next(&guide_row, b, 128); TEXT_IS(b, L"Next: pick a target, like 40 FPS");
+    t[0].active = 1; f_next(&guide_row, b, 128); TEXT_IS(b, L"Next: pick a target, 30 to 60 FPS");
+    static ph_ctl cap = { .key = "cpu.dcmax", .label = L"Highest TDP on battery", .type = CT_SLIDER, .page = PG_CPU, .max = 30 }, fol = { .key = "display.follow", .label = L"Screen", .type = CT_TOGGLE, .page = PG_QUICK };
+    ph_register_ctl(&cap); ph_register_ctl(&fol); CHECK(PH_ARRAY(steps) <= 8);
     t[1].key = "auto.fps"; t[1].active = 1; ph_ctl fix = { .key = "gpu.igpufix", .label = L"iGPU clock control", .type = CT_TOGGLE, .page = PG_GPU, .set = set_flip };
+    slower = 1; f_next(&guide_row, b, 128); TEXT_IS(b, L"Next: a screen that follows the target"); slower = 0;
+    f_next(&guide_row, b, 128); TEXT_IS(b, no_cap() ? L"Next: the highest TDP on battery" : L"All done"); cap.active = 1;
     ph_register_ctl(&fix); rebuild(); f_next(&guide_row, b, 128); TEXT_IS(b, L"Next: let AutoTDP slow the GPU");
     sel = 0; ui_nav(IN_OK); CHECK(page == PG_GPU && cur() == &fix);     /* A goes there */
     fix.active = 1; page = PG_QUICK; rebuild(); CHECK(row(&guide_row) < 0);     /* nothing left: gone */

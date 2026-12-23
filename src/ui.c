@@ -2312,8 +2312,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 
 static int sub_cap(const ph_ctl *c, wchar_t *b, int n)
 {
-    (void)c;
-    lstrcpynW(b, L"CPU max clock on the Quick page sets it too", n);
+    lstrcpynW(b, autotdp_owns(c) ? L"AutoTDP sets the clock now, not this row" : L"The lower of this and CPU max clock counts", n);
     return TONE_DIM;
 }
 

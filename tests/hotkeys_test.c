@@ -106,10 +106,13 @@ static ph_ctl t[] = {
     { .key = "auto.fps", .label = L"Target FPS", .type = CT_SLIDER, .flags = CF_PROFILE, .min = 20, .max = 240, .def = 60, .set = keep },
     { .key = "display.refresh", .label = L"Refresh rate", .type = CT_CHOICE, .flags = CF_OPTIONAL | CF_PROFILE | CF_FLICKER, .choices = rates,
       .get = get_hz, .set = set_hz, .release = rel_hz },
+    { .key = "cpu.dcmax", .label = L"Highest TDP on battery", .type = CT_SLIDER, .min = 5000, .max = 30000, .def = 10000, .val = 10000, .set = keep },
     { .key = "t.state", .label = L"Start with Windows", .type = CT_TOGGLE, .flags = CF_NOSAVE, .acts = 1, .get = get_state, .set = set_state },
 };
 #define TDP t[0]
 #define HZ t[4]
+#define CAP t[5]
+#define STATE t[6]
 
 /* what main.c does when the charger comes or goes */
 static void power(int ac) { g_plat.on_ac = ac; cfg_dc_power(!ac); ph_apply_all(0); }
@@ -127,22 +130,26 @@ int main(void)
 
     printf("a preset is an action, not a setting in force\n");
     cfg_dc_edit(&TDP, 0, 12000); cfg_dc_edit(&TDP, 1, 9000);
-    shown = 0; ph_ctl_apply(p, 2); shown = -1;                          /* the 25 W one, picked in the menu */
-    IS(hw_tdp, 25000); IS(preset_now(), 2); CHECK(!p->active);
+    shown = 0; ph_ctl_apply(p, 2); shown = -1;                          /* the high one, picked in the menu */
+    IS(hw_tdp, 17000); IS(preset_now(), 2); CHECK(!p->active);
     power(0); IS(hw_tdp, 9000); IS(preset_now(), 3); cfg_dc_get(&TDP, 1, &v); IS(v, 9000);
-    power(1); IS(hw_tdp, 25000);
+    power(1); IS(hw_tdp, 17000);
     cfg_dc_edit(&TDP, 0, 8000); ph_apply_all(0); IS(hw_tdp, 8000); IS(preset_now(), 0);     /* the slider, then sleep */
     printf("the same for another row that only shows what is so\n");
-    ph_ctl_apply(&t[5], 1); state = 0; state_sets = 0; ph_apply_all(0);     /* turned off elsewhere since */
-    IS(state_sets, 0); IS(state, 0); CHECK(!t[5].active);
+    ph_ctl_apply(&STATE, 1); state = 0; state_sets = 0; ph_apply_all(0);     /* turned off elsewhere since */
+    IS(state_sets, 0); IS(state, 0); CHECK(!STATE.active);
 
     printf("the set of values that the menu shows\n");
     shown = 1; sets = 0; IS(preset_now(), 3); hotkeys_fire(14);         /* the battery view while plugged in */
-    cfg_dc_get(&TDP, 1, &v); IS(v, 15000); cfg_dc_get(&TDP, 0, &v); IS(v, 8000); IS(sets, 0); IS(preset_now(), 1); SAID(L"TDP: 15 W on battery");
+    cfg_dc_get(&TDP, 1, &v); IS(v, 12000); cfg_dc_get(&TDP, 0, &v); IS(v, 8000); IS(sets, 0); IS(preset_now(), 1); SAID(L"TDP: 12 W on battery");
     shown = 0; IS(preset_now(), 0); shown = -1;
     printf("on battery a changed setting becomes its battery value\n");
     cfg_dc_clear(&TDP, 1); power(0); IS(hw_tdp, 8000);
-    hotkeys_fire(15); IS(hw_tdp, 25000); cfg_dc_get(&TDP, 0, &v); IS(v, 8000);
+    hotkeys_fire(15); IS(hw_tdp, 17000); cfg_dc_get(&TDP, 0, &v); IS(v, 8000); SAID(L"TDP: 17 W");
+    printf("... and says so where the highest TDP on battery holds it lower\n");
+    CAP.active = 1; hotkeys_fire(15); SAID(L"TDP: 17 W, held at 10 W on battery"); hotkeys_fire(13); SAID(L"TDP: 8 W");
+    power(1); hotkeys_fire(15); SAID(L"TDP: 17 W"); shown = 1; hotkeys_fire(15); SAID(L"TDP: 17 W on battery, held at 10 W"); shown = -1;
+    cfg_dc_edit(&TDP, 0, 8000); power(0); CAP.active = 0;
     hotkeys_fire(10); IS(at_on, 1); IS(cfg_dc_get(&t[1], 0, &v), 0); IS(cfg_dc_get(&t[1], 1, &v), 1); IS(v, 1);
     hotkeys_fire(11); cfg_dc_get(&t[3], 0, &v); IS(v, 60); cfg_dc_get(&t[3], 1, &v); IS(v, 30);
     power(1); IS(hw_tdp, 8000);
@@ -218,6 +225,11 @@ int main(void)
     display_follow(50); IS(hw_hz, 4);                                   /* none fits: the user's own */
     display_follow(40); ph_ctl_apply(&t[2], 0); display_follow_again(); IS(hw_hz, 4);    /* the target is the refresh rate */
     ph_ctl_apply(&t[2], 2); display_follow(40); ph_ctl_apply(&fol_row, 0); IS(hw_hz, 4);
+    printf("Get started proposes it where the screen could run slower\n");
+    fol_on = 0; ph_ctl_reset(&HZ); hw_hz = 3; ph_ctl_apply(&t[3], 40); CHECK(display_follow_saves()); ph_ctl_apply(&t[3], 60); CHECK(display_follow_saves());
+    ph_ctl_apply(&t[3], 120); CHECK(!display_follow_saves()); ph_ctl_apply(&t[3], 50); CHECK(!display_follow_saves());
+    ph_ctl_apply(&t[3], 60); hw_hz = 1; CHECK(!display_follow_saves()); hw_hz = 3; ph_ctl_apply(&t[2], 0); CHECK(!display_follow_saves());     /* at 60 Hz already; the rate is the target */
+    ph_ctl_apply(&t[2], 2); ph_ctl_apply(&t[3], 60); ph_ctl_apply(&HZ, 4);
     printf("... and says why when it does not\n");
 #define WHY(want) do { fol_sub(&fol_row, b, 128); lstrcpynW(said, b, 200); SAID(want); } while (0)
     WHY(L"For AutoTDP with a target in FPS"); ph_ctl_apply(&fol_row, 1); at_on = 0; WHY(L"Waits: turn on AutoTDP");

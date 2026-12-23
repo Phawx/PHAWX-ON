@@ -11,7 +11,7 @@ static const char help[] =
     /* Quick */
     H("app.start", "A goes there. Hold X, or this row, to hide it for good")
     H("auto.on", "Holds the target FPS with the least clocks and watts")
-    H("auto.target", "A low target saves the most power: try 40 or 60 FPS")
+    H("auto.target", "A low one saves the most: best a whole part of the Hz")
     H("auto.fps", "Lower saves the most power; motion is less smooth")
     H("uv.offer", "Less voltage saves power at the same speed")
     H("uv.allow", "Less voltage saves power; too little and Windows stops")
@@ -194,12 +194,16 @@ static int used(const char *key) { ph_ctl *c = ph_ctl_find(key); return c && (c-
 
 static int no_drv(void) { return !drv_ok(); }
 static int no_pm(void) { return !fps_status(); }
+static int no_parts(void) { return no_drv() || no_pm(); }
 static int no_auto(void) { return !used("auto.on"); }
 static int no_target(void) { return !used("auto.target") && !used("auto.fps"); }
-static int no_follow(void)
+static int no_follow(void) { return shown("display.follow") && !used("display.follow") && display_follow_saves(); }
+static int no_cap(void)
 {
-    ph_ctl *t = ph_ctl_find("auto.target");
-    return t && t->active && t->val > 1 && shown("display.follow") && !used("display.follow");
+    static int bat = -1;
+    SYSTEM_POWER_STATUS ps;
+    if (bat < 0) bat = !GetSystemPowerStatus(&ps) || ps.BatteryFlag != 128;
+    return bat && shown("cpu.dcmax") && !used("cpu.dcmax");
 }
 static int no_gpu(void) { return shown("gpu.igpufix") && !used("gpu.igpufix"); }
 static int no_test(void) { return shown("auto.testclk") && !shown("auto.testforget"); }
@@ -211,11 +215,11 @@ static int no_uv(void)
 }
 
 static const struct { int (*open)(void); const wchar_t *next; const char *key; uint8_t page; } steps[] = {
-    { no_drv, L"Next: get PawnIO, for the TDP", NULL, PG_PLUGINS },
-    { no_pm, L"Next: get PresentMon, for the FPS", NULL, PG_PLUGINS },
+    { no_parts, L"Next: get PawnIO and PresentMon", NULL, PG_PLUGINS },
     { no_auto, L"Next: turn on AutoTDP", "auto.on", PG_QUICK },
-    { no_target, L"Next: pick a target, like 40 FPS", "auto.target", PG_QUICK },
+    { no_target, L"Next: pick a target, 30 to 60 FPS", "auto.target", PG_QUICK },
     { no_follow, L"Next: a screen that follows the target", "display.follow", PG_QUICK },
+    { no_cap, L"Next: the highest TDP on battery", "cpu.dcmax", PG_CPU },
     { no_gpu, L"Next: let AutoTDP slow the GPU", "gpu.igpufix", PG_GPU },
     { no_test, L"Next: run Test clocks", "auto.testclk", PG_CPU },
     { no_uv, L"Next, if you like: an undervolt", "uv.find", PG_CPU },
@@ -251,7 +255,8 @@ static int f_next(const ph_ctl *c, wchar_t *b, int n)
 {
     int left, k = next_step(&left);
     (void)c;
-    lstrcpynW(b, k == 0 && back ? L"Next: restart Phawx ON" : k >= 0 ? steps[k].next : L"All done", n);
+    lstrcpynW(b, k < 0 ? L"All done" : k ? steps[k].next : back ? L"Next: restart Phawx ON" : !no_pm() ? L"Next: get PawnIO, for the TDP" :
+                 !no_drv() ? L"Next: get PresentMon, for the FPS" : steps[0].next, n);
     return TONE_DIM;
 }
 
@@ -263,7 +268,7 @@ void guide_update(void)
 {
     uv_hint_show();
     int n, k = cfg_get_int("global", "app.started", 0) ? -1 : next_step(&n);
-    back = k == 0 && drv_came_back();
+    back = k == 0 && no_drv() && drv_came_back();
     if (k < 0) guide_row.flags |= CF_HIDDEN;
     else guide_row.flags &= (uint16_t)~CF_HIDDEN;
 }
