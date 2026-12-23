@@ -3,7 +3,7 @@ intel || return 0
 stay_up; gpd; mode() { echo "$(get_hw disp_w 1920)x$(get_hw disp_h 1080)@$(get_hw disp_hz 120)"; }; B=${PLAN}_be337238c7
 echo "ended with a fan speed, a screen mode and plan values; the user changes one, and another program holds the fan controller"
 ini "[global]" "app.migrated=1" "dev.fanok=1" "dev.fanmode=1" "dev.fanspeed=20" "display.res@PNL0001=1280x720" "power.boost=1" "power.maxstate=50"
-start; is "set" "$(get_hw ec_7a) $(mode) $(get_hw pw_ac_$B)" "49 1280x720@60 1"; kill_app; set_hw pw_ac_$B 4
+start; is "set" "$(get_hw ec_7a) $(mode) $(get_hw pw_ac_$B)" "49 1280x720@120 1"; kill_app; set_hw pw_ac_$B 4
 (ctl holdec 12000 &); ini "[global]" "app.migrated=1" "dev.fanok=1"; start; sleep 5
 is "fan, while the controller is still held" "$(get_hw ec_7a)" 0; is "screen mode" "$(mode)" "1920x1080@120"
 is "boost mode as the user set it, plugged in" "$(get_hw pw_ac_$B)" 4; is "on battery" "$(get_hw pw_dc_$B)" 2

@@ -44,7 +44,7 @@ static const wchar_t *const fit_ch[] = { L"Keep the shape", L"Fill the screen", 
 static const wchar_t *const sync_ch[] = { L"Always off", L"Off, unless the game asks", L"On, unless the game asks", L"Always on", NULL };
 static const wchar_t *const af_ch[] = { L"The game decides", L"2x", L"4x", L"8x", L"16x", NULL };
 static const wchar_t *const tess_ch[] = { L"The game decides", L"AMD optimized", L"Off", L"2x", L"4x", L"6x", L"8x", L"16x", L"32x", L"64x", NULL };
-static const wchar_t *const vari_ch[] = { L"Off", L"Brightest", L"Bright", L"Balanced", L"Save battery", L"Save the most", NULL };
+static const wchar_t *const vari_ch[] = { L"Off", L"On", L"Brightest", L"Bright", L"Balanced", L"Save battery", L"Save the most", NULL };
 static const uint8_t tess_lv[] = { 0, 0, 1, 2, 4, 6, 8, 16, 32, 64 };
 
 static const feat F[] = {
@@ -117,9 +117,11 @@ static int rd(int kind, void *o, int get, int *v)
     }
 }
 
-/* what a row's choice asks for, and the choice that what is set now stands for */
-static int goal(int kind, int v, int now) { return kind != IS_VARI ? v : v ? v << 1 | 1 : now & ~1; }
-static int shown(int kind, int now) { return kind != IS_VARI ? now : now & 1 ? now >> 1 ? now >> 1 : -1 : 0; }
+/* What a row's choice asks for, from what is set now and what was before (-1 = the same), and the
+   choice that what is set now stands for. Vari-Bright: 1 is on at the level the driver had, which
+   is all that 1.7.0 knew and saved. */
+static int goal(int kind, int v, int now, int was) { return kind != IS_VARI ? v : v > 1 ? (v - 1) << 1 | 1 : v ? (was >= 0 ? was : now) | 1 : now & ~1; }
+static int shown(int kind, int now) { return kind != IS_VARI ? now : now & 1 ? (now >> 1) + 1 : 0; }
 
 static int wr(int kind, void *o, int set, int v, int now)
 {
@@ -220,7 +222,7 @@ static int put(int f, int v)
         void *p = item(&w, i, F[f].item);
         if (!p) continue;
         if (rd(F[f].kind, p, F[f].get, &now)) { FREE(p); continue; }
-        int to = v >= 0 ? goal(F[f].kind, v, now) : sv.orig[f][at];
+        int to = v >= 0 ? goal(F[f].kind, v, now, sv.orig[f][at]) : sv.orig[f][at];
         if (v >= 0 && sv.orig[f][at] < 0 && now != to) {
             sv.orig[f][at] = (int8_t)now;
             journal();
@@ -245,7 +247,7 @@ static int f_get(ph_ctl *c, int32_t *out)
     if (walk_begin(&w, f->by)) return -1;
     for (int i = 0; i < w.n && r; i++) {
         void *p = item(&w, i, f->item);
-        if (p && !rd(f->kind, p, f->get, &v) && (v = shown(f->kind, v)) >= 0) { *out = v; r = 0; }
+        if (p && !rd(f->kind, p, f->get, &v)) { *out = shown(f->kind, v); r = 0; }
         FREE(p);
     }
     walk_end(&w);
@@ -418,9 +420,22 @@ static void find(int by)
     }
 }
 
+/* 1.7.0 wrote down GPUs by their place, from 1 */
+static void name_gpus(void)
+{
+    walk w;
+    if (walk_begin(&w, BY_GPU)) return;
+    for (int i = 0; i < PER; i++) {
+        uint64_t *u = &sv.uid[BY_GPU][i];
+        if (*u && *u <= (uint64_t)w.n) *u = w.uid[*u - 1];
+    }
+    walk_end(&w);
+}
+
 void radeon_display_init(void)
 {
     if (jr_get(JR_ANY, L"RadeonDisplay", &sv, sizeof sv) != sizeof sv) { ZeroMemory(&sv, sizeof sv); memset(sv.orig, -1, sizeof sv.orig); }
+    else name_gpus();
     for (int f = 0; f < NF; f++) if (held(f)) put(f, -1);           /* left by a run that was ended */
     for (int f = 0; f < NF; f++) {
         ctls[f] = (ph_ctl){ .key = F[f].key, .label = F[f].label, .type = F[f].choices ? CT_CHOICE : CT_TOGGLE, .page = F[f].page, .order = F[f].order,

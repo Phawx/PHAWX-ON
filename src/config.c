@@ -370,7 +370,7 @@ char cfg_monitor[17];
 static const char *save_key(const ph_ctl *c)
 {
     static char k[64];
-    if (!c->by_text) return c->key;
+    if (c->by_text != 1) return c->key;
     ph_snprintf(k, sizeof k, "%s@%s", c->key, cfg_monitor);
     return k;
 }
@@ -381,7 +381,7 @@ static int row_of(const wchar_t *k, int what, int *old)
     for (int i = 0, n = ph_ctl_count(); i < n; i++) {
         const ph_ctl *c = ph_ctl_at(i);
         if (!saves(c, what)) continue;
-        *old = c->by_text && key_eq(c->key, k);
+        *old = c->by_text == 1 && key_eq(c->key, k);
         if (*old || key_eq(save_key(c), k)) return i;
     }
     return -1;
@@ -447,6 +447,7 @@ static void load_sec(const wchar_t *ws, int what, const ph_ctl *only)
         if (c->by_name) on = *v && lstrcmpW(trim(v), L"d");
         if (on && (c->by_text || c->by_name) && !old) {
             for (x = c->max; x >= 0 && lstrcmpiW(c->choices[x], trim(v)); x--) {}
+            if (x < 0 && c->by_text == 2 && a[0] >= '0' && a[0] <= '9' && (x = parse_int(a, -1)) > c->max) x = -1;
             on = x >= 0;        /* a mode this monitor (or a plan this PC) does not offer changes nothing, and stays saved */
             if (!on) c->held = 1;
         } else if (on) {

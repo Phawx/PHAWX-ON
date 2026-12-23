@@ -39,6 +39,8 @@ int input_has_pad(void) { return has_pad; }
 const wchar_t *hotkeys_menu(void) { return key_ok ? L"Ctrl+Alt+P" : NULL; }
 void profiles_list(void) {}
 void display_follow_again(void) { followed++; }
+static int backs;
+void display_follow_back(void) { backs++; }
 const wchar_t *app_profile(void) { return profile; }
 void app_tray_update(void) {}
 int ph_advanced(void) { return 0; }
@@ -98,7 +100,7 @@ static ph_ctl t[] = {
     { .key = "t.list", .label = L"List", .type = CT_CHOICE, .order = 4, .choices = cl_ch },
     { .key = "t.fps", .label = L"Target FPS", .type = CT_SLIDER, .order = 5, .min = 20, .max = 240 },
     { .key = "t.uv", .label = L"Undervolt", .type = CT_SLIDER, .order = 6, .min = 0, .max = 240, .ask = 10 },
-    { .key = "t.rate", .label = L"Refresh rate", .type = CT_CHOICE, .order = 7, .choices = cl_ch, .flags = CF_OPTIONAL | CF_FLICKER, .get = get_rate, .set = set_rate },
+    { .key = "t.rate", .label = L"Refresh rate", .type = CT_CHOICE, .order = 7, .choices = cl_ch, .flags = CF_OPTIONAL | CF_FLICKER, .get = get_rate, .set = set_rate, .by_text = 1 },
     { .key = "t.state", .label = L"Preset", .type = CT_CHOICE, .order = 8, .choices = cl_ch, .flags = CF_NOSAVE, .acts = 1, .get = get_state, .set = set_state },
 };
 static int cur_clk(ph_clk *d, int *mhz) { (void)d; *mhz = 3888; return 0; }
@@ -273,6 +275,16 @@ int main(void)
         CHECK(ui_mode_ask(&t[7]) == 1 && conf == &t[7] && trial.c);     /* another monitor: asked */
         CHECK(ui_mode_ask(&t[7]) == -1);
         followed = 0; trial_end(1); CHECK(mode_known() && followed == 1); CHECK(ui_mode_ask(&t[7]) == 0);
+        /* how the picture is fitted is no size or rate: always asked, and back without an answer */
+        t[7].by_text = 0; rate = 0; t[7].active = 0;
+        apply_val(&t[7], 1, 0); CHECK(conf == &t[7] && trial.c && rate == 1);
+        trial.end = 0; wndproc(hw, WM_TIMER, TM_TRIAL, 0); CHECK(!trial.c && !t[7].active);
+        t[7].by_text = 1;
+        /* the screen or the program goes before the answer: the rate goes back, the row that follows stays on */
+        cfg_set_str("modes", mk, NULL); t[8].active = 0; state = 1; followed = 0;
+        CHECK(ui_mode_ask(&t[8]) == 1); ui_mode_revert();
+        CHECK(!trial.c && !conf && backs == 1 && !followed && state == 1);
+        CHECK(ui_mode_ask(&t[8]) == 1); trial_end(0); CHECK(backs == 1 && state == 0);      /* a "no" turns it off */
     } else printf("  (no screen here)\n");
 
     printf("the refresh rate while it follows the FPS target\n");

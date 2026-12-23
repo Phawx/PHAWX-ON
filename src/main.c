@@ -702,6 +702,7 @@ static void app_cleanup(void)
     }
     if (fg_hook) { UnhookWinEvent(fg_hook); fg_hook = NULL; }
     game_track(0);
+    ui_mode_revert();
     ui_show(0);
     display_follow(0);      /* the user's own refresh rate again */
     g_main = NULL;
@@ -832,7 +833,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
             if (cleaned) return 0;
             if (radeon_display_screens() && ++tries < 4) SetTimer(h, TM_SCREENS, 5000, NULL);
             else tries = 0;
-            intel_display_screens();
+            intel_display_screens(cur_profile);
             ui_refresh();
         }
         else if (w == TM_CHECK) { KillTimer(h, TM_CHECK); ph_backends_tick(); }

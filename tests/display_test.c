@@ -39,6 +39,9 @@ int cfg_set_str(const char *s, const char *k, const char *v)
     return 0;
 }
 int cfg_get_str(const char *s, const char *k, char *b, int n) { (void)s; if (rate(k) < 0) return 0; lstrcpynA(b, "1", n); return 1; }
+void cfg_front_sync(int a) { (void)a; }
+static int loads;
+void cfg_load_row(ph_ctl *c, const wchar_t *e) { CHECK(c->held && !wcscmp(e, L"g.exe")); c->held = 0; loads++; }
 void cfg_del_like(const char *s, const char *h) { (void)s; for (int i = 0; i < 8; i++) if (!strncmp(rates[i], h, strlen(h))) rates[i][0] = 0; }
 /* Windows knows the screens on targets 11 and 12; what stands there may be swapped */
 static uint64_t win_uid[2] = { 0xA1, 0xB2 };
@@ -207,20 +210,34 @@ static void radeon(void)
     for (int i = 2; c->choices[i]; i++) CHECK(!c->set(c, i) && s3d[13][1] == 2 && !c->get(c, &v) && v == i);
     CHECK(s3d[13][2] == 64);
     c = row("radeon.varibright");
-    CHECK(!c->get(c, &v) && v == 2);
-    for (int i = 1; i <= 5; i++) CHECK(!c->set(c, i) && st[0][19].v == 1 && st[0][19].lv == i && !c->get(c, &v) && v == i);
+    CHECK(!c->get(c, &v) && v == 3);
+    for (int i = 1; i <= 5; i++) CHECK(!c->set(c, i + 1) && st[0][19].v == 1 && st[0][19].lv == i && !c->get(c, &v) && v == i + 1);
+    CHECK(!c->set(c, 1) && st[0][19].v == 1 && st[0][19].lv == 2);     /* 1.7.0's "On": at the driver's own level */
     CHECK(!c->set(c, 0) && st[0][19].v == 0 && !c->get(c, &v) && v == 0);
     c->release(c);
     CHECK(st[0][19].v == 1 && st[0][19].lv == 2);       /* on, at the level it had */
     st[0][19].v = 0; st[0][19].lv = 4;                  /* off, with a level that waits */
-    CHECK(!c->set(c, 1) && st[0][19].v == 1 && st[0][19].lv == 1);
+    CHECK(!c->set(c, 2) && st[0][19].v == 1 && st[0][19].lv == 1);
+    c->release(c);
+    CHECK(st[0][19].v == 0 && st[0][19].lv == 4);
+    CHECK(!c->set(c, 1) && st[0][19].v == 1 && st[0][19].lv == 4);
     c->release(c);
     CHECK(st[0][19].v == 0 && st[0][19].lv == 4);
     st[0][19].v = 1; st[0][19].lv = 2;
-    CHECK(!c->set(c, 5) && !c->set(c, 0) && st[0][19].v == 0 && st[1][19].v == 0);
+    CHECK(!c->set(c, 6) && !c->set(c, 0) && st[0][19].v == 0 && st[1][19].v == 0);
 
     /* the run is ended here; the next one starts with what is left in the journal */
     CHECK(!same() && jn[0] > 0);
+    nrows = 0;
+    radeon_display_init();
+    CHECK(same() && !jn[0]);
+
+    /* the same after 1.7.0, which wrote down the GPU by its place, and Vari-Bright without its level */
+    struct { uint64_t uid[2][6]; int8_t orig[10][6]; } o = { .uid = { { uids[0] }, { 1 } } };
+    memset(o.orig, -1, sizeof o.orig);
+    o.orig[4][0] = 1; o.orig[5][0] = 1; o.orig[7][0] = 1; o.orig[8][0] = 0;
+    st[0][19].v = 0; s3d[8][1] = 3; s3d[13][1] = 2; s3d[12][1] = 1;
+    jr_put(JR_ANY, L"RadeonDisplay", &o, sizeof o);
     nrows = 0;
     radeon_display_init();
     CHECK(same() && !jn[0]);
@@ -413,6 +430,7 @@ FARPROC __stdcall fake_proc(HMODULE h, const char *n)
 /* intel_display.c is compiled with GetProcAddress renamed to this one, which it takes for a DLL's */
 FARPROC (__stdcall *__imp_fake_proc)(HMODULE, const char *) = fake_proc;
 
+typedef struct { uint8_t fit_set, retro_set, fit_ok[24], retro_ok[2]; scaling_t fit[24]; retro_t retro[2]; } saved17;
 static void off(ph_ctl *c) { c->active = 0; c->val = c->def; c->release(c); }
 
 static void intel(void)
@@ -425,9 +443,9 @@ static void intel(void)
     intel_display_init(NULL, g, 1);
     ph_ctl *f = row("intelgpu.scaling"), *r = row("intelgpu.retro"), *s = row("intelgpu.vrr"), *lo = row("intelgpu.vrrmin"), *hi = row("intelgpu.vrrmax");
     CHECK(f && r && s && lo && hi && !((f->flags | r->flags | s->flags | lo->flags | hi->flags) & CF_HIDDEN));
-    CHECK(!wcscmp(f->choices[1], L"Fill the screen") && !wcscmp(f->choices[2], L"Centered") && !wcscmp(f->choices[3], L"The screen decides"));
-    CHECK(!f->get(f, &v) && v == 3 && f->def == 3);
-    CHECK(f->set(f, 2) && is[0].fit.type == 1);         /* this screen has no "Centered" */
+    CHECK(!wcscmp(f->choices[1], L"Fill the screen") && !wcscmp(f->choices[2], L"By the screen") && f->max == 2);     /* this screen has no "Centered" */
+    CHECK(!wcscmp(r->choices[1], L"Integer") && r->max == 1);
+    CHECK(!f->get(f, &v) && v == 2 && f->def == 2);
     CHECK(!f->set(f, 0) && is[0].fit.type == 8 && is[0].fit.Enable && !f->get(f, &v) && v == 0);
 
     /* every write of the retro scaling blanks the screen: only a change is written */
@@ -445,26 +463,42 @@ static void intel(void)
     CHECK(is[0].fit.type == 4 && jn[1]);
     f->release(f);
     CHECK(is[0].fit.type == 1 && !jn[1]);
+
+    /* the same after 1.7.0, which knew screens by their place; the one on the second output is not there now */
+    saved17 o = { 1, 1, { 1, 1 }, { 1 }, .fit = { is[0].fit, is[1].fit } };
+    o.fit[0].Size = o.fit[1].Size = 28;
+    is[0].fit.type = is[1].fit.type = 8;
+    irt[0] = (retro_t){ .Enable = true, .type = 1 };
+    jr_put(JR_ANY, L"IntelDisplay", &o, sizeof o);
+    nrows = 0;
+    intel_display_init(NULL, g, 1);
+    CHECK(is[0].fit.type == 1 && is[1].fit.type == 8 && !irt[0].Enable && jn[1] && jn[1] != sizeof o);
+    ph_do(f, 2);
+    plugged = 1;
+    intel_display_shutdown();
+    CHECK(is[1].fit.type == 1 && is[0].fit.type == 1 && !jn[1]);
+    plugged = 0;
     ph_do(f, 1);
 
     /* another screen comes, goes, and a third stands in its place: each keeps its own */
     plugged = 1;
     swrites = 0;
-    intel_display_screens();
+    intel_display_screens(L"g.exe");
     CHECK(is[1].fit.type == 4 && swrites == 1 && is[0].fit.type == 4);
-    intel_display_screens();
+    CHECK(!wcscmp(f->choices[2], L"Centered") && f->max == 3 && f->val == 1 && f->def == 3 && !loads);      /* it can do more */
+    intel_display_screens(L"g.exe");
     CHECK(swrites == 1);
     CHECK(!ph_do(f, 2) && is[1].fit.type == 2 && is[0].fit.type == 1);  /* "Centered" is for the second alone, the first has what it had */
     second = 2;
     win_uid[1] = 0xC3;
     is[2].fit.type = 8;
-    intel_display_screens();
+    intel_display_screens(L"g.exe");
     CHECK(is[2].fit.type == 2);
     off(f);
     CHECK(is[2].fit.type == 8 && is[1].fit.type == 2 && jn[1]);
     second = 1;
     win_uid[1] = 0xB2;
-    intel_display_screens();                            /* back, with the row at Default */
+    intel_display_screens(L"g.exe");                            /* back, with the row at Default */
     CHECK(is[1].fit.type == 1 && !jn[1]);
     ph_do(f, 1);
     plugged = 0;

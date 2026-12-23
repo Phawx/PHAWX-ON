@@ -15,7 +15,7 @@ static int fails, checks;
 
 typedef struct { int w, h, hz; } md;
 static struct { const wchar_t *card, *mon; md now, own, list[64]; int n; } S[2];
-static int prim, both = 1, posted;
+static int prim, both = 1, posted, switches;
 static DWORD boot = 5;                                  /* part of the adapter's id, another one after a driver restart */
 static int of(const wchar_t *dev) { return dev[11] - L'1'; }
 
@@ -42,6 +42,7 @@ static LONG f_change(const wchar_t *dev, DEVMODEW *m, HWND h, DWORD fl, void *p)
 {
     (void)h; (void)fl; (void)p;
     int k = of(dev);
+    switches++;
     S[k].now = m ? (md){ (int)m->dmPelsWidth, (int)m->dmPelsHeight, (int)m->dmDisplayFrequency } : S[k].own;
     return 0;
 }
@@ -128,12 +129,12 @@ int main(void)
     bk_display.alive = 1;
 
     /* on the panel, which Intel drives: sizes alone, of its shape, and none that is there already */
-    CHECK(!hidden(K_NEWRES) && !hidden(K_ADD) && hidden(K_NEWHZ));
+    CHECK(!hidden(K_NEWRES) && !hidden(K_ADD) && hidden(K_NEWHZ) && hidden(K_DEL));      /* nothing to remove yet */
     CHECK(pick(L"1600x900") && pick(L"1024x576") && !pick(L"1280x720") && !pick(L"1920x1080") && !pick(L"1440x900"));
     pick(L"1600x900");
     CHECK(!add_mode(NULL, 0) && intl.n == 1 && !rad.n && intl.w == 1600 && intl.h == 900 && !intl.hz && posted == 1);
     CHECK(!strcmp(intl.s.mon, "BOE0A1B") && intl.s.target == 100 && intl.s.adapter.LowPart == boot && !intl.s.only && intl.s.w == 1920 && intl.s.hz == 120);
-    CHECK(ctls[K_ADD].active && wcsstr(toast, L"Resolution"));
+    CHECK(ctls[K_ADD].active && !hidden(K_DEL) && wcsstr(toast, L"Resolution"));
     S[0].list[S[0].n++] = (md){ 1600, 900, 60 };
     moved();
     CHECK(!pick(L"1600x900"));
@@ -142,6 +143,24 @@ int main(void)
     CHECK(r >= 0 && !set_res(&ctls[K_RES], r) && S[0].now.w == 1600);
     d_shutdown();
     CHECK(S[0].now.w == 1920 && S[0].now.hz == 120);
+
+    /* the rate is lent to the FPS target, 60 Hz: putting the resolution again leaves it alone */
+    S[0].list[S[0].n++] = (md){ 1280, 720, 120 };
+    ph_ctl *res = &ctls[K_RES], *hz = &ctls[K_RATE];
+    for (int i = 0; res_ch[i]; i++) if (!wcscmp(res_ch[i], L"1280x720")) res->val = i;
+    CHECK(!set_res(res, res->val) && !set_rate(hz, 0));
+    res->active = 1;
+    hz->lent = 1;
+    switches = 0;
+    CHECK(S[0].now.w == 1280 && S[0].now.hz == 60 && !set_res(res, res->val) && !switches);
+    hz->active = 1; hz->val = 1;                        /* also with a rate of the user's own, 120 Hz */
+    CHECK(!set_res(res, res->val) && !switches);
+    res->active = 0;
+    rel_res(res);
+    CHECK(S[0].now.w == 1920 && S[0].now.hz == 60);
+    hz->active = hz->lent = 0;
+    rel_rate(hz);
+    CHECK(S[0].now.hz == 120);
 
     /* the television is the primary one: now the rows are about it, and Radeon has it */
     prim = 1;
@@ -165,7 +184,7 @@ int main(void)
     CHECK(wcsstr(toast, L"In use") && ctls[K_ADD].active);
     answer = 0;
     ctls[K_ADD].release(&ctls[K_ADD]);                  /* "Revert everything" */
-    CHECK(!have_r && !have_i && !ctls[K_ADD].active && !wcscmp(toast, L"Removed"));
+    CHECK(!have_r && !have_i && !ctls[K_ADD].active && hidden(K_DEL) && !wcscmp(toast, L"Removed"));
 
     /* which screens are on: a mode change is none, a screen or a driver restart is */
     CHECK(!display_plugged());

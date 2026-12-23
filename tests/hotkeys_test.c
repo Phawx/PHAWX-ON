@@ -171,6 +171,8 @@ int main(void)
     hotkeys_fire(20); SAID(L"Pick program 1 in Settings first");
     hotkeys_picked(0, L"C:\\nowhere\\x.bat"); hotkeys_fire(20); SAID(L"Not found: x.bat"); CHECK(!ran[0]);
     GetModuleFileNameW(NULL, tmp, MAX_PATH); hotkeys_picked(0, tmp); hotkeys_fire(20); CHECK(!lstrcmpW(ran, tmp));
+    hotkeys_picked(0, L"C:\\x\\dock.PS1"); SAID(L"PowerShell needs a .bat or a shortcut");
+    ran[0] = 0; hotkeys_fire(20); CHECK(!lstrcmpW(ran, tmp));
     prog_rel(&prog[0]); hotkeys_fire(20); SAID(L"Pick program 1 in Settings first");
 
     printf("the screen follows the target\n");
@@ -192,6 +194,8 @@ int main(void)
     printf("... into a mode nobody has seen only with its question\n");
     known = 0; can_ask = 0; ph_ctl_apply(&fol_row, 1); IS(hw_hz, 4); CHECK(!HZ.lent);
     can_ask = 1; display_follow_again(); IS(hw_hz, 0); CHECK(HZ.lent);
+    display_follow_back(); IS(hw_hz, 4); CHECK(!HZ.lent && fol_on);      /* nobody can answer: the row stays on */
+    display_follow_again(); IS(hw_hz, 0);
     ph_ctl_apply(&fol_row, 0); IS(hw_hz, 4);                            /* what "Go back" does */
 
     if (!hwi_there()) {     /* never on a PC that has it: the key holds its settings */

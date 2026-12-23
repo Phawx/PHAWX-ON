@@ -28,7 +28,7 @@ static wchar_t new_txt[MAX_NEW][16];
 static const wchar_t *new_ch[MAX_NEW + 1];
 static int applied_rate, applied_res;
 
-static int row_rate(void);      /* the Refresh rate row's choice in Hz, 0 = Default */
+static int row_rate(void);      /* the rate in Hz that the Refresh rate row holds, 0 = Default */
 
 static int cur_mode(DEVMODEW *dm)
 {
@@ -249,7 +249,13 @@ static ph_ctl ctls[K_N] = {
                 .set = del_modes, .flags = CF_NOSAVE | CF_NOPIN | CF_HIDDEN },
 };
 
-static int row_rate(void) { const ph_ctl *r = &ctls[K_RATE]; return r->active ? now.rates[r->val] : 0; }
+static int row_rate(void)
+{
+    const ph_ctl *r = &ctls[K_RATE];
+    DEVMODEW cur;
+    if (r->lent && !cur_mode(&cur)) return (int)cur.dmDisplayFrequency;     /* the FPS target's */
+    return r->active ? now.rates[r->val] : 0;
+}
 
 static int added(void) { return cfg_any("radeon.rates") || cfg_any("intel.modes"); }
 
@@ -259,6 +265,8 @@ static int sub_new(const ph_ctl *c, wchar_t *b, int n)
     lstrcpynW(b, ctls[K_NEWHZ].flags & CF_HIDDEN ? L"This driver takes no new refresh rates" : L"The GPU fits it to the screen", n);
     return TONE_DIM;
 }
+
+static void show_del(int have) { ctls[K_DEL].flags = (uint16_t)(have ? ctls[K_DEL].flags & ~CF_HIDDEN : ctls[K_DEL].flags | CF_HIDDEN); }
 
 /* The list of new sizes: those of the screen's shape that Windows does not list. The
    screen's own is there where a refresh rate can be added to it. */
@@ -282,15 +290,16 @@ static void new_modes(void)
     ctls[K_NEWRES].max = n ? n - 1 : 0;
     if (ctls[K_NEWRES].val >= n) ctls[K_NEWRES].val = 0;
     int have = added();
-    for (int k = K_NEWHDR; k <= K_DEL; k++) {
-        int there = k == K_NEWHZ ? n && can & MD_RATES : k == K_DEL || k == K_NEWHDR ? n || have : n;
+    for (int k = K_NEWHDR; k < K_DEL; k++) {
+        int there = k == K_NEWHZ ? n && can & MD_RATES : k == K_NEWHDR ? n || have : n;
         ctls[k].flags = (uint16_t)(there ? ctls[k].flags & ~CF_HIDDEN : ctls[k].flags | CF_HIDDEN);
     }
+    show_del(have);
     ctls[K_ADD].active = have != 0;                 /* "Revert everything" removes them */
 }
 
 /* Windows may not say that the list has changed */
-static void look_again(void) { ctls[K_ADD].active = added() != 0; PostMessageW(g_main, WM_DISPLAYCHANGE, 0, 0); }
+static void look_again(void) { show_del(ctls[K_ADD].active = added() != 0); PostMessageW(g_main, WM_DISPLAYCHANGE, 0, 0); }
 
 static int add_mode(ph_ctl *c, int32_t v)
 {
@@ -339,9 +348,11 @@ static void rel_rate(ph_ctl *c)
 static void rel_res(ph_ctl *c)
 {
     (void)c;
+    int32_t v = ctls[K_RATE].val;
     if (!applied_res) return;
+    int on = ctls[K_RATE].lent ? !get_rate(c, &v) : ctls[K_RATE].active;
     restore();
-    if (ctls[K_RATE].active) set_rate(&ctls[K_RATE], ctls[K_RATE].val);
+    if (on) set_rate(&ctls[K_RATE], v);
 }
 
 static int find_primary(lists *l)
@@ -463,6 +474,7 @@ void display_use(const wchar_t *exe)
     cfg_front_sync(0);      /* the global values, before a profile's */
     for (int i = 0; i < PH_ARRAY(c); i++) cfg_load_row(c[i], exe);
     for (int i = 0; i < PH_ARRAY(c); i++) {
+        if (c[i]->lent) continue;                       /* display_follow_again comes next */
         if (!c[i]->active) c[i]->release(c[i]);
         else if (!(c[i]->flags & CF_HIDDEN)) c[i]->failed = c[i]->set(c[i], c[i]->val) != 0;
     }

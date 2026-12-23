@@ -85,10 +85,11 @@ struct ph_ctl {
     uint8_t            dc;        /* has a value of its own on battery */
     uint8_t            ac_active; /* while the battery value is in force: the plugged-in one */
     uint8_t            failed : 1;    /* the hardware refused val when it was applied again */
-    /* a CT_CHOICE whose list depends on the monitor: saved by its text, as key@cfg_monitor */
-    uint8_t            by_text : 1;
+    /* a CT_CHOICE that is saved by its text, as its list differs: 1 = with the monitor, key@cfg_monitor;
+       2 = with the driver, and a list position is what 1.7 saved */
+    uint8_t            by_text : 2;
     uint8_t            by_name : 1;   /* saved by its text too, under its own key: the list is this PC's (power plans) */
-    uint8_t            old_index : 1; /* ... and a list position saved by 1.5 still means the same */
+    uint8_t            old_index : 1; /* by_text 1: a list position saved by 1.5 still means the same */
     uint8_t            held : 1;      /* ... and the file has a choice that is not offered now */
     uint8_t            two_src : 1;   /* Windows keeps a value for each power source: the row writes both (wp_sources) */
     uint8_t            zero_top : 2;  /* a clock limit (1 CPU, 2 GPU, 3 uncore): 0 is "No limit", past the highest value */
@@ -582,7 +583,7 @@ void ui_refresh(void);
 HWND ui_hwnd(void);
 void ui_toast(const wchar_t *msg);
 int  ui_mode_trial(void);               /* "Keep this mode?" is open: nothing about it may be saved */
-void ui_mode_revert(void);              /* ... answer it with no */
+void ui_mode_revert(void);              /* ... nobody can answer it now: the old mode comes back; no "no" to the row that asked for ui_mode_ask */
 void ui_mode_note(void);                /* the screen mode now is a good one: never asked about again on this monitor */
 int  ui_mode_ask(ph_ctl *c);            /* c changed the mode: 0 = it is a known one, 1 = asks, "no" turns c off, -1 = cannot ask now */
 void ui_drop(void);                     /* other settings take over: close an open question, forget a value not applied yet */
@@ -599,7 +600,7 @@ void igcl_lock(void);
 void igcl_unlock(void);
 typedef struct ph_igcl { void *dev; LUID luid; uint32_t id; } ph_igcl;     /* a GPU: IGCL's handle, Windows' and PCI id */
 void intel_display_init(HMODULE lib, const ph_igcl *gpus, int n);
-void intel_display_screens(void);
+void intel_display_screens(const wchar_t *exe);   /* exe: whose profile is in force */
 void intel_display_shutdown(void);
 
 void wake_event(int what);                 /* sys/wake.c: PBT_APMSUSPEND, PBT_APMRESUME* */
@@ -621,6 +622,7 @@ void hotkeys_picked(int i, const wchar_t *path);
 /* "Screen follows the FPS target": the lowest refresh rate that is a whole multiple of fps, 0 = as
    it was. Main thread. AutoTDP says its target here, whether the row is on or not. */
 void display_follow(int fps);
+void display_follow_back(void);         /* the user's own rate for now; the row stays as it is */
 void display_follow_again(void);        /* the screen, its rate or the target's kind changed */
 void hwinfo_tick(void);
 void hwinfo_off(void);
