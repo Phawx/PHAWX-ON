@@ -280,11 +280,12 @@ static ULONG WINAPI my_tag(void *x, int l, void *p)
 /* Windows sends word of sleep only to a window that asked: ctl looks at this */
 static void *WINAPI my_rsrn(HANDLE h, DWORD f) { st_set("notify", f == 0); hlog("NOTIFY on"); return (void *)1; }
 static BOOL WINAPI my_ursrn(void *h) { st_set("notify", 0); hlog("NOTIFY off"); return TRUE; }
-/* the last key or touch: "touched" is the tick count of it */
+/* the last key or touch: "touched" is the tick count of it; without one Wine's own answer */
 static BOOL WINAPI my_glii(LASTINPUTINFO *l)
 {
-    unsigned long long v = 1;
+    unsigned long long v = 0;
     st_get("touched", &v);
+    if (!v) return GetLastInputInfo(l);
     l->dwTime = (DWORD)v;
     return TRUE;
 }
