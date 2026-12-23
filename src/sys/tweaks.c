@@ -1,4 +1,5 @@
 #include "phawx.h"
+#include "sleep.h"
 #include <powrprof.h>
 
 #define DEL RV_NONE
@@ -19,10 +20,13 @@ typedef struct tweak {
     int          (*avail)(void);
     DWORD          also;             /* with it, the second value holds this whenever the first one is there */
     const wchar_t *sub, *ask;        /* the second line; the question before it is turned on (CF_CONFIRM) */
+    int16_t        order;            /* on the Sleep page; 0 = in the Windows section of System */
 } tweak;
 
 static int ms_avail(void);
 static int smt_avail(void);
+static int act_avail(void);
+#define POWER L"SYSTEM\\CurrentControlSet\\Control\\Power"
 #define MEMMAN L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management"
 
 static const wchar_t *const kbd_ch[] = { L"Never", L"No keyboard", L"Always", NULL };
@@ -56,11 +60,22 @@ static const tweak tweaks[] = {
       { { HKCU, L"Software\\Microsoft\\TabletTip\\1.7", L"EnableDesktopModeAutoInvoke" } },
       NULL, { 0, 1 }, 0, 0, 21999, NULL },
     { "sys.nomodernstandby", L"Disable Modern Standby", CF_DANGER | CF_ADVANCED, 1,
-      { { HKLM, L"SYSTEM\\CurrentControlSet\\Control\\Power", L"PlatformAoAcOverride" } },
+      { { HKLM, POWER, L"PlatformAoAcOverride" } },
       NULL, { DEL, 0 }, DEL, 0, 0, ms_avail, 0, L"Stays after exit, needs a Windows restart",
-      L"After a restart Windows uses the old kind of sleep (S3), if this device's firmware still has it. Most new handhelds do not have it: "
-      L"Sleep is then gone from Windows, and the PC stays awake or hibernates instead. Some do not wake up from it. It stays "
-      L"until you turn this off and restart again." },
+      L"Most handhelds have no other kind of sleep. After a restart the power button may then only turn off the screen, or hibernate. "
+      L"Some do not wake up from the old kind of sleep. Try it when you can do without this PC for a while. It stays until you turn "
+      L"this off and restart again.", SO_OTHER + 9 },
+    /* Dell documents it for administrators; the plan's own setting comes first (sleep.c shows this row when that did not do) */
+    { "sleep.netforce", L"Force the network off asleep", CF_CONFIRM, 1,
+      { { HKLM, POWER, L"EnforceDisconnectedStandby" } },
+      NULL, { DEL, 1 }, DEL, 0, 0, ms_avail, 0, L"It stayed on last time. Needs a restart",
+      L"The network was on in the last sleep although it is set to Off. This tells Windows to turn it off in every sleep. "
+      L"Restart Windows afterwards. It stays until you turn this off and restart again.", SO_WHILE + 4 },
+    /* a value that scripts set to 0. Windows writes it into its log as the actions it may take against drain in
+       standby; it is not documented, and no reason was ever given for the 0 */
+    { "sleep.actions", L"Let Windows act against drain", 0, 1,
+      { { HKLM, POWER L"\\ModernSleep", L"EnabledActions" } },
+      NULL, { 0, DEL }, DEL, 0, 0, act_avail, 0, L"A script turned it off. Needs a restart", NULL, SO_FIX + 3 },
     /* handhelds that start SteamOS or Bazzite too: Linux keeps the PC's clock in UTC */
     { "sys.utc", L"PC clock in UTC", CF_ADVANCED, 1,
       { { HKLM, L"SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation", L"RealTimeIsUniversal" } },
@@ -83,8 +98,24 @@ static int ms_avail(void)
 {
     SYSTEM_POWER_CAPABILITIES pc;
     DWORD v;
-    if (!reg_get_dword(HKLM, L"SYSTEM\\CurrentControlSet\\Control\\Power", L"PlatformAoAcOverride", &v)) return 1;
+    if (!reg_get_dword(HKLM, POWER, L"PlatformAoAcOverride", &v)) return 1;
     return GetPwrCapabilities(&pc) && pc.spare2[2]; /* AoAc */
+}
+
+/* only where a script set it to 0, or Phawx ON took that away */
+static int act_avail(void)
+{
+    DWORD v;
+    ph_rv r = { HKLM, POWER L"\\ModernSleep", L"EnabledActions", 0, 0, NULL };
+    return rv_held(&r) || (!reg_get_dword(HKLM, r.path, r.name, &v) && !v);
+}
+
+int ph_sleep_caps(void)
+{
+    SYSTEM_POWER_CAPABILITIES pc = { 0 };
+    if (!GetPwrCapabilities(&pc)) return -1;
+    return (pc.spare2[2] ? PC_MODERN : 0) | (pc.SystemS3 ? PC_S3 : 0) | (pc.SystemS4 && pc.HiberFilePresent ? PC_HIBER : 0) |
+           (pc.LidPresent ? PC_LID : 0) | (pc.SystemBatteriesPresent ? PC_BATTERY : 0);
 }
 
 /* for AMD, Microsoft does not say what the switch does; one that is there can still be taken back */
@@ -172,6 +203,11 @@ static void t_release(ph_ctl *c)
 static int sub_text(const ph_ctl *c, wchar_t *b, int n)
 {
     const tweak *t = c->ctx;
+    int caps;
+    if (t->avail == ms_avail && c->active && t->vals[1] == 0 && (caps = ph_sleep_caps()) >= 0 && !(caps & (PC_MODERN | PC_S3))) {
+        lstrcpynW(b, L"This PC has no other sleep: turn it off", n);
+        return TONE_BAD;
+    }
     lstrcpynW(b, t->sub ? t->sub : L"Stays after exit, needs a Windows restart", n);
     return TONE_DIM;
 }
@@ -192,7 +228,7 @@ static int t_init(void)
         if (!t->reboot) each(t, back);
         ctls[n] = (ph_ctl){
             .key = t->key, .label = t->label, .type = t->choices ? CT_CHOICE : CT_TOGGLE,
-            .page = PG_SYSTEM, .order = (int16_t)(3001 + i),
+            .page = t->order ? PG_SLEEP : PG_SYSTEM, .order = (int16_t)(t->order ? t->order : 3001 + i),
             .flags = (uint16_t)(CF_OPTIONAL | (t->reboot ? CF_NOSAVE : 0) | t->flags), .sub = t->reboot || t->sub ? sub_text : NULL, .desc = t->ask, .acts = t->reboot != 0,
             .choices = t->choices, .get = t_get, .set = t_set, .release = t_release, .ctx = (void *)t,
         };

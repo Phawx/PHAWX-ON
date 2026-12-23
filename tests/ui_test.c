@@ -21,9 +21,9 @@ static BOOLEAN WINAPI owner(void) { return (BOOLEAN)owns; }
 #include "../src/config.c"
 #include "../src/pins.c"
 
-static int fails, checks;
-#define CHECK(c) do { checks++; if (!(c)) { fails++; printf("  FAIL ui_test.c:%d: %s\n", __LINE__, #c); } } while (0)
-#define TEXT_IS(s, want) do { checks++; if (lstrcmpW(s, want)) { fails++; printf("  FAIL ui_test.c:%d: \"%ls\", should be \"%ls\"\n", __LINE__, s, want); } } while (0)
+static int bad, checks;
+#define CHECK(c) do { checks++; if (!(c)) { bad++; printf("  FAIL ui_test.c:%d: %s\n", __LINE__, #c); } } while (0)
+#define TEXT_IS(s, want) do { checks++; if (lstrcmpW(s, want)) { bad++; printf("  FAIL ui_test.c:%d: \"%ls\", should be \"%ls\"\n", __LINE__, s, want); } } while (0)
 
 /* ---------- the rest of the app ---------- */
 ph_platform g_plat = { .on_ac = 1 };
@@ -59,6 +59,9 @@ int drv_ok(void) { return drv; }
 int drv_came_back(void) { return 0; }
 static int logged;
 void plugins_page_opened(void) {}
+static int slept_page;
+void sleep_page(int o) { slept_page = o; }
+int sleep_help(const ph_ctl *c, wchar_t *b, int n) { (void)c; (void)b; (void)n; return 0; }
 void wp_commit(void) {}
 void wp_sources(ph_ctl *c) { if (c->set) c->set(c, c->val); }
 void cfg_mark_dirty(void) {}
@@ -165,7 +168,7 @@ static const char *slurp(const char *path)
     return src;
 }
 
-/* every row that a file puts on the Quick or the CPU page has its line in the footer */
+/* every row that a file puts on the Quick, the CPU or the Sleep page has its line in the footer */
 static int rows_helped(const char *path)
 {
     int n = 0;
@@ -173,11 +176,11 @@ static int rows_helped(const char *path)
     wchar_t b[128];
     const char *k = NULL;
     for (const char *p = slurp(path); *p; p++) {
-        if (!strncmp(p, ".key = \"", 8) || ((!strncmp(p, "SL(\"", 4) || !strncmp(p, "CH(\"", 4) || !strncmp(p, "CO(\"", 4)) && p[-1] == ' ')) {
+        if (!strncmp(p, ".key = \"", 8) || ((!strncmp(p, "SL(\"", 4) || !strncmp(p, "CH(\"", 4) || !strncmp(p, "CO(\"", 4) || !strncmp(p, "TG(\"", 4)) && p[-1] == ' ')) {
             k = strchr(p, '"') + 1;
             if (*p != 'C' || p[1] != 'O') continue;             /* the core counts: always Quick */
         } else if (strncmp(p, "PG_", 3)) continue;
-        else if (strncmp(p, "PG_QUICK", 8) && strncmp(p, "PG_CPU", 6)) { k = NULL; continue; }
+        else if (strncmp(p, "PG_QUICK", 8) && strncmp(p, "PG_CPU", 6) && strncmp(p, "PG_SLEEP", 8)) { k = NULL; continue; }
         if (!k) continue;
         lstrcpynA(key, k, (int)(strchr(k, '"') - k) + 1);
         k = NULL;
@@ -378,7 +381,7 @@ int main(void)
 
     printf("each row says which way saves power, on one line\n");
     static const char *const src[] = { "src/autotdp.c", "src/testclk.c", "src/undervolt.c", "src/hotkeys.c", "src/sys/display.c", "src/sys/winpower.c",
-                                       "src/cpu/intel.c", "src/cpu/intel_tune.c", "src/cpu/amd.c" };
+                                       "src/cpu/intel.c", "src/cpu/intel_tune.c", "src/cpu/amd.c", "src/sys/sleep.c", "src/sys/wake.c" };
     int helped = 0;
     for (int i = 0; i < PH_ARRAY(src); i++) { int k = rows_helped(src[i]); CHECK(k > 0); helped += k; }
     CHECK(helped > 60);
@@ -400,7 +403,18 @@ int main(void)
     CHECK(questions_fit(dc, "src/main.c", ".desc = L\"") >= 2);
     CHECK(questions_fit(dc, "src/cpu/amd.c", ".desc = L\"") >= 1);
     CHECK(questions_fit(dc, "src/gpu/amd.c", ".desc = L\"") >= 1);
-    CHECK(questions_fit(dc, "src/sys/tweaks.c", "restart\",\n      L\"") >= 2);
+    CHECK(questions_fit(dc, "src/sys/tweaks.c", "restart\",\n      L\"") >= 3);
+    CHECK(questions_fit(dc, "src/sys/sleep.c", ".desc = L\"") >= 1 && questions_fit(dc, "src/sys/sleep.c", "fix_ask[] =\n    L\"") == 1 &&
+          questions_fit(dc, "src/sys/sleep.c", "nohiber[] =\n    L\"") == 1 && questions_fit(dc, "src/sys/sleep.c", "PH_ARRAY(q), L\"") >= 2 && questions_fit(dc, "src/sys/sleep.c", "? L\"") > 4);
+
+    printf("the Sleep page: words beside Allowed, advice in the footer, facts\n");
+    int beside = pw - 2 * S(PAD) - S(IND) - S(8) - text_w(dc, f_body, L"\x2039 Allowed\x2039 ");
+    CHECK(widest(dc, f_small, "src/sys/sleep.c", "lstrcpynW(b, x->stuck", beside) >= 1);
+    static const wchar_t *const by[] = { L"Asked when it last went to sleep", L"It asks, Windows does not listen", L"Blocked, but one like it woke the PC", L"Blocked, not by Phawx ON" };
+    for (int i = 0; i < PH_ARRAY(by); i++) CHECK(text_w(dc, f_small, by[i]) * 108 / 100 <= beside);
+    CHECK(widest(dc, f_small, "src/sys/sleep.c", "[K_", pw - S(2 * PAD)) >= 9 && widest(dc, f_small, "src/sys/sleep.c", "[DC_", pw - S(2 * PAD)) >= 7);
+    CHECK(text_w(dc, f_small, L"Blocking lets the PC fall asleep. It stops no wake-up") * 108 / 100 <= pw - 2 * S(PAD) - S(IND));
+    CHECK(text_w(dc, f_body, L"11 h, 31% used, then hibernated") * 108 / 100 <= pw - 2 * S(PAD) - S(IND));
 
     printf("a press never acts on a row that is not on the screen\n");
     for (int i = 0; i < 40; i++) tab[i] = (ph_ctl){ .label = L"Info", .type = CT_INFO, .page = PG_SYSTEM, .order = 100, .flags = CF_TABLE };
@@ -423,6 +437,14 @@ int main(void)
     CHECK(row(&sw[2]) < 0); sw[2].active = 1; sw[2].val = 5; rebuild(); CHECK((sel = row(&sw[2])) >= 0);
     reset_sel(); CHECK(row(&sw[2]) < 0 && sel >= 0 && !sw[2].active);
     ph_h = 1080;
+
+    printf("rows that come above the selected one do not move it\n");
+    ph_h = 700; page = PG_SYSTEM; sel = -1; scroll = 0; rebuild();
+    static ph_ctl late = { .label = L"Late", .type = CT_ACTION, .page = PG_SYSTEM, .order = -5, .flags = CF_HIDDEN };
+    ph_register_ctl(&late); tab[20].type = CT_ACTION; rebuild(); sel = row(&tab[20]); ensure_visible(sel); scroll += S(20);
+    int y0 = row_y[sel] - scroll; late.flags = 0; rebuild(); CHECK(rows[sel] == &tab[20] && row_y[sel] - scroll == y0);
+    late.flags = CF_HIDDEN; rebuild(); CHECK(rows[sel] == &tab[20] && row_y[sel] - scroll == y0);
+    ui_to_top(&tab[20]); CHECK(row_y[sel] == scroll || scroll == content_h - view_h()); tab[20].type = CT_INFO; ph_h = 1080;
 
     printf("eight tabs\n");
     static const wchar_t *const nm[8] = { L"Quick", L"CPU", L"GPU", L"Display", L"System", L"Sleep", L"Plugins", L"Settings" };
@@ -471,6 +493,6 @@ int main(void)
     d3d_full = 1; owns = 0; beeps = 0; ui_toggle(); CHECK(vis && !beeps);          /* full screen, but Windows draws it: opens */
     DeleteDC(dc);
     DeleteFileW(ini);
-    printf("%d checks, %d failed\n", checks, fails);
-    return fails != 0;
+    printf("%d checks, %d failed\n", checks, bad);
+    return bad != 0;
 }

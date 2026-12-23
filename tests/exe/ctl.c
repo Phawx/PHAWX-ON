@@ -1,4 +1,6 @@
 /* ctl.exe <command>: does to a running Phawx ON what Windows, a pad or a user would.
+   suspend | wake: as Windows tells of them, and only if the program asked for it; twice each. touch: somebody touches the PC
+   devices: a device came or went
    power | resume | endsession | profile | toggle | quit | hk <2..5> | nav <IN_*> | hold <ms> | fg <title> | box [ok] | msg <n> <w> <l>
    crash: a thread of it that runs into a bad address | holdec <ms>: another program holds the fan controller's mutex | mutex <name> <ms>
    close <title> | display | grab <s> (another app that holds Ctrl+Alt+P) | mouse <x> <y> [<x2> <y2> [hold ms [<x3> <y3>]]]
@@ -8,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "hw.h"
 
 static BOOL CALLBACK edit_of(HWND w, LPARAM l)
 {
@@ -38,6 +41,7 @@ int main(int c, char **v)
         ReleaseMutex(m);
         return 0;
     }
+    if (IS("touch")) { st_set("touched", GetTickCount()); return 0; }
     if (IS("mutex")) {                                                  /* mutex <name> <ms>: another copy has it */
         CreateMutexA(NULL, TRUE, v[2]);
         Sleep(ARG(3));
@@ -91,7 +95,15 @@ int main(int c, char **v)
         PostMessageW(p, WM_LBUTTONUP, 0, MAKELPARAM(x2, y2));
         return 0;
     }
-    if (IS("display")) SendMessageW(w, WM_DISPLAYCHANGE, 32, 0);
+    if (IS("suspend") || IS("wake")) {
+        unsigned long long on = 0;
+        if (!st_get("notify", &on) || !on) { puts("nobody asked"); return 1; }
+        for (int i = 0; i < 2; i++) SendMessageW(w, WM_POWERBROADCAST, IS("wake") ? PBT_APMRESUMEAUTOMATIC : PBT_APMSUSPEND, 0);
+        for (int i = 0; i < 2 && IS("wake"); i++) SendMessageW(w, WM_POWERBROADCAST, PBT_APMRESUMESUSPEND, 0);
+        return 0;
+    }
+    if (IS("devices")) SendMessageW(w, WM_DEVICECHANGE, 7, 0);
+    else if (IS("display")) SendMessageW(w, WM_DISPLAYCHANGE, 32, 0);
     else if (IS("power")) SendMessageW(w, WM_POWERBROADCAST, PBT_APMPOWERSTATUSCHANGE, 0);
     else if (IS("resume")) SendMessageW(w, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC, 0);
     else if (IS("endsession")) SendMessageW(w, WM_ENDSESSION, 1, 0);

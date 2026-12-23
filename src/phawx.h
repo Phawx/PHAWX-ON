@@ -22,6 +22,7 @@ enum {
     PG_GPU,
     PG_DISPLAY,
     PG_SYSTEM,
+    PG_SLEEP,
     PG_PLUGINS,
     PG_SETTINGS,
     PG_COUNT
@@ -363,6 +364,8 @@ extern ph_platform g_plat;
 void platform_detect(void);
 int  platform_on_ac(void);
 int  ph_win_build(void);                /* tweaks.c; 0 = not known */
+enum { PC_MODERN = 1, PC_S3 = 2, PC_HIBER = 4, PC_LID = 8, PC_BATTERY = 16 };
+int  ph_sleep_caps(void);               /* tweaks.c: the kinds of sleep of this PC, PC_*; -1 = Windows does not say */
 void cpuidex(uint32_t leaf, uint32_t sub, uint32_t r[4]);
 
 /* ---------- Windows power settings (sys/winpower.c) ---------- */
@@ -381,6 +384,7 @@ int  wp_set_cores(int cls, int min_pct, int max_pct); /* core parking CPMIN/CPMA
 void wp_park_rounds_up(void);                  /* AutoTDP saw Windows round CPMAXCORES up to whole cores */
 void wp_sources(ph_ctl *c);           /* a two_src row's value for the power source not in use was changed */
 int  wp_moved(void);                  /* another power plan or power mode is active: the rows' values move there; 1 = again a little later */
+int  wp_standby(ph_ctl *owner, int on);         /* less drain while asleep, where the user has chosen nothing (sleep.c) */
 void wp_latency_hint(int off);        /* AutoTDP has a game: input and app starts no longer send every core to full speed */
 void wp_cfg_loaded(void);                      /* after cfg_load: carry over settings saved by older versions */
 
@@ -611,6 +615,7 @@ void input_set_action(int act, uint32_t mask);  /* posts WM_PH_PAD while the men
 int  input_combo_has(uint32_t mask);    /* these buttons open the menu, or are part of what does */
 int  input_combo_ok(uint32_t mask);     /* a game hardly ever sees it by chance: Back, Start or Guide with another button */
 int  input_has_pad(void);
+uint64_t input_pressed(void);           /* ph_ms when a pad's button or stick last changed, 0 = not yet */
 void input_on_rawinput(HWND h, LPARAM lp);
 void input_on_timer(void);
 void input_on_devchange(void);
@@ -639,6 +644,7 @@ void ui_mode_revert(void);              /* ... nobody can answer it now: the old
 void ui_mode_note(void);                /* the screen mode now is a good one: never asked about again on this monitor */
 int  ui_mode_ask(ph_ctl *c);            /* c changed the mode: 0 = it is a known one, 1 = asks, "no" turns c off, -1 = cannot ask now */
 void ui_goto(int pg, const char *key);  /* another page of the open menu, and the row with this key there */
+void ui_to_top(const ph_ctl *c);        /* the selected row to the top of the page */
 void ui_refused(const ph_ctl *c);       /* a value was not taken: says so and why, and writes it into the log */
 void ui_drop(void);                     /* other settings take over: close an open question, forget a value not applied yet */
 
@@ -664,7 +670,20 @@ void intel_display_init(HMODULE lib, const ph_igcl *gpus, int n);
 void intel_display_screens(const wchar_t *exe);   /* exe: whose profile is in force */
 void intel_display_shutdown(void);
 
-void wake_event(int what);                 /* sys/wake.c: PBT_APMSUSPEND, PBT_APMRESUME* */
+/* ---------- sleep and waking (sys/sleep.c, wake.c; more in sys/sleep.h) ---------- */
+#define TM_BAG 23           /* timer of the main window: awake, and nobody there */
+void wake_event(int what);                 /* PBT_APMSUSPEND, PBT_APMRESUME* */
+void wake_tick(void);                      /* TM_BAG */
+void sleep_page(int open);                 /* the Sleep page is shown or not: nothing is read while it is not */
+int  sleep_msg(int what);                  /* WM_PH_SLEEP; 1 = the PC may have been asleep and nothing said so */
+void sleep_devices(void);                  /* devices came or went */
+void sleep_forget(void);                   /* "Revert everything" */
+void sleep_start(void);                    /* the settings are in force and the window is there */
+int  sleep_help(const ph_ctl *c, wchar_t *b, int n);    /* advice for a device, driver, service or program */
+#define TM_DEVICES 24
+/* Windows' event log, the newest first: got sees each event as XML and returns nonzero to stop. The
+   number of events, -1 = the log cannot be read (sys/winlog.c) */
+int  ph_winlog(const wchar_t *channel, const wchar_t *query, int max, int (*got)(void *ctx, const wchar_t *xml), void *ctx);
 
 /* ---------- presets, the user's hotkeys, HWiNFO (hotkeys.c) ---------- */
 #define TM_HOTKEY 16        /* timers of the main window */
@@ -713,6 +732,7 @@ void plugins_crash_note(EXCEPTION_POINTERS *ep);   /* crash filter, on the fault
 #define WM_PH_HOLD     (WM_APP + 6)     /* wParam HOLD_* source, lParam 1 down / 0 up */
 #define WM_PH_UPDATE   (WM_APP + 7)     /* wParam plugin, lParam its phx_control */
 #define WM_PH_PAD      (WM_APP + 30)    /* wParam: the action whose gamepad combination was pressed */
+#define WM_PH_SLEEP    (WM_APP + 32)    /* wParam: sleep_msg */
 #define WM_PH_PICKED   (WM_APP + 31)    /* wParam PICK_*, lParam the path from ph_pick_file (ph_free) */
 #define TM_FANS        13               /* timer of g_main, run by fans.c */
 extern HWND g_main;

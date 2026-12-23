@@ -11,11 +11,11 @@ static SHORT key_state(int vk);
 #define GetAsyncKeyState key_state
 #include "../src/hotkeys.c"
 
-static int fails, checks;
-#define CHECK(c) do { checks++; if (!(c)) { fails++; printf("  FAIL hotkeys_test.c:%d: %s\n", __LINE__, #c); } } while (0)
-#define IS(a, want) do { long x_ = (long)(a), y_ = (long)(want); checks++; if (x_ != y_) { fails++; \
+static int bad, checks;
+#define CHECK(c) do { checks++; if (!(c)) { bad++; printf("  FAIL hotkeys_test.c:%d: %s\n", __LINE__, #c); } } while (0)
+#define IS(a, want) do { long x_ = (long)(a), y_ = (long)(want); checks++; if (x_ != y_) { bad++; \
     printf("  FAIL hotkeys_test.c:%d: %s is %ld, should be %ld\n", __LINE__, #a, x_, y_); } } while (0)
-#define SAID(want) do { checks++; if (lstrcmpW(said, want)) { fails++; printf("  FAIL hotkeys_test.c:%d: \"%ls\", should be \"%ls\"\n", __LINE__, said, want); } } while (0)
+#define SAID(want) do { checks++; if (lstrcmpW(said, want)) { bad++; printf("  FAIL hotkeys_test.c:%d: \"%ls\", should be \"%ls\"\n", __LINE__, said, want); } } while (0)
 
 /* ---------- the rest of the app ---------- */
 ph_platform g_plat = { .on_ac = 1 };
@@ -239,6 +239,6 @@ int main(void)
 
     hotkeys_stop();
     DeleteFileW(ini);
-    printf("%d checks, %d failed\n", checks, fails);
-    return fails != 0;
+    printf("%d checks, %d failed\n", checks, bad);
+    return bad != 0;
 }

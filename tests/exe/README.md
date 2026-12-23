@@ -7,6 +7,8 @@
 - `powrprof.c`: `powrprof.dll` with two power plans, the power mode, battery or charger, and a list of screen modes; also the lid, the
   devices that may wake the PC, and the sleep settings. It tells the exe when the plan (`planB`), the lid (`lidshut`; `nolid 1`:
   there is none) or the screen (`dark`) changes
+- `wevtapi.c`: Windows' event log out of `C:\hw\events.xml` (`nap` in `lib.sh` writes a sleep into it); `powercfg.c`: `powercfg.exe` for power requests
+  (`C:\hw\req.txt`), their overrides, the sleep report and hibernation; `svc.c`: a service that is not Windows' own
 - `presentmon.c`: `PresentMonAPI2.dll` with frames for whatever window is in front
 - `taskschd.c`: a Task Scheduler that keeps the task's XML as it came, in `C:\hw\task.xml` (Wine's own drops half of it)
 - `plug.c`: a plugin that hangs or crashes the way its file name says (copied from `C:\fakes` by the cases that want it)

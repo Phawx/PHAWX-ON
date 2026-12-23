@@ -1,5 +1,6 @@
 #include "phawx.h"
 #include <shellapi.h>
+#include <dbt.h>
 #include "cpu/smu.h"
 
 HWND g_main;
@@ -14,6 +15,7 @@ static int advanced;
 static int autostart_state = -1;
 static HICON tray_icon;
 static volatile LONG cleaned, hw_restored;
+static HPOWERNOTIFY sleep_note;
 
 #define ID_OPEN   1
 #define ID_AUTO   2
@@ -680,6 +682,7 @@ static int act_reset_all(ph_ctl *c, int32_t v)
     for (int i = 0, n = ph_ctl_count(); i < n; i++) ph_ctl_at(i)->dc = 0;
     uv_forget();
     autotdp_forget();
+    sleep_forget();
     wp_commit();
     cfg_save_fresh();
     cfg_front_sync(1);      /* a profile saved later must not bring the old values back */
@@ -821,9 +824,12 @@ static void app_cleanup(void)
         KillTimer(m, TM_TRAY);
         KillTimer(m, TM_FANS);
         KillTimer(m, TM_CHECK);
+        KillTimer(m, TM_BAG);
+        KillTimer(m, TM_DEVICES);
         hotkeys_stop();
     }
     if (fg_hook) { UnhookWinEvent(fg_hook); fg_hook = NULL; }
+    if (sleep_note) { UnregisterSuspendResumeNotification(sleep_note); sleep_note = NULL; }
     game_track(0);
     ui_mode_revert();
     ui_show(0);
@@ -906,6 +912,25 @@ static void pad_hint(void)
     ui_toast(L"The game still sees the controller");
 }
 
+/* Awake again: what the chip may have dropped is written anew, whether it did or not */
+static int asleep;
+static void woke(int what)
+{
+    static uint64_t last;
+    if (!asleep && last && ph_ms() - last <= 3000) return;
+    asleep = 0;
+    last = ph_ms();
+    wake_event(what);
+    uv_slept();
+    ph_backends_resume();
+    /* plugged in or out while asleep */
+    int ac = platform_on_ac();
+    if (ac != g_plat.on_ac) { g_plat.on_ac = ac; cfg_dc_power(!ac); }
+    apply_all();
+    autotdp_resume();
+    SetTimer(g_main, TM_CHECK, FIRMWARE_MS, NULL);
+}
+
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m) {
@@ -963,27 +988,32 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         }
         else if (w == TM_DISPLAY) { KillTimer(h, TM_DISPLAY); return wndproc(h, WM_DISPLAYCHANGE, 0, 0); }
         else if (w == TM_CHECK) { KillTimer(h, TM_CHECK); ph_backends_tick(); }
+        else if (w == TM_BAG) wake_tick();
+        else if (w == TM_DEVICES) { KillTimer(h, TM_DEVICES); if (!cleaned) sleep_devices(); }
         else input_on_timer();
         return 0;
+    case WM_PH_SLEEP:
+        if (!cleaned && sleep_msg((int)w)) woke(PBT_APMRESUMEAUTOMATIC);
+        return 0;
+    case WM_DEVICECHANGE:
+        if (w == DBT_DEVNODES_CHANGED && !cleaned) SetTimer(h, TM_DEVICES, 2000, NULL);     /* it comes many times in a row */
+        return TRUE;
     case WM_POWERBROADCAST:
         if (cleaned) return TRUE;       /* logging off: everything is back already */
-        if (w == PBT_APMSUSPEND || w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) wake_event((int)w);
-        /* marked as asleep now: a message about the screens may come before the one about waking up */
-        if (w == PBT_APMSUSPEND) { uv_check(); testclk_abort(1); uv_slept(); }
-        if (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) {
-            static uint64_t last;
-            if (ph_ms() - last > 3000) {
-                last = ph_ms();
-                uv_slept();
-                ph_backends_resume();
-                /* plugged in or out while asleep */
-                int ac = platform_on_ac();
-                if (ac != g_plat.on_ac) { g_plat.on_ac = ac; cfg_dc_power(!ac); }
-                apply_all();
-                autotdp_resume();
-                SetTimer(h, TM_CHECK, FIRMWARE_MS, NULL);
-            }
-        } else if (w == PBT_APMPOWERSTATUSCHANGE) {
+        /* A PC with the old kind of sleep may send each of these twice, by itself and because they were asked for */
+        if (w == PBT_APMSUSPEND) {
+            static uint64_t at;
+            if (asleep && ph_ms() - at < 3000) return TRUE;
+            asleep = 1;
+            at = ph_ms();
+            /* marked as asleep now: a message about the screens may come before the one about waking up */
+            uv_check();
+            testclk_abort(1);
+            uv_slept();
+            fans_sleep();
+            wake_event((int)w);
+        } else if (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) woke((int)w);
+        else if (w == PBT_APMPOWERSTATUSCHANGE) {
             int ac = platform_on_ac();
             if (ac != g_plat.on_ac) {
                 testclk_abort(0);
@@ -1184,6 +1214,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     if (auto_on) aon->active = 0;
     ph_apply_all(0);
     plugins_started();
+    /* with Modern Standby only a program that asks is told about sleep and waking */
+    sleep_note = RegisterSuspendResumeNotification(g_main, DEVICE_NOTIFY_WINDOW_HANDLE);
+    if (!sleep_note) ph_log("main: no word of sleep and waking (%lu)", GetLastError());
+    sleep_start();
 
     ui_init(hi);
     input_init(g_main);

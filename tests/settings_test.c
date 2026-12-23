@@ -608,7 +608,7 @@ static void test_damage(void)
 static void test_random(void)
 {
     static const char *const sec[] = { "global", "dc", "game:x.exe", "dc:game:x.exe" }, *const key[] = { "a", "bb", "cpu.tdp", "z.z" };
-    int m[4][4] = { { 0 } }, bad = 0;
+    int m[4][4] = { { 0 } }, wrong = 0;
     unsigned x = 12345;
     printf("random changes\n");
     ini_reset();
@@ -621,9 +621,9 @@ static void test_random(void)
         else if (op == 5) { cfg_clear(sec[s]); memset(m[s], 0, sizeof m[s]); }
         else if (op == 6 && f) f->held = v & 1;
         else if (op == 7 && v < 40) { f->held = 0; if (v < 20) cfg_flush(); ini_forget(); }
-        for (int a = 0; a < 16; a++) bad += cfg_get_int(sec[a / 4], key[a % 4], 0) != m[a / 4][a % 4];
+        for (int a = 0; a < 16; a++) wrong += cfg_get_int(sec[a / 4], key[a % 4], 0) != m[a / 4][a % 4];
     }
-    CHECK(!bad);
+    CHECK(!wrong);
     ini_reset();
 }
 
@@ -647,6 +647,6 @@ int main(void)
     test_file();
     test_damage();
     test_random();
-    printf("%d checks, %d failed\n", checks, fails);
-    return fails != 0;
+    printf("%d checks, %d failed\n", checks, bad);
+    return bad != 0;
 }

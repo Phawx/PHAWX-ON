@@ -37,7 +37,7 @@ enum { DR_NONE, DR_TAP, DR_SCROLL, DR_SLIDER, DR_CANCEL, DR_CURVE,     /* DR_CAN
 #define C_ZEBRA  RGB(30, 30, 35)
 
 static const wchar_t *const tab_names[PG_COUNT] = {
-    L"Quick", L"CPU", L"GPU", L"Display", L"System", L"Plugins", L"Settings"
+    L"Quick", L"CPU", L"GPU", L"Display", L"System", L"Sleep", L"Plugins", L"Settings"
 };
 
 static HWND hw, toast_hw;
@@ -460,6 +460,7 @@ static int first_sel(int from, int dir)
 static void rebuild(void)
 {
     ph_ctl *keep = (sel >= 0 && sel < nrows) ? rows[sel] : NULL;
+    int at = keep && scroll > 0 && in_view(sel) ? row_y[sel] - scroll : -1;
     if (for_ac != g_plat.on_ac) { for_ac = g_plat.on_ac; for_row.val = !g_plat.on_ac; }
     memset(ease_ok, 0, sizeof ease_ok);
     guide_update();
@@ -497,6 +498,8 @@ static void rebuild(void)
         if (!f) pend = NULL;
     }
     layout();
+    /* rows that came or went above the selected one must not move it under the thumb */
+    if (at >= 0 && sel >= 0 && rows[sel] == keep) scroll = row_y[sel] - at;
     clamp_scroll();
 }
 
@@ -833,6 +836,7 @@ static void goto_tab(int idx)
     page = tabs[idx];
     sel = -1;
     scroll = 0;
+    sleep_page(page == PG_SLEEP);
     if (page == PG_PLUGINS) plugins_page_opened();
     if (page == PG_SETTINGS) profiles_list();
     rebuild();
@@ -1825,6 +1829,7 @@ void ui_show(int show)
         KillTimer(hw, TM_LIVE);
         KillTimer(hw, TM_EASE);
         InterlockedExchange(&vis, 0);
+        sleep_page(0);
         input_menu_open(0);
         if (!autotdp_running()) fps_stop();
         anim_dir = -1;
@@ -1848,6 +1853,15 @@ void ui_goto(int pg, const char *key)
     ui_show_page(pg);
     for (int i = 0; vis && page == pg && key && i < nrows; i++)
         if (rows[i]->key && !lstrcmpA(rows[i]->key, key)) { sel = i; ensure_visible(i); }
+    inval();
+}
+
+/* c has opened a list below it: up with it, or nobody sees that */
+void ui_to_top(const ph_ctl *c)
+{
+    if (!vis || sel < 0 || rows[sel] != c || drag != DR_NONE) return;
+    scroll = row_y[sel];
+    clamp_scroll();
     inval();
 }
 

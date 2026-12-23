@@ -5,7 +5,7 @@
 HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$HERE/../.." && pwd)
 if [ "$1" = --one ]; then
     CASE=$2; DIR=$3; N=$4; W=$5
-    export WINEPREFIX=$W/$CASE DISPLAY=:$N WINEDEBUG=-all PHAWX_LOG=1 WINEDLLOVERRIDES='mscoree,mshtml=;powrprof,nvml,taskschd=n'
+    export WINEPREFIX=$W/$CASE DISPLAY=:$N WINEDEBUG=-all PHAWX_LOG=1 WINEDLLOVERRIDES='mscoree,mshtml=;powrprof,nvml,taskschd,wevtapi=n;powercfg.exe=n'
     cp -a "$W/template" "$WINEPREFIX"
     Xvfb :$N -screen 0 ${SCREEN:-1920x1080}x24 >/dev/null 2>&1 & X=$!
     sleep 0.5; openbox --sm-disable >/dev/null 2>&1 & O=$!
@@ -22,14 +22,14 @@ CASES=("$@"); [ $# = 0 ] && CASES=($(cd "$HERE" && ls case_*.sh | sed 's/^case_/
 [ "$(id -u)" = 0 ] && mkdir -p -m700 /run/user/0
 W=$(mktemp -d); CC=${CC:-x86_64-w64-mingw32-gcc}
 B=$W/bin; mkdir -p $B; cd "$HERE" || exit 2
-for l in pawnio:PawnIOLib powrprof:powrprof presentmon:PresentMonAPI2 nvml:nvml atiadlxx:atiadlxx controllib:ControlLib taskschd:taskschd plug:plug inpoutx64:inpoutx64 winring0x64:WinRing0x64; do $CC -O1 -w -shared -o $B/${l#*:}.dll ${l%:*}.c -loleaut32 || exit 2; done
-$CC -O1 -w -mwindows -o $B/game.exe game.c && $CC -O1 -w -o $B/ctl.exe ctl.c || exit 2
+for l in pawnio:PawnIOLib powrprof:powrprof wevtapi:wevtapi presentmon:PresentMonAPI2 nvml:nvml atiadlxx:atiadlxx controllib:ControlLib taskschd:taskschd plug:plug inpoutx64:inpoutx64 winring0x64:WinRing0x64; do $CC -O1 -w -shared -o $B/${l#*:}.dll ${l%:*}.c -loleaut32 || exit 2; done
+$CC -O1 -w -mwindows -o $B/game.exe game.c && $CC -O1 -w -o $B/ctl.exe ctl.c && $CC -O1 -w -o $B/powercfg.exe powercfg.c && $CC -O1 -w -mwindows -o $B/svc.exe svc.c || exit 2
 export WINEDEBUG=-all; T=$W/template; C="$T/drive_c"
 WINEPREFIX=$T WINEDLLOVERRIDES='mscoree,mshtml=' DISPLAY= timeout 120 wineboot -i >/dev/null 2>&1; WINEPREFIX=$T wineserver -w
 mkdir -p "$C/Program Files/PawnIO" "$C/Program Files/Intel/PresentMon" $C/hw $C/games
 cp $B/PawnIOLib.dll "$C/Program Files/PawnIO/"; cp $B/PresentMonAPI2.dll "$C/Program Files/Intel/PresentMon/"
-cp --remove-destination $B/powrprof.dll $B/taskschd.dll $C/windows/system32/; cp $B/ctl.exe $C/hw/
-for g in game1 game2 browser; do cp $B/game.exe $C/games/$g.exe; done; mkdir -p $C/fakes; cp $B/nvml.dll $B/atiadlxx.dll $B/ControlLib.dll $B/plug.dll $B/inpoutx64.dll $B/WinRing0x64.dll $C/fakes/
+cp --remove-destination $B/powrprof.dll $B/taskschd.dll $B/wevtapi.dll $B/powercfg.exe $C/windows/system32/; cp $B/ctl.exe $C/hw/
+for g in game1 game2 browser; do cp $B/game.exe $C/games/$g.exe; done; mkdir -p $C/fakes; cp $B/svc.exe $B/nvml.dll $B/atiadlxx.dll $B/ControlLib.dll $B/plug.dll $B/inpoutx64.dll $B/WinRing0x64.dll $C/fakes/
 n=${FIRST_DISPLAY:-90}
 for c in "${CASES[@]}"; do
     while [ "$(jobs -rp | wc -l)" -ge "${JOBS:-3}" ]; do wait -n; done

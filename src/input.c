@@ -70,6 +70,7 @@ static uint8_t stick_dir[XUSER_MAX_COUNT];
 static uint64_t next_scan;
 
 static uint32_t prev_all, suppress;
+static uint64_t last_press;
 static uint32_t nav_prev;
 static uint64_t nav_next[IN_NAV_COUNT];
 static int nav_rep[IN_NAV_COUNT];
@@ -565,6 +566,8 @@ void input_on_timer(void)
     } else if (menu_open || dlg_on) {
         do_nav(all, now);
     }
+    /* a button that something presses all the time in a bag is one change, a hand makes many */
+    if (all != prev_all && all) last_press = now;
     prev_all = all;
     rearm();
 }
@@ -903,6 +906,7 @@ int input_combo_has(uint32_t mask)
     return (m & mask) == mask || (!combo && mask == BTN_GUIDE);
 }
 int input_has_pad(void) { return any_pad(); }
+uint64_t input_pressed(void) { return last_press; }
 
 uint32_t input_combo(void) { return combo; }
 
