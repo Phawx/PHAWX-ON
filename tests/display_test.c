@@ -77,7 +77,7 @@ static uint32_t __stdcall l_begin(obj *o) { (void)o; return 0; }
 static uint32_t __stdcall l_end(obj *o) { return o->type == O_LIST ? unplugged ? 1u : 2u : (uint32_t)nmodes[o->a]; }
 static int __stdcall l_at(obj *o, uint32_t i, obj **r) { *r = o->type == O_LIST ? mk(O_DISP, (int)i, 0) : mk(O_RES, o->a, (int)i); return 0; }
 #define DS(slot) static int __stdcall ds_##slot(obj *o, obj *d, obj **r) { (void)o; CHECK(d->type == O_DISP && d->refs == 1); *r = mk(slot == 18 ? O_CUSTOM : O_SET, d->a, slot); return 0; }
-DS(10) DS(11) DS(12) DS(13) DS(18) DS(19)
+DS(10) DS(11) DS(12) DS(13) DS(14) DS(18) DS(19)
 #define T3(slot) static int __stdcall t3_##slot(obj *o, obj *g, obj **r) { (void)o; CHECK(g->type == O_GPU); *r = mk(O_SET, 100 + g->a, slot); return 0; }
 static int swapped;                                     /* an external GPU came: this one is no longer the first */
 static int __stdcall g_dev(obj *o, const char **t) { *t = o->a ? "744C" : "15BF"; return 0; }
@@ -88,12 +88,12 @@ static int __stdcall c_sup(obj *o, uint8_t *b) { *b = 1; return 0; }
 static int __stdcall set_sup(obj *o, uint8_t *b) { *b = (uint8_t)(o->a == 101 ? 0 : o->a == 100 ? s3d[o->b][0] : st[o->a][o->b].have); return 0; }
 /* the calls of the settings objects by slot; which one is which depends on the setting, as in the SDK */
 static int *val(obj *o) { return o->a == 100 ? &s3d[o->b][1] : &st[o->a][o->b].v; }
-static int is_bool(obj *o) { return o->a == 100 ? o->b == 7 || o->b == 11 : o->b != 12; }
+static int is_bool(obj *o) { return o->a == 100 ? o->b == 7 || o->b == 11 : o->b != 12 && o->b != 14; }
 static int __stdcall s4(obj *o, void *r)
 {
     if (o->a == 100 && o->b == 8) *(uint8_t *)r = 1;
     else if (o->a == 100 && o->b == 13) *(int *)r = *val(o);
-    else if (is_bool(o) || o->b == 12) { if (o->a != 100 && o->b == 12) *(int *)r = *val(o); else *(uint8_t *)r = (uint8_t)*val(o); }
+    else if (is_bool(o) || o->b == 12 || o->b == 14) { if (o->a != 100 && (o->b == 12 || o->b == 14)) *(int *)r = *val(o); else *(uint8_t *)r = (uint8_t)*val(o); }
     return 0;
 }
 static int writes;                                      /* to the setting that is looked at */
@@ -114,7 +114,9 @@ static int __stdcall s7(obj *o, int v) { CHECK(o->a == 100 && o->b >= 12); s3d[o
               static int __stdcall vb_do##n(obj *o) { if (!st[o->a][19].v) return 1; st[o->a][19].lv = n; return 0; }
 VB(1) VB(2) VB(3) VB(4) VB(5)
 /* the settings share a table: slot 6 and 7 are another call for Vari-Bright */
-static int __stdcall s6v(obj *o, intptr_t v) { return o->a < 100 ? vb_is1(o, (uint8_t *)v) : s6(o, v); }
+static int most_bpc[2] = { 2, 4 };                      /* the built-in screen: 8 bits; the TV: 12 */
+static int __stdcall bpc_takes(obj *o, int v, uint8_t *b) { CHECK(o->b == 14); *b = (uint8_t)(v <= most_bpc[o->a]); return 0; }
+static int __stdcall s6v(obj *o, intptr_t v, uint8_t *b) { return o->a < 100 && o->b == 14 ? bpc_takes(o, (int)v, b) : o->a < 100 ? vb_is1(o, (uint8_t *)v) : s6(o, v); }
 static int __stdcall s7v(obj *o, intptr_t v) { return o->a < 100 ? vb_is2(o, (uint8_t *)v) : s7(o, (int)v); }
 
 /* an EDID as text: "BOE" 0A1B and "GSM" 5BBF */
@@ -148,7 +150,7 @@ static void adlx(void)
     for (int t = 0; t < 10; t++) { for (int i = 0; i < 24; i++) VT[t][i] = (void *)never; VT[t][1] = (void *)o_release; }
     VT[O_SYS][3] = (void *)sys_ds; VT[O_SYS][7] = (void *)sys_3d;
     void **d = VT[O_DS], **g = VT[O_3D];
-    d[4] = (void *)ds_list; d[10] = (void *)ds_10; d[11] = (void *)ds_11; d[12] = (void *)ds_12; d[13] = (void *)ds_13; d[18] = (void *)ds_18; d[19] = (void *)ds_19;
+    d[4] = (void *)ds_list; d[10] = (void *)ds_10; d[11] = (void *)ds_11; d[12] = (void *)ds_12; d[13] = (void *)ds_13; d[14] = (void *)ds_14; d[18] = (void *)ds_18; d[19] = (void *)ds_19;
     g[7] = (void *)t3_7; g[8] = (void *)t3_8; g[11] = (void *)t3_11; g[12] = (void *)t3_12; g[13] = (void *)t3_13;
     for (int t = O_LIST; t <= O_RLIST; t += O_RLIST - O_LIST) { VT[t][5] = (void *)l_begin; VT[t][6] = (void *)l_end; VT[t][11] = (void *)l_at; }
     VT[O_SET][3] = (void *)set_sup; VT[O_SET][4] = (void *)s4; VT[O_SET][5] = (void *)s5; VT[O_SET][6] = (void *)s6v; VT[O_SET][7] = (void *)s7v;
@@ -168,7 +170,8 @@ static void adlx(void)
 static int same(void)
 {
     return st[0][10].v == 0 && st[1][10].v == 0 && st[0][11].v == 0 && st[1][11].v == 1 && st[0][12].v == 1 && st[1][12].v == 2 && st[0][19].v == 1 && st[0][19].lv == 2 &&
-           s3d[8][1] == 1 && s3d[12][1] == 0 && s3d[13][1] == 0 && s3d[7][1] == 0 && s3d[11][1] == 0;
+           s3d[8][1] == 1 && s3d[12][1] == 0 && s3d[13][1] == 0 && s3d[7][1] == 0 && s3d[11][1] == 0 &&
+           st[0][14].v == 2 && st[1][14].v == 3;
 }
 
 static void radeon(void)
@@ -178,6 +181,7 @@ static void radeon(void)
     adlx();
     st[0][10].have = st[0][11].have = st[1][11].have = st[0][12].have = st[1][12].have = st[0][19].have = 1;
     st[1][11].v = 1; st[0][12].v = 1; st[1][12].v = 2; st[0][19].v = 1; st[0][19].lv = 2;
+    st[0][14].have = st[1][14].have = 1; st[0][14].v = 2; st[1][14].v = 3;
     int have[] = { 7, 8, 12, 13 };
     for (int i = 0; i < 4; i++) s3d[have[i]][0] = 1;
     s3d[8][1] = 1; s3d[12][2] = 4; s3d[13][2] = 8;
@@ -225,6 +229,15 @@ static void radeon(void)
     CHECK(st[0][19].v == 0 && st[0][19].lv == 4);
     st[0][19].v = 1; st[0][19].lv = 2;
     CHECK(!c->set(c, 6) && !c->set(c, 0) && st[0][19].v == 0 && st[1][19].v == 0);
+    c = row("radeon.depth");                            /* ADLX counts 1 = 6 bits, 2 = 8, 3 = 10, 4 = 12 */
+    CHECK(!c->get(c, &v) && v == 1);
+    CHECK(!c->set(c, 3) && st[0][14].v == 2 && st[1][14].v == 4);       /* the built-in screen cannot, and stays */
+    c->release(c);
+    CHECK(st[1][14].v == 3);
+    most_bpc[1] = 2;
+    CHECK(c->set(c, 3) && st[1][14].v == 3);            /* no screen can: said */
+    most_bpc[1] = 4;
+    CHECK(!c->set(c, 1) && st[0][14].v == 2 && st[1][14].v == 2);
 
     /* the run is ended here; the next one starts with what is left in the journal */
     CHECK(!same() && jn[0] > 0);
@@ -241,6 +254,8 @@ static void radeon(void)
     nrows = 0;
     radeon_display_init();
     CHECK(same() && !jn[0]);
+
+    CHECK(sizeof o == 160 && row("radeon.depth")->def == 1);
 
     /* the driver refuses: said, and kept in the journal */
     c = row("radeon.vsr");

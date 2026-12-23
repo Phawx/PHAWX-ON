@@ -17,6 +17,7 @@ typedef int (__stdcall *fn_set)(void *self, int v);
 typedef int (__stdcall *fn_item)(void *self, void *of, void **out);
 typedef int (__stdcall *fn_at)(void *self, uint32_t i, void **out);
 typedef uint32_t (__stdcall *fn_count)(void *self);
+typedef int (__stdcall *fn_takes)(void *self, int v, uint8_t *ok);
 
 #define CALL(T, p, slot) ((T)(*(void ***)(p))[slot])
 #define FREE(p) do { if (p) { CALL(fn_count, p, 1)(p); (p) = NULL; } } while (0)
@@ -29,7 +30,7 @@ enum { GPU_DEV = 14, GPU_SUB = 16 };                /* IADLXGPU */
 enum { SUPPORTED = 3 };                             /* of every setting */
 
 enum { BY_DISPLAY, BY_GPU };
-enum { IS_BOOL, IS_INT, IS_AF, IS_TESS, IS_VARI };
+enum { IS_BOOL, IS_INT, IS_AF, IS_TESS, IS_VARI, IS_BPC };
 
 typedef struct {
     const char *key;
@@ -45,6 +46,7 @@ static const wchar_t *const sync_ch[] = { L"Always off", L"Off, unless the game 
 static const wchar_t *const af_ch[] = { L"The game decides", L"2x", L"4x", L"8x", L"16x", NULL };
 static const wchar_t *const tess_ch[] = { L"The game decides", L"AMD optimized", L"Off", L"2x", L"4x", L"6x", L"8x", L"16x", L"32x", L"64x", NULL };
 static const wchar_t *const vari_ch[] = { L"Off", L"On", L"Brightest", L"Bright", L"Balanced", L"Save battery", L"Save the most", NULL };
+static const wchar_t *const bpc_ch[] = { L"6 bits", L"8 bits", L"10 bits", L"12 bits", NULL };
 static const uint8_t tess_lv[] = { 0, 0, 1, 2, 4, 6, 8, 16, 32, 64 };
 
 static const feat F[] = {
@@ -58,12 +60,14 @@ static const feat F[] = {
     { "radeon.tess", L"Tessellation", tess_ch, BY_GPU, 13, 0, 0, IS_TESS, PG_GPU, 166, CF_ADVANCED },
     { "radeon.af", L"Texture filtering", af_ch, BY_GPU, 12, 0, 0, IS_AF, PG_GPU, 167, CF_ADVANCED },
     { "radeon.mlaa", L"Morphological anti-aliasing", NULL, BY_GPU, 11, 4, 5, IS_BOOL, PG_GPU, 168, CF_ADVANCED },
+    { "radeon.depth", L"Color depth", bpc_ch, BY_DISPLAY, 14, 4, 5, IS_BPC, PG_DISPLAY, 36, CF_FLICKER | CF_ADVANCED },    /* last: the journal is in this order */
 };
 #define NF PH_ARRAY(F)
 #define PER 6                                       /* displays or GPUs */
 
 /* the values from before, by the display they belong to: it may be unplugged when they go back */
 typedef struct { uint64_t uid[2][PER]; int8_t orig[NF][PER]; } saved;    /* uid 0 = free, orig -1 = not changed */
+#define OLD_SAVED 160                               /* up to 1.8.0: the same without the color depth */
 static saved sv;
 static ph_ctl ctls[NF + 1];                         /* and their title */
 
@@ -97,6 +101,7 @@ static int rd(int kind, void *o, int get, int *v)
     switch (kind) {
     case IS_BOOL: if (CALL(fn_get, o, get)(o, &b)) return -1; *v = b != 0; return 0;
     case IS_INT: if (CALL(fn_get, o, get)(o, &m)) return -1; *v = m; return 0;
+    case IS_BPC: if (CALL(fn_get, o, get)(o, &m) || m < 1 || m > 4) return -1; *v = m - 1; return 0;    /* 0 = it does not know */
     case IS_AF:                                     /* on, then the level */
         if (CALL(fn_get, o, 4)(o, &b)) return -1;
         if (!b) { *v = 0; return 0; }
@@ -128,6 +133,7 @@ static int wr(int kind, void *o, int set, int v, int now)
     int bad = 0;
     switch (kind) {
     case IS_BOOL: case IS_INT: return CALL(fn_set, o, set)(o, v) ? -1 : 0;
+    case IS_BPC: return CALL(fn_set, o, set)(o, v + 1) ? -1 : 0;
     case IS_AF:
         if (v && CALL(fn_set, o, 7)(o, 1 << v)) return -1;
         return CALL(fn_set, o, 6)(o, v != 0) ? -1 : 0;
@@ -217,11 +223,14 @@ static int put(int f, int v)
     int done = 0, bad = 0, by = F[f].by;
     if (walk_begin(&w, by)) return -1;
     for (int i = 0; i < w.n; i++) {
+        uint8_t ok = 0;
         int now, at = place(by, w.uid[i], v >= 0);
         if (at < 0 || (v < 0 && sv.orig[f][at] < 0)) continue;
         void *p = item(&w, i, F[f].item);
         if (!p) continue;
         if (rd(F[f].kind, p, F[f].get, &now)) { FREE(p); continue; }
+        /* a depth is for the TV that takes it: the built-in screen keeps its own */
+        if (F[f].kind == IS_BPC && v >= 0 && (CALL(fn_takes, p, 6)(p, v + 1, &ok) || !ok)) { FREE(p); continue; }
         int to = v >= 0 ? goal(F[f].kind, v, now, sv.orig[f][at]) : sv.orig[f][at];
         if (v >= 0 && sv.orig[f][at] < 0 && now != to) {
             sv.orig[f][at] = (int8_t)now;
@@ -258,6 +267,7 @@ static int f_set(ph_ctl *c, int32_t v) { return put(c->arg, v); }
 static void f_release(ph_ctl *c) { if (held(c->arg)) put(c->arg, -1); }
 
 static int sub_int(const ph_ctl *c, wchar_t *b, int n) { (void)c; lstrcpynW(b, L"With GPU scaling on", n); return TONE_DIM; }
+static int sub_depth(const ph_ctl *c, wchar_t *b, int n) { (void)c; lstrcpynW(b, L"On a TV, 8 bits can allow a higher rate", n); return TONE_DIM; }
 
 /* ---------- modes that the screen does not list ----------
    The driver works out the timing (CVT, reduced blanking) and offers the mode to Windows. It
@@ -434,14 +444,17 @@ static void name_gpus(void)
 
 void radeon_display_init(void)
 {
-    if (jr_get(JR_ANY, L"RadeonDisplay", &sv, sizeof sv) != sizeof sv) { ZeroMemory(&sv, sizeof sv); memset(sv.orig, -1, sizeof sv.orig); }
-    else name_gpus();
+    int n = jr_get(JR_ANY, L"RadeonDisplay", &sv, sizeof sv);
+    if (n == OLD_SAVED) memset(sv.orig[NF - 1], -1, PER);
+    else if (n != sizeof sv) { ZeroMemory(&sv, sizeof sv); memset(sv.orig, -1, sizeof sv.orig); }
+    if (n == OLD_SAVED || n == sizeof sv) name_gpus();
     for (int f = 0; f < NF; f++) if (held(f)) put(f, -1);           /* left by a run that was ended */
     for (int f = 0; f < NF; f++) {
         ctls[f] = (ph_ctl){ .key = F[f].key, .label = F[f].label, .type = F[f].choices ? CT_CHOICE : CT_TOGGLE, .page = F[f].page, .order = F[f].order,
                             .flags = (uint16_t)(CF_OPTIONAL | CF_PROFILE | CF_HIDDEN | F[f].flags), .choices = F[f].choices,
                             .fmt = F[f].choices ? NULL : fmt_onoff, .get = f_get, .set = f_set, .release = f_release, .arg = f };
         if (F[f].item == 13 && F[f].by == BY_DISPLAY) ctls[f].sub = sub_int;
+        if (F[f].kind == IS_BPC) ctls[f].sub = sub_depth;
     }
     ctls[NF] = (ph_ctl){ .label = L"Radeon picture", .type = CT_HEADER, .page = PG_DISPLAY, .order = 30, .flags = CF_HIDDEN };
     find(BY_DISPLAY);
