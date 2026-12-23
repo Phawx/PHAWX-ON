@@ -125,7 +125,7 @@ static uint64_t last_change;        /* when AutoTDP last changed a cap or a sett
 #define LONE_MS       10000         /* a stutter this long after the last one is taken for one */
 #define SHORT_N       6             /* so many looks in a row, 50 ms apart, before a small shortfall counts */
 #define TDP_DOWN_MS   4000          /* the TDP goes down at most this often, */
-#define TURN_MS       25000         /* between two trials of Windows settings where the TDP is what moves */
+#define TURN_MS       25000         /* between two trials of Windows settings; twice that with a GPU clock */
 #define TDP_UP_MS     700           /* and up; the chip's firmware works with averages */
 #define CHECK_MS      1000          /* for Windows to park cores after a new limit */
 #define TM_CAPS       15            /* the main window's timers: for caps_timer */
@@ -1255,8 +1255,8 @@ static void search(uint64_t now, const ph_fps *f, float eff, float cs_, float gs
         else x = (alt ^= 1) ? &dg : &dc;
     } else if (cl) x = &dc;
     else if (gl) x = &dg;
-    /* the TDP is hardly ever still in a scene that changes; near the target the Windows settings have their turn too */
-    if (x && dg.mw && avg < eff * 1.06f && now - kn_tried > TURN_MS && kn_due(now)) x = NULL;
+    /* in a scene that changes there is always a step to take; near the target the Windows settings have their turn too */
+    if (x && power && avg < eff * 1.06f && now - kn_tried > (dg.mw ? 1 : 2) * TURN_MS && kn_due(now)) x = NULL;
     if (x) {
         int s = x->cur * la / 100;
         if (s < x->step) s = x->step;
@@ -1264,6 +1264,8 @@ static void search(uint64_t now, const ph_fps *f, float eff, float cs_, float gs
            steps watched for dropped frames only */
         float busy = x == &dc ? cs_ : gs;
         int roomy = above || (busy >= 0.0f && busy < 0.6f);
+        /* it waits for the other part most of the time: a fifth less at once */
+        if (busy >= 0.0f && busy < 0.55f && !x->mw) s = IMAX(s, x->cur / 5);
         if (above) {
             s *= 2;
             /* frames nobody asked for, and this part makes them: its clock goes down by as much as
