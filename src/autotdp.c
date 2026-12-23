@@ -2220,8 +2220,8 @@ static int set_easier(ph_ctl *c, int32_t v)
     (void)c; (void)v;
     if (!ease_to) return 0;
     while (i < PH_ARRAY(tg_num) && tg_num[i] != ease_to) i++;
-    if (i == PH_ARRAY(tg_num)) cfg_dc_edit(&ctls[K_FPS], ui_set(), ease_to);
-    int r = cfg_dc_edit(&ctls[K_TARGET], ui_set(), i < PH_ARRAY(tg_num) ? TG_NUM + i : TG_CUSTOM);
+    if (i == PH_ARRAY(tg_num)) cfg_dc_edit(&ctls[K_FPS], cfg_dc_in(), ease_to);
+    int r = cfg_dc_edit(&ctls[K_TARGET], cfg_dc_in(), i < PH_ARRAY(tg_num) ? TG_NUM + i : TG_CUSTOM);
     cfg_mark_dirty();
     ui_refresh();
     return r;
@@ -2242,8 +2242,8 @@ static int set_keep(ph_ctl *c, int32_t v)
     for (int i = 0; i < 2; i++) {
         ph_ctl *k = &ctls[i ? K_GPUMAX : K_CPUMAX];
         if (k->flags & CF_HIDDEN) continue;
-        if (off) cfg_dc_clear(k, ui_set());
-        else if (at[i] > 0) cfg_dc_edit(k, ui_set(), (at[i] + k->step - 1) / k->step * k->step);
+        if (off) cfg_dc_clear(k, cfg_dc_in() && k->dc);
+        else if (at[i] > 0) cfg_dc_edit(k, cfg_dc_in(), (at[i] + k->step - 1) / k->step * k->step);
     }
     cfg_mark_dirty();
     ui_refresh();
