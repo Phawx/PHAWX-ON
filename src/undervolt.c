@@ -271,7 +271,7 @@ static int row_sub(const ph_ctl *c, wchar_t *b, int n)
     }
     if (u->merged == 2) {
         uv_text(u, u->before, t, PH_ARRAY(t));
-        ph_swprintf(b, n, L"Off: a game's profile had none. It was %s", t);
+        ph_swprintf(b, n, L"Off: it was not set everywhere. It was %s", t);
         return TONE_BAD;
     }
     if (u->merged) { lstrcpynW(b, L"Now one for all games: the smallest", n); return TONE_DIM; }
@@ -504,11 +504,11 @@ int uv_cfg_loaded(void)
     int k = 0;
     for (int i = 0; i < n_uv; i++) {
         ph_uv *u = list[i];
-        int had = u->row.active ? u->row.val : 0;
-        if (!cfg_one_set(&u->row, side(u))) continue;
+        int most = 0;
+        if (!cfg_one_set(&u->row, side(u), &most)) continue;
         ph_log("undervolt: %s is one for every game now: %d", u->key, u->row.active ? (int)u->row.val : u->orig);
-        u->before = had;
-        u->merged = had && !u->row.active ? 2 : 1;
+        u->before = most;
+        u->merged = u->row.active && u->row.val ? 1 : 2;
         if (u->merged > k) k = u->merged;
     }
     return k;

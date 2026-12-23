@@ -1054,7 +1054,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     if (restart) ui_show_page(PG_PLUGINS);
     else if (cmd && !wcsstr(cmd, L"/tray") && !cfg_get_int("global", "app.silent", 0)) ui_show(1);
     /* what 1.7.0 had set and this version does not go on with: said once, so it comes last */
-    if (uv_new == 2) ui_toast(L"Undervolt off: a game's profile had none");
+    if (uv_new == 2) ui_toast(L"Undervolt off: it was not set everywhere");
     else if (uv_new) ui_toast(test_new ? L"One undervolt for all now. Test clocks again" :
                                     L"One undervolt for all games: the smallest");
     else if (test_new) ui_toast(L"Test clocks was wrong before. Run it again");

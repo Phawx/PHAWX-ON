@@ -41,7 +41,7 @@ int cfg_dc_get(const ph_ctl *c, int set, int32_t *v)
 void ui_toast(const wchar_t *m) { lstrcpynW(toast, m, 128); }
 int ui_mode_trial(void) { return 0; }
 void ui_mode_revert(void) { }
-int cfg_one_set(ph_ctl *c, int side) { (void)c; (void)side; return 0; }
+int cfg_one_set(ph_ctl *c, int side, int *most) { (void)c; (void)side; (void)most; return 0; }
 void cfg_del_like(const char *sec, const char *head) { (void)sec; (void)head; }
 void ph_log(const char *fmt, ...) {}
 void *ph_alloc(size_t n) { return calloc(1, n); }

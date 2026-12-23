@@ -159,7 +159,7 @@ void ui_mode_revert(void)
 }
 static int lim_calls;
 void autotdp_limits_of_gpu(void);
-int cfg_one_set(ph_ctl *c, int side) { (void)c; (void)side; return 0; }
+int cfg_one_set(ph_ctl *c, int side, int *most) { (void)c; (void)side; (void)most; return 0; }
 void input_menu_open(int o) { (void)o; }
 static int auto_on, auto_starts;
 int autotdp_running(void) { return auto_on; }

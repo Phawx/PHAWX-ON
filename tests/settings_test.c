@@ -279,14 +279,15 @@ static void test_notes(void)
 static void test_one_set(void)
 {
     static ph_ctl u = { .key = "cpu.uv", .type = CT_SLIDER, .min = -200, .max = 0, .step = 5, .flags = CF_OPTIONAL };
-    static const struct { const wchar_t *all, *dc, *game, *game_dc, *other; int now, changed; } t[] = {
-        { L"-150", NULL,   L"-50", NULL,   NULL,    -50,  1 },
-        { L"-150", L"-30", L"-50", NULL,   NULL,    -30,  1 },
-        { L"-50",  NULL,   L"-90", L"-20", L"-150", -20,  1 },
-        { L"-50",  NULL,   L"d",   NULL,   L"-50",  0,    1 },     /* a game that ran without one */
-        { NULL,    NULL,   L"-50", NULL,   NULL,    0,    1 },     /* one game alone had it */
-        { L"-50",  L"d",   L"-50", L"d",   NULL,    -50,  0 },     /* d on battery: as plugged in */
-        { L"-50",  NULL,   NULL,   NULL,   NULL,    -50,  0 },
+    static const struct { const wchar_t *all, *dc, *game, *game_dc, *other; int now, changed, most; } t[] = {
+        { L"-150", NULL,   L"-50", NULL,   NULL,    -50,  1, -150 },
+        { L"-150", L"-30", L"-50", NULL,   NULL,    -30,  1, -150 },
+        { L"-50",  NULL,   L"-90", L"-20", L"-150", -20,  1, -150 },
+        { L"-50",  NULL,   L"d",   NULL,   L"-50",  0,    1, -50 },     /* a game that ran without one */
+        { NULL,    NULL,   L"-50", NULL,   NULL,    0,    1, -50 },     /* one game alone had it */
+        { L"-50",  L"d",   L"-50", L"d",   NULL,    -50,  0, -50 },     /* d on battery: as plugged in */
+        { L"-50",  NULL,   NULL,   NULL,   NULL,    -50,  0, -50 },
+        { NULL,    L"-40", NULL,   NULL,   NULL,    0,    1, -40 },     /* only on battery */
         { L"d",    NULL,   L"d",   NULL,   L"d",    0,    0 },
     };
     printf("one value where there was one per game\n");
@@ -301,7 +302,8 @@ static void test_one_set(void)
         u.min = s < 0 ? -200 : 0; u.max = s < 0 ? 0 : 200;
         u.active = t[i].all && t[i].all[0] == '-'; u.val = u.active ? -s * (int)wcstol(t[i].all, NULL, 10) : 0;
         for (int go = 0; go < 2; go++) {
-            CHECK(cfg_one_set(&u, s) == (go ? 0 : t[i].changed));
+            int most = 0;
+            CHECK(cfg_one_set(&u, s, &most) == (go ? 0 : t[i].changed) && (go || most == -s * t[i].most));
             CHECK(u.active == (t[i].now != 0) && u.val == -s * t[i].now && cfg_get_int("global", "cpu.uv", 0) == -s * t[i].now);
             for (int k = 1; k < 5; k++) CHECK(!wcscmp(ini_get(sec[k], L"cpu.uv"), L"<none>") && !wcscmp(ini_get(sec[k], L"cpu.tdp"), L"9000"));
         }

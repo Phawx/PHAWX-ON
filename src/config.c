@@ -718,8 +718,8 @@ void cfg_front_saved(void)
    A row that an earlier version kept per game and on battery, and that is the same everywhere
    now. Of all its values the one that goes the least way to that side (-1 or 1) becomes the only
    one, and Default is one of them: a set must not get more than it had. The lines of the others
-   go, but only once the new value is in the file. */
-int cfg_one_set(ph_ctl *c, int side)
+   go, but only once the new value is in the file. *most: the one that went the furthest. */
+int cfg_one_set(ph_ctl *c, int side, int *most)
 {
     const DWORD cch = 32768;
     char sec[400], a[32];
@@ -730,6 +730,7 @@ int cfg_one_set(ph_ctl *c, int side)
     DWORD r = GetPrivateProfileSectionNamesW(b, cch, ini);
     on = cfg_get_str("global", c->key, a, sizeof a) && a[0] && a[0] != 'd';
     int32_t v = on ? parse_int(a, c->def) : c->def;
+    *most = v;
     for (int go = 0; go < 2 && ok; go++) {
         for (wchar_t *s = b; r && s < b + r && *s; s += lstrlenW(s) + 1) {
             int dc = !_wcsnicmp(s, L"dc:game:", 8) || !lstrcmpiW(s, L"dc");
@@ -742,6 +743,7 @@ int cfg_one_set(ph_ctl *c, int side)
             if (dc && !is) continue;            /* as plugged in */
             int32_t x = is ? parse_int(a, c->def) : c->def;
             differ |= x != v;
+            if ((x - *most) * side > 0) *most = x;
             if ((x - v) * side < 0) { v = x; on = is; }
         }
         if (!lines) break;

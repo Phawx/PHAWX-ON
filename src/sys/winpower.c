@@ -873,7 +873,7 @@ static ph_ctl ctls[] = {
     SL("power.nvmeidle", L"SSD idle after", PG_SYSTEM, 19, ADV, 0, 2000, 50, 100, NULL, fmt_ms, M_NVMEIDLE, 0),
     SL("power.nvmelat", L"SSD may take to wake", PG_SYSTEM, 19, ADV, 0, 500, 5, 50, NULL, fmt_ms, M_NVMELAT, 0),
     SL("power.nvmeidle2", L"SSD deep idle after", PG_SYSTEM, 19, ADV, 0, 10000, 250, 2000, NULL, fmt_ms, M_NVMEIDLE2, 0),
-    SL("power.nvmelat2", L"SSD may take from deep sleep", PG_SYSTEM, 19, ADV, 0, 1000, 10, 100, NULL, fmt_ms, M_NVMELAT2, 0),
+    SL("power.nvmelat2", L"SSD deep wake may take", PG_SYSTEM, 19, ADV, 0, 1000, 10, 100, NULL, fmt_ms, M_NVMELAT2, 0),
     SL("power.diskmax", L"SSD power limit", PG_SYSTEM, 19, OPT | CF_ADVANCED, 10, 100, 10, 100, L"%", fmt_pct, M_DISKMAX, 0),
 
     HD(L"Processor tuning", PG_SYSTEM, 20, CF_ADVANCED, 0),

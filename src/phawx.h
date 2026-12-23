@@ -241,7 +241,7 @@ struct ph_uv {
     int     now;                    /* in force */
     int     bad, why, down, slept;  /* the value the graphics driver or a test failed with; Windows went down with; sleep may have dropped it */
     uint8_t ok, merged;             /* set anew since Windows went down; one value took the place of several (2: none did) */
-    int     before;                 /* then: what the plain settings had */
+    int     before;                 /* then: the most there was */
     ph_ctl  row;
 };
 enum { UB_DRIVER = 1, UB_TEST, UB_DOWN };   /* the last: Windows went down in the test */
@@ -529,7 +529,7 @@ void cfg_del_like(const char *sec, const char *head);   /* the keys that begin w
 void cfg_del_profile(const wchar_t *exe);  /* with its battery values */
 int  cfg_any_profile(void);                 /* any [game:*] section saved */
 int cfg_drop_sets(const char *key);        /* the same, but only the global value counts; how many others there were */
-int cfg_one_set(ph_ctl *c, int side);      /* a row that is no longer per game or for battery: the smallest of its values; 1 = that changes something */
+int cfg_one_set(ph_ctl *c, int side, int *most);      /* a row that is no longer per game or for battery: the smallest of its values; 1 = that changes something */
 wchar_t *cfg_profiles(int *n);              /* "a.exe\0b.exe\0\0" and how many; ph_free */
 const wchar_t *cfg_dir(void);
 void cfg_mark_dirty(void);

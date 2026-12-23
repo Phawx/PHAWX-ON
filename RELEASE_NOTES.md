@@ -4,7 +4,7 @@ This version fixes what an independent review of 1.7 found, and adds what was st
 
 Changed, please read
 - **The TDP is now a real cap.** *Boost TDP* at Default is the same as the TDP. If you set only the TDP before, short bursts above it are gone until you set *Boost TDP*.
-- **Undervolts are the same in every game now.** If you had different ones per game or on battery, the smallest is used everywhere. A game profile that says Default, which 1.7 also wrote by itself, turns it off for all; the row then says what it was.
+- **Undervolts are the same in every game now.** If you had different ones per game or on battery, the smallest is used everywhere. If it was not set everywhere, it is off: 1.7 also wrote Default into game profiles by itself. The row then says what it was.
 - **Floors and ceilings for AutoTDP are the same in every game**, and clocks that *Test clocks* stored in 1.7 could be wrong, so they are dropped at the first start. Run it again.
 
 AutoTDP
