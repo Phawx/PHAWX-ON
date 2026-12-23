@@ -175,6 +175,7 @@ int rq_state(void)
     return (v & 1 ? RQ_SYSTEM : 0) | (v & 2 ? RQ_SCREEN : 0) | (v & 0x40 ? RQ_AWAY : 0);
 }
 
+volatile LONG rq_quit;
 int rq_run(const wchar_t *args, char *out, int n, DWORD ms)
 {
     wchar_t exe[MAX_PATH], cmd[512];
@@ -207,6 +208,7 @@ int rq_run(const wchar_t *args, char *out, int n, DWORD ms)
             if (room > 0) at += (int)got;
         }
         if (w == WAIT_OBJECT_0) { GetExitCodeProcess(pi.hProcess, &code); break; }
+        if (rq_quit) break;             /* Phawx ON closes: it may go on by itself */
         if (ph_ms() > end) { TerminateProcess(pi.hProcess, 1); break; }
     }
     if (out) out[at] = 0;

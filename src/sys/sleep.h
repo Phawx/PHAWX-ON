@@ -70,6 +70,7 @@ int   rq_clean_back(void);
 int   rq_cleaned(void);                                 /* how many are in the journal */
 enum { RG_NONE, RG_AUDIO, RG_NET, RG_BLUETOOTH, RG_INPUT, RG_OTHER, RG_SERVICES, RG_PROGRAMS, RG_N };
 int   rq_group(int group, rq_ask *out, int max);        /* what there is of it on this PC, sorted; may be more than max */
+extern volatile LONG rq_quit;                           /* rq_run waits no longer */
 int   rq_run(const wchar_t *args, char *out, int n, DWORD ms);  /* powercfg.exe; its exit code, -1 = it did not run or not end */
 
 /* ---------- wake.c ---------- */

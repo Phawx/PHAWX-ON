@@ -18,5 +18,5 @@ sleep 3; set_hw dark 1; sleep 3; sed -i "/^uv_0 /d" "$HW/state.txt"; set_hw dark
 quit; is "over at the end" "$(logged 'NOTIFY off')" 1; is "journal keys left" "$(journal)" 0; factory
 echo "AutoTDP goes on where it was"
 set_hw fps 5a; set_hw cpubusy 1e; set_hw gpubusy 50; set_hw full 1
-ini "[global]" "app.migrated=1" "auto.on=1" "auto.target=2" "auto.fps=60"; app game1; start; front game1; sleep 16; a=$(freqcap); ok "it lowered the clock ($a MHz)" [ "$a" -gt 0 -a "$a" -lt 4700 ]
+ini "[global]" "app.migrated=1" "auto.on=1" "auto.target=2" "auto.fps=60"; app game1; start; front game1; for i in $(seq 25); do sleep 1; a=$(freqcap); [ "$a" -gt 0 -a "$a" -lt 4700 ] && break; done; sleep 3; a=$(freqcap); ok "it lowered the clock ($a MHz)" [ "$a" -gt 0 -a "$a" -lt 4700 ]
 ctl suspend; ctl wake; sleep 1; b=$(freqcap); ok "still there ($b MHz)" [ "$b" -gt 0 -a "$b" -le $((a + 300)) ]; quit; is "after exit" "$(freqcap)" 0

@@ -686,14 +686,11 @@ int sleep_help(const ph_ctl *c, wchar_t *b, int n)
 /* the question before something is blocked that may be missed; none before it is allowed */
 static void question(ph_ctl *c, const rq_ask *a, int mask, int grp)
 {
-    static const wchar_t *const q[] = {
-        [K_GAME] = L"A gamepad is no input to Windows, so a game asks for the screen to stay on. Blocked, the screen may go off while you play. Block it?",
-        [K_SERVICE] = L"Windows or a program may be in the middle of an update, a backup or a download when the PC falls asleep. Block it?",
-        [K_AUDIO] = L"While music or a film plays and nobody touches the PC, it may now fall asleep. Block it?",
-        [K_LEGACY] = L"Windows does not know which driver this is, and blocking it does not always work. Block it?",
-        [K_DRIVER] = NULL,
-    };
-    c->desc = q[sort_of(a, grp)];
+    int k = sort_of(a, grp);
+    c->desc = k == K_GAME ? L"A gamepad is no input to Windows, so a game asks for the screen to stay on. Blocked, the screen may go off while you play. Block it?" :
+              k == K_SERVICE ? L"Windows or a program may be in the middle of an update, a backup or a download when the PC falls asleep. Block it?" :
+              k == K_AUDIO ? L"While music or a film plays and nobody touches the PC, it may now fall asleep. Block it?" :
+              k == K_LEGACY ? L"Windows does not know which driver this is, and blocking it does not always work. Block it?" : NULL;
     c->flags = (uint16_t)(c->desc && !(mask & 3) ? c->flags | CF_CONFIRM : c->flags & ~CF_CONFIRM);
 }
 
@@ -719,7 +716,13 @@ static void fill(void)
     show(&rows[R_WORST], u.f.worst.end && u.f.worst.end != l->end);
     rows[R_FIX].desc = hib || caps < 0 ? fix_ask : fix_ask_nohiber;
     show(&rows[R_HIBER], caps >= 0 && (!hib || rows[R_HIBER].active));
-    if (caps >= 0) { show(ph_ctl_find("power.hibernate"), hib); if (caps & (PC_LID | PC_BATTERY)) show(ph_ctl_find("power.resleep"), hib); }
+    /* without hibernation the rows that ask for it go; one whose setting this Windows does not have stays hidden */
+    static const char *const need[] = { "power.hibernate", "power.resleep" };
+    for (int i = 0; caps >= 0 && i < 2; i++) {
+        ph_ctl *c = ph_ctl_find(need[i]);
+        int32_t v;
+        if (c) show(c, hib && !c->get(c, &v));
+    }
     if (u.read) rows[R_JUNK].active = rq_cleaned() > 0;
     show(&rows[R_JUNK], u.junk >= 20 || rows[R_JUNK].active);
     if (u.junk >= 20) {
@@ -940,8 +943,10 @@ void sleep_stop(void)
 {
     InterlockedExchange(&stopping, 1);
     if (worker && !ph_restoring()) {
+        rq_quit = 1;
         SetEvent(wake_up);
-        WaitForSingleObject(worker, 5000);
+        WaitForSingleObject(worker, 15000);
+        rq_quit = 0;
     }
     /* what it did not get to: the uninstall asks for it a moment before the end */
     if (!ph_restoring()) do_jobs(InterlockedExchange(&jobs, 0) & (SJ_HIBER | SJ_NOHIBER | SJ_CLEAN | SJ_UNCLEAN | SJ_WIFI | SJ_NOWIFI));

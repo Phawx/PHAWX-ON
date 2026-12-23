@@ -263,7 +263,15 @@ DWORD PowerReadACValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g,
 DWORD PowerReadDCValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD *v) { *v = pws(s, g)[1]; return 0; }
 DWORD PowerWriteACValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD v) { if (!deaf || !is_mode_guid(s)) pws(s, g)[0] = v; return 0; }
 DWORD PowerWriteDCValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD v) { if (!deaf || !is_mode_guid(s)) pws(s, g)[1] = v; return 0; }
-BOOLEAN GetPwrCapabilities(SYSTEM_POWER_CAPABILITIES *c) { memset(c, 1, sizeof *c); return TRUE; }
+static int no_aoac, no_s3 = 1, no_hiber;
+BOOLEAN GetPwrCapabilities(SYSTEM_POWER_CAPABILITIES *c)
+{
+    memset(c, 1, sizeof *c);
+    c->spare2[2] = !no_aoac;
+    c->SystemS3 = !no_s3;
+    c->HiberFilePresent = !no_hiber;
+    return TRUE;
+}
 /* the old calls work on the source in use; this machine's ABI passes a GUID by value differently
    from x64 Windows, where both kinds get a pointer */
 static DWORD m_set(const GUID *g) { mode[!g_plat.on_ac] = *g; return 0; }
@@ -1646,6 +1654,43 @@ static void test_sources(void)
     bk_winpower.shutdown();
 }
 
+/* "Fix standby drain": its settings are those of rows at Default; a row of the user's own is stronger */
+static int fix_set(ph_ctl *c, int32_t on) { if (on) c->active = 1; return wp_standby(c, on); }
+static ph_ctl fix = { .key = "sleep.fix", .label = L"Fix", .type = CT_TOGGLE, .page = PG_SLEEP, .order = 11, .set = fix_set };
+static void test_standby(void)
+{
+    static const GUID NET = { 0xf15576e8, 0x98b7, 0x4186, { 0xb9, 0x44, 0xea, 0xfa, 0x66, 0x44, 0x02, 0xd9 } },
+                      USB = { 0xd4e98f31, 0x5ffe, 0x4ce1, { 0xbe, 0x31, 0x1b, 0x38, 0xb3, 0x84, 0xc0, 0x09 } },
+                      HYB = { 0x94ac6d29, 0x73ce, 0x41a6, { 0x80, 0x9f, 0x63, 0x63, 0xba, 0x21, 0xb4, 0x7e } },
+                      UNA = { 0x7bc4a2f9, 0xd8fc, 0x4469, { 0xb0, 0x7b, 0x33, 0xeb, 0x78, 0x5a, 0xac, 0xa0 } };
+    ph_ctl *h = ph_ctl_find("power.hibernate");
+    printf("less drain while asleep, in one switch\n");
+    ph_register_ctl(&fix);
+    pw(&HIBER)[0] = 0; pw(&HIBER)[1] = 10800;
+    pw(&NET)[0] = 1; pw(&NET)[1] = 2; pw(&USB)[0] = 2; pw(&USB)[1] = 2; pw(&HYB)[0] = 1; pw(&HYB)[1] = 1; pw(&UNA)[0] = 30; pw(&UNA)[1] = 120;
+    restart(&bk_winpower);
+    set("sleep.fix", 1); wp_commit();
+#define V(g, a, b) (pw(&g)[0] == (a) && pw(&g)[1] == (b))
+    CHECK(V(HIBER, 0, 3600) && V(NET, 0, 0) && V(USB, 2, 3) && V(HYB, 1, 1) && V(UNA, 30, 60));
+    ph_apply_all(0); CHECK(V(HIBER, 0, 3600) && V(NET, 0, 0));
+    /* a row set under it, and back at Default */
+    set("power.hibernate", 7200); CHECK(V(HIBER, 7200, 7200)); wp_commit(); ph_apply_all(0); CHECK(V(HIBER, 7200, 7200));
+    reset("power.hibernate"); CHECK(V(HIBER, 0, 3600));
+    /* one for the battery only, chosen before the switch was used */
+    set("sleep.fix", 0); CHECK(V(HIBER, 0, 10800) && V(NET, 1, 2) && V(USB, 2, 2) && V(UNA, 30, 120) && journal() == 0);
+    h->dc = 1; h->dc_val = 1800; wp_sources(h); set("sleep.fix", 1); CHECK(V(HIBER, 0, 1800) && V(NET, 0, 0));
+    h->dc = 0; bk_winpower.tick(); reset("sleep.fix"); CHECK(V(HIBER, 0, 10800) && V(NET, 1, 2) && journal() == 0);
+    /* a sleep that is shorter already is not made longer */
+    pw(&HIBER)[1] = 900; set("sleep.fix", 1); CHECK(V(HIBER, 0, 900)); reset("sleep.fix"); pw(&HIBER)[1] = 10800;
+    /* ended: the next start gives it all back */
+    set("sleep.fix", 1); killed(); fix.active = 0; restart(&bk_winpower); CHECK(V(HIBER, 0, 10800) && V(NET, 1, 2) && V(USB, 2, 2) && journal() == 0);
+    /* no hibernation; the old kind of sleep */
+    no_hiber = 1; set("sleep.fix", 1); CHECK(V(HIBER, 0, 10800) && V(NET, 0, 0)); reset("sleep.fix"); no_hiber = 0;
+    no_aoac = 1; no_s3 = 0; set("sleep.fix", 1); CHECK(V(HIBER, 0, 3600) && V(NET, 1, 2) && V(HYB, 1, 0)); reset("sleep.fix"); no_aoac = 0; no_s3 = 1;
+    wchar_t b[32]; h->fmt(h, 0, b, 32); CHECK(!wcscmp(b, L"Windows decides")); no_aoac = 1; h->fmt(h, 0, b, 32); CHECK(!wcscmp(b, L"Never")); no_aoac = 0;
+    CHECK(journal() == 0);
+}
+
 static void ac(int on) { g_plat.on_ac = on; ph_ctl *c = ph_ctl_find("power.mode"); if (c->active) c->set(c, c->val); wp_commit(); }
 
 static void test_mode(void)
@@ -1732,7 +1777,7 @@ static void test_tweaks(void)
     reset("sys.utc");
     CHECK(dw(HKEY_LOCAL_MACHINE, TZ, L"RealTimeIsUniversal") == -1 && journal() == 0);
     ph_ctl *ms = ph_ctl_find("sys.nomodernstandby");
-    CHECK(!ms || (ms->desc && wcsstr(ms->desc, L"Sleep is then gone")));      /* the question says what can happen */
+    CHECK(ms && ms->page == PG_SLEEP && (ms->desc && wcsstr(ms->desc, L"no other kind of sleep")));      /* the question says what can happen */
     /* on exit it goes back and stays saved; what needs a Windows restart stays, and can be undone in a later run */
     set("sys.gamemode", 0);
     set("sys.hags", 1);
@@ -1758,6 +1803,22 @@ static void test_tweaks(void)
     set("sys.gamemode", 0);
     restart(&bk_tweaks);
     CHECK(dw(HKEY_CURRENT_USER, GB, L"AutoGameModeEnabled") == 1 && journal() == 0);
+    /* a value that scripts set to 0 is taken out, and only then there is a row */
+#define MSL L"SYSTEM\\CurrentControlSet\\Control\\Power\\ModernSleep"
+    CHECK(!ph_ctl_find("sleep.actions"));
+    reg_set_dword(HKEY_LOCAL_MACHINE, MSL, L"EnabledActions", 0);
+    restart(&bk_tweaks);
+    CHECK(set("sleep.actions", 1) == 0 && dw(HKEY_LOCAL_MACHINE, MSL, L"EnabledActions") == -1);
+    bk_tweaks.shutdown(); restart(&bk_tweaks);
+    CHECK(ph_ctl_find("sleep.actions")->active && dw(HKEY_LOCAL_MACHINE, MSL, L"EnabledActions") == -1);
+    reset("sleep.actions");
+    CHECK(dw(HKEY_LOCAL_MACHINE, MSL, L"EnabledActions") == 0 && journal() == 0);
+    reg_del_value(HKEY_LOCAL_MACHINE, MSL, L"EnabledActions");
+    restart(&bk_tweaks);
+    set("sleep.netforce", 1);
+    CHECK(dw(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Power", L"EnforceDisconnectedStandby") == 1);
+    reset("sleep.netforce");
+    CHECK(dw(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Power", L"EnforceDisconnectedStandby") == -1 && journal() == 0);
     /* SMT: off means as it was, also where somebody has chosen the protections */
     ph_ctl *t = ph_ctl_find("sys.nosmt");
     CHECK(t && t->desc && wcsstr(t->desc, L"protection"));      /* the question says what comes with it */
@@ -1898,6 +1959,7 @@ int main(void)
     test_moves();
     test_choose();
     test_sources();
+    test_standby();
     test_tweaks();
     test_cppc();
     printf("%d checks, %d failed\n", checks, fails);

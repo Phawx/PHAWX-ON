@@ -18,8 +18,8 @@
 #include "../src/cpu/intel.c"
 #undef ctls
 
-static int fails, checks;
-#define CHECK(c) do { checks++; if (!(c)) { fails++; printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+static int bad, checks;
+#define CHECK(c) do { checks++; if (!(c)) { bad++; printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
 
 /* ---------- what they need from the rest of Phawx ON ---------- */
 
@@ -858,6 +858,6 @@ int main(void)
     test_tdp_clk();
     test_step();
     test_slog();
-    printf("%d checks, %d failed\n", checks, fails);
-    return fails != 0;
+    printf("%d checks, %d failed\n", checks, bad);
+    return bad != 0;
 }

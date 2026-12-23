@@ -138,34 +138,43 @@ static void picks_load(void)
 
 static int picked(const wchar_t *n) { for (int i = 0; i < npick; i++) if (!lstrcmpiW(pick[i].name, n)) return pick[i].may; return -1; }
 
-/* The device behind a name: its hardware id and what kind it is. Of several with one name Windows
-   calls the later ones "... (002)". */
-static void look_up(const wchar_t *name, wchar_t *hw, uint8_t *cls)
+/* The devices behind names: the hardware id and what kind it is. Of several with one name Windows calls
+   the later ones "... (002)". Slow: all of them are looked up in one walk over the PC's devices. */
+typedef struct { const wchar_t *name; wchar_t hw[80]; uint8_t cls; } dev_id;
+
+static int same_name(const wchar_t *name, const wchar_t *dev)
+{
+    int l = lstrlenW(dev);
+    return CompareStringOrdinal(name, l < lstrlenW(name) ? l : lstrlenW(name), dev, l, TRUE) == CSTR_EQUAL &&
+           (!name[l] || (name[l] == L' ' && name[l + 1] == L'(' && name[l + 2] >= L'0' && name[l + 2] <= L'9' && lstrlenW(name + l) == 6));
+}
+
+static void look_up(dev_id *v, int nv)
 {
     static const struct { const wchar_t *g; uint8_t c; } k[] = {
         { L"{4d36e96f", DC_POINTER }, { L"{4d36e96b", DC_KEYS }, { L"{d61ca365", DC_PAD }, { L"{36fc9e60", DC_USB },
         { L"{4d36e972", DC_NET }, { L"{e0cbf06c", DC_NET }, { L"{53d29ef7", DC_FINGER } };
     SP_DEVINFO_DATA d = { .cbSize = sizeof d };
     HDEVINFO h = SetupDiGetClassDevsW(NULL, NULL, NULL, DIGCF_ALLCLASSES | DIGCF_PRESENT);
-    wchar_t n[RQ_NAME];
-    int l = lstrlenW(lstrcpynW(n, name, RQ_NAME));
-    if (l > 6 && n[l - 1] == L')' && n[l - 5] == L'(' && n[l - 6] == L' ') n[l - 6] = 0;
-    hw[0] = 0;
-    *cls = DC_OTHER;
+    for (int j = 0; j < nv; j++) { v[j].hw[0] = 0; v[j].cls = DC_OTHER; }
     if (h == INVALID_HANDLE_VALUE) return;
-    for (DWORD i = 0; !hw[0] && SetupDiEnumDeviceInfo(h, i, &d); i++) {
-        wchar_t b[256] = L"", ids[512] = L"";
-        if ((!SetupDiGetDeviceRegistryPropertyW(h, &d, SPDRP_FRIENDLYNAME, NULL, (BYTE *)b, sizeof b - 2, NULL) || lstrcmpiW(b, n)) &&
-            (!SetupDiGetDeviceRegistryPropertyW(h, &d, SPDRP_DEVICEDESC, NULL, (BYTE *)b, sizeof b - 2, NULL) || lstrcmpiW(b, n))) continue;
-        SetupDiGetDeviceRegistryPropertyW(h, &d, SPDRP_HARDWAREID, NULL, (BYTE *)ids, sizeof ids - 4, NULL);
-        lstrcpynW(hw, ids[0] ? ids : L"?", PH_ARRAY(pick[0].hw));
-        b[0] = 0;
-        SetupDiGetDeviceRegistryPropertyW(h, &d, SPDRP_CLASSGUID, NULL, (BYTE *)b, sizeof b - 2, NULL);
-        CharLowerW(b);
-        for (int j = 0; j < PH_ARRAY(k); j++) if (!wcsncmp(b, k[j].g, 9)) *cls = k[j].c;
-        /* game controllers are plain HID devices: usage page 1, usage 4 or 5 */
-        for (wchar_t *p = ids; *p; p += lstrlenW(p) + 1)
-            if (!lstrcmpiW(p, L"HID_DEVICE_SYSTEM_GAME") || !lstrcmpiW(p, L"HID_DEVICE_UP:0001_U:0005") || !lstrcmpiW(p, L"HID_DEVICE_UP:0001_U:0004")) *cls = DC_PAD;
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(h, i, &d); i++) {
+        wchar_t a[256] = L"", b[256] = L"", ids[512] = L"";
+        SetupDiGetDeviceRegistryPropertyW(h, &d, SPDRP_FRIENDLYNAME, NULL, (BYTE *)a, sizeof a - 2, NULL);
+        SetupDiGetDeviceRegistryPropertyW(h, &d, SPDRP_DEVICEDESC, NULL, (BYTE *)b, sizeof b - 2, NULL);
+        for (int j = 0; j < nv; j++) {
+            if (v[j].hw[0] || !((a[0] && same_name(v[j].name, a)) || (b[0] && same_name(v[j].name, b)))) continue;
+            SetupDiGetDeviceRegistryPropertyW(h, &d, SPDRP_HARDWAREID, NULL, (BYTE *)ids, sizeof ids - 4, NULL);
+            lstrcpynW(v[j].hw, ids[0] ? ids : L"?", PH_ARRAY(v[j].hw));
+            b[0] = 0;
+            SetupDiGetDeviceRegistryPropertyW(h, &d, SPDRP_CLASSGUID, NULL, (BYTE *)b, sizeof b - 2, NULL);
+            CharLowerW(b);
+            for (int c = 0; c < PH_ARRAY(k); c++) if (!wcsncmp(b, k[c].g, 9)) v[j].cls = k[c].c;
+            /* game controllers are plain HID devices: usage page 1, usage 4 or 5 */
+            for (wchar_t *p = ids; *p; p += lstrlenW(p) + 1)
+                if (!lstrcmpiW(p, L"HID_DEVICE_SYSTEM_GAME") || !lstrcmpiW(p, L"HID_DEVICE_UP:0001_U:0005") || !lstrcmpiW(p, L"HID_DEVICE_UP:0001_U:0004")) v[j].cls = DC_PAD;
+            break;
+        }
     }
     SetupDiDestroyDeviceInfoList(h);
 }
@@ -236,11 +245,10 @@ static void renamed(void)
     for (int i = 0; i < npick; i++) {
         if (has(&can, pick[i].name) || !pick[i].hw[0] || pick[i].hw[0] == L'?') continue;
         EACH(p, &can) {
-            wchar_t hw[80];
-            uint8_t c;
+            dev_id id = { .name = p };
             if (picked(p) >= 0) continue;
-            look_up(p, hw, &c);
-            if (lstrcmpiW(hw, pick[i].hw)) continue;
+            look_up(&id, 1);
+            if (lstrcmpiW(id.hw, pick[i].hw)) continue;
             lstrcpyW(pick[i].name, p);
             any = 1;
             break;
@@ -273,10 +281,8 @@ int wake_devices(wk_dev *out, int max)
         EACH(p, &all) {
             if (n >= max) break;
             wk_dev *d = &out[n++];
-            wchar_t hw[80];
             ZeroMemory(d, sizeof *d);
             lstrcpynW(d->name, p, RQ_NAME);
-            look_up(p, hw, &d->cls);
             d->armed = (uint8_t)has(&now_armed, p);
             d->ours = has(&mine[0], p) || has(&mine[1], p);
             d->stuck = d->armed && has(&mine[0], p);
@@ -284,6 +290,11 @@ int wake_devices(wk_dev *out, int max)
         }
     }
     LeaveCriticalSection(&dl);
+    dev_id *id = ph_alloc((size_t)(n + 1) * sizeof *id);
+    for (int i = 0; id && i < n; i++) id[i].name = out[i].name;
+    if (id) look_up(id, n);
+    for (int i = 0; id && i < n; i++) out[i].cls = id[i].cls;
+    ph_free(id);
     return n;
 }
 
@@ -291,9 +302,8 @@ int wake_devices(wk_dev *out, int max)
    what it took. */
 void wake_pick(const wchar_t *name, int may)
 {
-    wchar_t hw[80];
-    uint8_t c;
-    look_up(name, hw, &c);
+    dev_id id = { .name = name };
+    look_up(&id, 1);
     ph_lock(&dl);
     int i = 0, plain = nowake() ? !may : may && has(&mine[0], name);
     while (i < npick && lstrcmpiW(pick[i].name, name)) i++;
@@ -301,7 +311,7 @@ void wake_pick(const wchar_t *name, int may)
         if (i < npick) { MoveMemory(&pick[i], &pick[i + 1], (size_t)(npick - 1 - i) * sizeof pick[0]); npick--; }
     } else if (i < WK_DEVS) {
         lstrcpynW(pick[i].name, name, RQ_NAME);
-        lstrcpyW(pick[i].hw, hw);
+        lstrcpyW(pick[i].hw, id.hw);
         pick[i].may = may != 0;
         if (i == npick) npick++;
     } else ui_toast(L"Too many devices chosen");

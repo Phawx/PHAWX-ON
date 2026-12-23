@@ -1000,8 +1000,10 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         if (cleaned) return TRUE;       /* logging off: everything is back already */
         /* A PC with the old kind of sleep may send each of these twice, by itself and because they were asked for */
         if (w == PBT_APMSUSPEND) {
-            if (asleep) return TRUE;
+            static uint64_t at;
+            if (asleep && ph_ms() - at < 3000) return TRUE;
             asleep = 1;
+            at = ph_ms();
             /* marked as asleep now: a message about the screens may come before the one about waking up */
             uv_check();
             testclk_abort(1);
