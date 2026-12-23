@@ -13,7 +13,7 @@ enum {
     S_TCTL_TEMP, S_MAX_GFXCLK, S_MIN_GFXCLK, S_POWER_SAVING, S_MAX_PERF,
     S_GFX_CLK,                             /* the iGPU at one clock; nothing is known that lets go of it */
     S_CO_ALL, S_CO_GFX,                    /* Curve Optimizer counts of all cores / the iGPU, smu_co() */
-    S_CO_PER,                              /* one core's, smu_co() with the core in bits 20 and up */
+    S_CO_PER,                              /* one core's, smu_co_one() */
     S_VRMGFX_CUR,                          /* Van Gogh: the iGPU's current limit, mA */
     S_MAX_FCLK,                            /* Raven, Picasso, Dali: the memory's and the fabric's highest clock, MHz */
     S_COUNT
@@ -31,6 +31,8 @@ uint32_t smu_version(void);
 int      smu_has(int s);
 int      smu_set(int s, uint32_t v);       /* 0 ok, 1 unsupported by firmware, -1 failed */
 #define smu_co(v) ((uint32_t)(v) & 0xFFFFFu)   /* 20-bit two's complement */
+/* one core's: 16 bits, the core in 20 to 23, its block of cores in 28 and up; the rest stays 0 */
+#define smu_co_one(ccd, core, v) ((uint32_t)(ccd) << 28 | (uint32_t)(core) << 20 | ((uint32_t)(v) & 0xFFFFu))
 int      smu_gfx_top(void);                /* the highest iGPU clock AMD rates this chip for, 0 = not known */
 int      smu_pm_ok(void);
 int      smu_tctl(int *celsius);     /* Tctl from the SMN thermal register, without the PM table */

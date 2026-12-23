@@ -69,7 +69,8 @@ static const smu_cmd cmds[] = {
     {S_GFX_CLK,        MB_PSMU, 0x89, G_MOB},
     {S_CO_ALL,         MB_MP1,  0x55, G_RN}, {S_CO_ALL, MB_MP1, 0x4C, G_VG | G_RMB | G_PHX | G_STX},
     {S_CO_ALL,         MB_PSMU, 0x07, G_DR},
-    {S_CO_PER,         MB_MP1,  0x54, G_RN}, {S_CO_PER, MB_MP1, 0x4B, G_VG | G_RMB | G_PHX},
+    {S_CO_PER,         MB_MP1,  0x54, G_RN}, {S_CO_PER, MB_MP1, 0x4B, G_VG | G_RMB | G_PHX | G_STX},
+    {S_CO_PER,         MB_PSMU, 0x06, G_DR},
     {S_CO_GFX,         MB_MP1,  0x64, G_RN}, {S_CO_GFX, MB_PSMU, 0xB7, G_VG | G_RMB | G_PHX},
     {S_VRMGFX_CUR,     MB_MP1,  0x1C, G_VG},
     {S_MAX_FCLK,       MB_MP1,  0x4A, G_RV},
@@ -217,7 +218,7 @@ static void pm_setup(void)
     if (send(MB_PSMU, (f & G_RV) ? 0x0C : 0x06, va) == 0) pm_ver = va[0];
     if (!pm_addr) return;
     for (int tries = 0; tries < 2; tries++) {
-        float lim;
+        float lim = 0;
         if (pm_xfer() == 0 && pm_read_raw(0, &lim) == 0 && lim >= 1.0f && lim <= 300.0f) { pm_ok = 1; return; }
         Sleep(10);
     }
@@ -272,6 +273,7 @@ int smu_gfx_top(void)
         { L"5980H", 2100 }, { L"5900H", 2100 }, { L"5800", 2000 }, { L"5825", 2000 }, { L"5850U", 2000 }, { L"5875U", 2000 }, { L"7730U", 2000 },
         { L"5600", 1800 }, { L"5625", 1800 }, { L"5650U", 1800 }, { L"5675U", 1800 }, { L"7530U", 1800 }, { L"7430U", 1800 },
         { L"6980H", 2400 }, { L"6900H", 2400 }, { L"6800", 2200 }, { L"6850", 2200 }, { L"7735", 2200 }, { L"7736", 2200 }, { L"Z2 Go", 2200 },
+        { L"Z2 Extreme", 2900 }, { L"Z2 A", 1800 }, { L"Z2", 2700 },        /* in this order: the last is in all of them */
         { L"6600", 1900 }, { L"6650", 1900 }, { L"7535", 1900 },
         { L"7940H", 2800 }, { L"8945H", 2800 }, { L"7840", 2700 }, { L"8840", 2700 }, { L"8845H", 2700 }, { L"Z1 Extreme", 2700 },
         { L"7640", 2600 }, { L"8640", 2600 }, { L"8645H", 2600 }, { L"8745H", 2600 },
@@ -280,7 +282,7 @@ int smu_gfx_top(void)
     };
     static const int16_t least[AF_COUNT] = {
         [AF_RENOIR] = 1400, [AF_LUCIENNE] = 1500, [AF_CEZANNE] = 1600, [AF_VANGOGH] = 1600, [AF_REMBRANDT] = 1800,
-        [AF_MENDOCINO] = 1900, [AF_PHOENIX] = 2500, [AF_HAWKPOINT] = 2500, [AF_KRACKAN] = 2800, [AF_STRIX] = 2800,
+        [AF_MENDOCINO] = 1900, [AF_PHOENIX] = 2500, [AF_HAWKPOINT] = 2500, [AF_KRACKAN] = 2800, [AF_STRIX] = 2900,
         [AF_STRIXHALO] = 2800
     };
     if (fam < 0 || !least[fam]) return 0;
