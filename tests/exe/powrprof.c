@@ -18,7 +18,14 @@ static struct {
           {0x9fe527be, 0x90, 0, 5},     {0xf15576e8, 0xd9, 1, 1},   {0xee12f906, 0xf5, 1, 2},
           {0xd639518a, 0x09, 200, 100}, {0xfc95af4d, 0x0e, 15, 50},
           {0xd3d55efd, 0x10, 2000, 1000}, {0xdbc9e238, 0x72, 100, 100}, {0x51dea550, 0xc8, 100, 100}, {0x7bc4a2f9, 0xa0, 120, 120},
-          {0x4faab71a, 0x19, 0, 1},     {0x06cadf0e, 0x5d, 30, 60}, {0x619b7505, 0x71, 99, 99}, {0x616cdaa5, 0x88, 100, 50}};
+          {0x4faab71a, 0x19, 0, 1},     {0x06cadf0e, 0x5d, 30, 60}, {0x619b7505, 0x71, 99, 99}, {0x616cdaa5, 0x88, 100, 50},
+          {0xd4e98f31, 0x09, 2, 2},   {0x68afb2d9, 0xb1, 0, 0}, {0x94ac6d29, 0x7e, 1, 1}};
+static int flag(const char *k)
+{
+    unsigned long long v = 0;
+    st_get(k, &v);
+    return v != 0;
+}
 static int bat(void)
 {
     unsigned long long v = 0;
@@ -87,12 +94,6 @@ X DWORD WINAPI PowerSetActiveScheme(HKEY r, const GUID *g)
     if (to != (int)b) { st_set("planB", to); hlog("PLAN %08lx", g->Data1); }
     return 0;
 }
-static int flag(const char *k)
-{
-    unsigned long long v = 0;
-    st_get(k, &v);
-    return v != 0;
-}
 /* like most handhelds only Balanced; "plans 1" = B too, and "plans 2" = another program's before it */
 X DWORD WINAPI PowerEnumerate(HKEY r, const GUID *s, const GUID *u, int what, ULONG i, UCHAR *b, DWORD *n)
 {
@@ -116,18 +117,23 @@ X BOOLEAN WINAPI GetPwrCapabilities(void *p)
     memset(p, 0, 76);
     {
         SYSTEM_POWER_CAPABILITIES *q = p;
-        q->spare2[2] = 1;
+        q->spare2[2] = !flag("s3"); /* Modern Standby; "s3 1": the old kind of sleep in its place */
+        q->SystemS3 = flag("s3");
+        q->SystemS4 = 1;
+        q->HiberFilePresent = !flag("nohiber");
         q->LidPresent = !flag("nolid");
         q->SystemBatteriesPresent = 1;
     }
     return TRUE;
 }
-/* four devices; "wake_<n> 1" = it may wake the PC, as the first two do at the start */
-static const wchar_t *const wk[] = {L"HID Keyboard Device", L"Realtek 2.5GbE", L"USB Root Hub", L"Mouse"};
+/* four devices; "wake_<n> 1" = it may wake the PC, as the first two do at the start; 2 = and its driver does not
+ * give that up. "plugged 1": a fifth one is there, a controller that may */
+static const wchar_t *const wk[] = {L"HID Keyboard Device", L"Realtek 2.5GbE", L"USB Root Hub", L"Mouse", L"Xbox Controller"};
+#define NWK (4 + flag("plugged"))
 static unsigned long long wk_on(int i)
 {
     char k[16];
-    unsigned long long v = i < 2;
+    unsigned long long v = i < 2 || i == 4;
     sprintf(k, "wake_%d", i);
     st_get(k, &v);
     return v;
@@ -136,7 +142,7 @@ X BOOLEAN WINAPI DevicePowerOpen(ULONG d) { return TRUE; }
 X BOOLEAN WINAPI DevicePowerClose(void) { return TRUE; }
 X BOOLEAN WINAPI DevicePowerEnumDevices(ULONG n, ULONG interp, ULONG q, PBYTE b, PULONG sz)
 {
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < NWK; i++) {
         if ((interp & 0x08000000) && !wk_on(i)) continue;
         if (n--) continue;
         lstrcpyW((wchar_t *)b, wk[i]);
@@ -147,10 +153,11 @@ X BOOLEAN WINAPI DevicePowerEnumDevices(ULONG n, ULONG interp, ULONG q, PBYTE b,
 }
 X DWORD WINAPI DevicePowerSetDeviceState(LPCWSTR name, ULONG f, void *d)
 {
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < NWK; i++)
         if (!lstrcmpW(name, wk[i])) {
             char k[16];
             sprintf(k, "wake_%d", i);
+            if (wk_on(i) == 2) { hlog("WAKE %s stays", k); return 0; }
             st_set(k, f == 1);
             hlog("WAKE %s = %d", k, f == 1);
             return 0;
@@ -184,7 +191,103 @@ X DWORD WINAPI PowerSettingRegisterNotification(const GUID *g, DWORD fl, HANDLE 
     return 0;
 }
 X DWORD WINAPI PowerSettingUnregisterNotification(void *h) { return 0; }
-X BOOLEAN WINAPI SetSuspendState(BOOLEAN a, BOOLEAN b, BOOLEAN c) { hlog("SLEEP %d", a); return TRUE; }
+/* with Modern Standby only hibernation can be asked for */
+X BOOLEAN WINAPI SetSuspendState(BOOLEAN a, BOOLEAN b, BOOLEAN c)
+{
+    int ok = a ? !flag("nohiber") : flag("s3");
+    hlog(ok ? "SLEEP %d" : "SLEEP %d refused", a);
+    if (!ok) SetLastError(ERROR_NOT_SUPPORTED);
+    return ok;
+}
+/* a battery of 50 Wh; "mwh" = what is left */
+X LONG WINAPI CallNtPowerInformation(int l, void *a, ULONG an, void *b, ULONG bn)
+{
+    SYSTEM_BATTERY_STATE *s = b;
+    unsigned long long v = 40000;
+    if (l != 5) return 0xC0000002;
+    memset(b, 0, bn);
+    st_get("mwh", &v);
+    s->BatteryPresent = 1;
+    s->AcOnLine = !bat();
+    s->MaxCapacity = 50000;
+    s->RemainingCapacity = v;
+    return 0;
+}
+/* who asks to stay awake: C:\\hw\\req.txt, a line each: D, P or S, the bits (1 screen, 2 system, 8 run), the name.
+ * "noreq 1": the kernel's list has another layout; "deaf 1": overrides do nothing */
+typedef struct { char kind; int bits; char name[200]; } rq;
+static int reqs(rq *r)
+{
+    FILE *f = fopen("C:\\hw\\req.txt", "r");
+    int n = 0;
+    while (f && n < 16 && fscanf(f, " %c %d %199[^\r\n]", &r[n].kind, &r[n].bits, r[n].name) == 3) n++;
+    if (f) fclose(f);
+    return n;
+}
+static DWORD over(const rq *r)
+{
+    char k[300];
+    const char *b = strrchr(r->name, '\\');
+    DWORD v = 0, n = 4;
+    sprintf(k, "SYSTEM\\CurrentControlSet\\Control\\Power\\PowerRequestOverride\\%s", r->kind == 'D' ? "Driver" : r->kind == 'P' ? "Process" : "Service");
+    RegGetValueA(HKEY_LOCAL_MACHINE, k, r->kind != 'D' && b ? b + 1 : r->name, 0x10, NULL, &v, &n);
+    return flag("deaf") ? 0 : v;
+}
+static LONG NTAPI my_ntpower(int l, void *a, ULONG an, void *b, ULONG bn)
+{
+    static rq r[16];
+    int n = reqs(r);
+    BYTE *o = b;
+    if (l == 16) {
+        DWORD s = 0;
+        for (int i = 0; i < n; i++) { DWORD m = r[i].bits & ~over(&r[i]); s |= (m & 2 ? 1 : 0) | (m & 1 ? 2 : 0); }
+        memcpy(b, &s, 4);
+        return 0;
+    }
+    if (l != 45) return 0xC0000003;
+    if (bn < 16384 || !n) { memset(b, 0, bn < 8 ? bn : 8); return bn < 16384 ? 0xC0000023 : 0; }
+    memset(b, 0, bn);
+    *(ULONGLONG *)o = n;
+    ULONGLONG at = 8 + n * 8;
+    for (int i = 0; i < n; i++) {
+        int w = lstrlenA(r[i].name) + 1;
+        ((ULONGLONG *)o)[1 + i] = flag("noreq") ? at + 4 : at;
+        DWORD *q = (DWORD *)(o + at);
+        q[0] = 0x3F;
+        for (int k = 0; k < 4; k++) q[1 + k] = r[i].bits >> k & 1;
+        ULONGLONG *d = (ULONGLONG *)(o + at + 32);
+        d[0] = 40 + w * 2;
+        *(DWORD *)&d[1] = r[i].kind == 'D' ? 0 : r[i].kind == 'P' ? 1 : 2;
+        d[2] = lstrcmpA(r[i].name, "?") ? 40 : 0;
+        ((DWORD *)&d[3])[1] = i + 1;
+        MultiByteToWideChar(CP_ACP, 0, r[i].kind == 'S' ? "\\Device\\HarddiskVolume3\\Windows\\System32\\svchost.exe" : r[i].name, -1, (wchar_t *)&d[5], 200);
+        if (r[i].kind == 'S') d[0] = 40 + 120;
+        at += (32 + 40 + (r[i].kind == 'S' ? 120 : w * 2) + 15) & ~7ull;
+    }
+    return 0;
+}
+/* the name of a service by its tag, the line in req.txt */
+static ULONG WINAPI my_tag(void *x, int l, void *p)
+{
+    static rq r[16];
+    struct { ULONG pid, tag, type; wchar_t *name; } *t = p;
+    int n = reqs(r);
+    if (l != 1 || !t->tag || (int)t->tag > n) return 87;
+    t->name = LocalAlloc(0, 400);
+    MultiByteToWideChar(CP_ACP, 0, r[t->tag - 1].name, -1, t->name, 200);
+    return 0;
+}
+/* Windows sends word of sleep only to a window that asked: ctl looks at this */
+static void *WINAPI my_rsrn(HANDLE h, DWORD f) { st_set("notify", f == 0); hlog("NOTIFY on"); return (void *)1; }
+static BOOL WINAPI my_ursrn(void *h) { st_set("notify", 0); hlog("NOTIFY off"); return TRUE; }
+/* the last key or touch: "touched" is the tick count of it */
+static BOOL WINAPI my_glii(LASTINPUTINFO *l)
+{
+    unsigned long long v = 1;
+    st_get("touched", &v);
+    l->dwTime = (DWORD)v;
+    return TRUE;
+}
 /* power mode ("overlay"), one per power source as Microsoft's page describes; 0 balanced 1 best efficiency 2 best
  * performance */
 X DWORD WINAPI PowerSetActiveOverlayScheme(GUID g)
@@ -397,7 +500,9 @@ static BOOL WINAPI my_exit(UINT f, DWORD why)
 static BOOLEAN WINAPI my_owns(void) { unsigned long long v = 0; st_get("fullscreen", &v); return v == 1; }
 static FARPROC WINAPI my_gpa(HMODULE m, const char *n)
 {
-    return (ULONG_PTR)n > 0xFFFF && !strcmp(n, "D3DKMTCheckExclusiveOwnership") ? (FARPROC)my_owns : GetProcAddress(m, n);
+    if ((ULONG_PTR)n <= 0xFFFF) return GetProcAddress(m, n);
+    return !strcmp(n, "D3DKMTCheckExclusiveOwnership") ? (FARPROC)my_owns : !strcmp(n, "NtPowerInformation") ? (FARPROC)my_ntpower
+         : !strcmp(n, "I_QueryTagInformation") ? (FARPROC)my_tag : GetProcAddress(m, n);
 }
 static HRESULT WINAPI my_quns(int *q)
 {
@@ -437,6 +542,9 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID p)
                                 : !strcmp((char *)n->Name, "QueryDisplayConfig") ? (void *)my_qdc
                                 : !strcmp((char *)n->Name, "SHQueryUserNotificationState") ? (void *)my_quns
                                 : !strcmp((char *)n->Name, "MessageBeep") ? (void *)my_beep
+                                : !strcmp((char *)n->Name, "RegisterSuspendResumeNotification") ? (void *)my_rsrn
+                                : !strcmp((char *)n->Name, "UnregisterSuspendResumeNotification") ? (void *)my_ursrn
+                                : !strcmp((char *)n->Name, "GetLastInputInfo") ? (void *)my_glii
                                 : !strcmp((char *)n->Name, "GetProcAddress") ? (void *)my_gpa
                                                                                          : NULL;
                     if (rep) {

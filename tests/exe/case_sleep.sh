@@ -8,7 +8,7 @@ wine reg add "HKCU\\Software\\HWiNFO64" /f >/dev/null 2>&1; start; is "hibernate
 is "network asleep" "$(get_hw pw_ac_${PLAN}_f15576e8d9 1)" 0; is "timers" "$(get_hw pw_ac_${PLAN}_bd3b718a6d 1)" 0; is "PCI Express" "$(get_hw pw_ac_${PLAN}_ee12f906f5 1)" 2
 is "keyboard" "$(get_hw wake_0 1)" 0; is "network card" "$(get_hw wake_1 1)" 0; is "one that never could" "$(get_hw wake_2 none)" none
 intel && is "TDP for HWiNFO" "$(reg_get 'HKCU\Software\HWiNFO64\Sensors\Custom\Phawx ON\Power0' Value)" 9.0
-ctl toggle; sleep 1; for i in 1 2 3; do ctl nav 7; done; sleep 0.5; shot system; ctl toggle
+ctl toggle; sleep 1; for i in 1 2 3 4; do ctl nav 7; done; sleep 0.5; shot sleep; ctl toggle
 quit; is "hibernate after exit" "$(hib ac 0)" 0; is "on battery" "$(hib dc 10800)" 10800; is "keyboard" "$(get_hw wake_0 1)" 1; is "network card" "$(get_hw wake_1 1)" 1
 is "nothing left for HWiNFO" "$(reg_get 'HKCU\Software\HWiNFO64\Sensors\Custom\Phawx ON\Power0' Value)" ""; is "journal keys left" "$(journal)" 0
 echo "ended, and the next start without them"

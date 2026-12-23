@@ -170,6 +170,13 @@ $(SMUTEST): tests/smu_test.c src/cpu/smu.c src/cpu/smu.h src/phawx.h tests/nativ
 	@mkdir -p build/test
 	$(HOSTCC) -O1 -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Itests/native -Isrc -o $@ $<
 
+# what Windows' log says of the last sleeps, and who keeps the PC awake (tests/sleep_test.c)
+SLEEPTEST = build/test/sleep_test
+$(SLEEPTEST): tests/sleep_test.c src/sys/sleepfacts.c src/sys/requests.c src/sys/sleep.h src/phawx.h tests/native/windows.h
+	@mkdir -p build/test
+	$(HOSTCC) -O1 -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-unused-function \
+		-Itests/native -Isrc -Isrc/sys -o $@ $<
+
 HIDTEST = build/test/hidpad_test
 $(HIDTEST): tests/hidpad_test.c src/hidpad.h
 	@mkdir -p build/test
@@ -187,11 +194,12 @@ $(WINTEST): tests/win_test.c src/util.c src/shell.c src/phawx.h
 wintest: $(WINTEST)
 	$(if $(filter Windows_NT,$(OS)),,WINEPREFIX=$(WINTEST_PREFIX) WINEDLLOVERRIDES='mscoree,mshtml=' WINEDEBUG=-all wine )$(WINTEST)
 
-test: $(TEST) $(SETTEST) $(HWTEST) $(SMUTEST) $(HIDTEST) wintest uitest
+test: $(TEST) $(SETTEST) $(HWTEST) $(SMUTEST) $(SLEEPTEST) $(HIDTEST) wintest uitest
 	$(TEST)
 	$(SETTEST)
 	$(HWTEST)
 	$(SMUTEST)
+	$(SLEEPTEST)
 	$(HIDTEST)
 
 # the built exe under wine on made-up hardware (tests/exe/README.md)

@@ -59,6 +59,9 @@ int drv_ok(void) { return drv; }
 int drv_came_back(void) { return 0; }
 static int logged;
 void plugins_page_opened(void) {}
+static int slept_page;
+void sleep_page(int o) { slept_page = o; }
+int sleep_help(const ph_ctl *c, wchar_t *b, int n) { (void)c; (void)b; (void)n; return 0; }
 void wp_commit(void) {}
 void wp_sources(ph_ctl *c) { if (c->set) c->set(c, c->val); }
 void cfg_mark_dirty(void) {}

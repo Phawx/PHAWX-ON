@@ -100,13 +100,6 @@ static const char help[] =
     H("power.minstate", "Lower saves power: clocks can drop further when idle")
     H("power.maxstate", "Lower saves power; everything gets slower")
     H("power.calm", "On saves power; short bursts of work take longer")
-    H("power.hibernate", "Sooner saves battery; waking up then takes longer")
-    H("power.budget", "Lower saves battery; waking up then takes longer")
-    H("power.unattend", "Shorter saves battery when something wakes it")
-    H("power.sleepnet", "Off saves battery; nothing downloads while it sleeps")
-    H("power.waketimer", "Off saves battery: no update or task wakes it")
-    H("power.nowake", "On saves battery; a mouse or keyboard cannot wake it")
-    H("power.resleep", "On saves battery if it wakes up in a bag")
     H("power.aspm", "Maximum saves power; the SSD answers a little later")
     H("power.devidle", "Save power lets devices that are not in use sleep")
     H("power.nvme*", "Shorter waits and longer wake times save power")
@@ -115,6 +108,26 @@ static const char help[] =
     H("sys.gamecapture", "Off saves power: nothing is recorded in the background")
     H("sys.utc", "On, Linux or SteamOS on this PC shows the right time")
     H("dev.fan*", "Slower is quieter and saves a little; the chip gets hotter")
+    /* Sleep */
+    H("sleep.fix", "Saves the most battery asleep; waking up takes longer")
+    H("sleep.hiberfile", "Hibernated, it uses next to nothing, even in a bag")
+    H("sleep.actions", "On, Windows may calm devices that drain the battery")
+    H("sleep.junk", "So that Windows listens again to what needs it awake")
+    H("sleep.report", "Opens in your browser: look for the longest bars")
+    H("power.hibernate", "Sooner saves battery; waking up then takes longer")
+    H("power.budget", "Lower saves battery; waking up then takes longer")
+    H("power.unattend", "Shorter saves battery when something wakes it")
+    H("power.sleepnet", "Off saves battery; nothing downloads while it sleeps")
+    H("sleep.netforce", "Saves battery where Windows ignores the row above")
+    H("power.waketimer", "Off saves battery: no update or task wakes it")
+    H("sleep.wifi", "Saves battery; the PC cannot be woken over Wi-Fi")
+    H("power.nowake", "On saves battery. Rows below: allow one of them")
+    H("power.resleep", "Saves the battery if it wakes up in a bag")
+    H("sleep.usb3", "Maximum saves power, awake too; some docks drop out")
+    H("sleep.aggr", "On may save battery. Windows does not say how")
+    H("sleep.hybrid", "Off saves power: nothing is written at each sleep")
+    H("sleep.more", "Left and Right: the next group. Its rows come below")
+    H("sys.nomodernstandby", "Mostly no gain on a handheld: few have the old sleep")
     /* Settings */
     H("app.combo", "Guide may open Game Bar too: see System, Windows")
     H("app.swipe", "If Windows opens too: Settings, Bluetooth & devices, Touch")
@@ -135,6 +148,7 @@ static int fits(const char *pat, const char *key)
 int ph_help(const ph_ctl *c, wchar_t *b, int n)
 {
     if (n > 0) b[0] = 0;
+    if (c->page == PG_SLEEP && sleep_help(c, b, n)) return 1;
     for (const char *p = help; c->key && *p; p += lstrlenA(p) + 1) {
         const char *t = p + lstrlenA(p) + 1;
         if (fits(p, c->key)) return MultiByteToWideChar(CP_UTF8, 0, t, -1, b, n);

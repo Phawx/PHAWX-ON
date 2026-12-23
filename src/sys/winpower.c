@@ -1,4 +1,5 @@
 #include "phawx.h"
+#include "sleep.h"
 #include <powrprof.h>
 
 #define DG(n, a, b, c, d0, d1, d2, d3, d4, d5, d6, d7) \
@@ -64,6 +65,10 @@ DG(G_NVMELAT,        0xfc95af4d, 0x40e7, 0x4b6d, 0x83, 0x5a, 0x56, 0xd1, 0x31, 0
 DG(G_NVMEIDLE2,      0xd3d55efd, 0xc1ff, 0x424e, 0x9d, 0xc3, 0x44, 0x1b, 0xe7, 0x83, 0x30, 0x10);
 DG(G_NVMELAT2,       0xdbc9e238, 0x6de9, 0x49e3, 0x92, 0xcd, 0x8c, 0x2b, 0x49, 0x46, 0xb4, 0x72);
 DG(G_DISKMAX,        0x51dea550, 0xbb38, 0x4bc4, 0x99, 0x1b, 0xea, 0xcf, 0x37, 0xbe, 0x5e, 0xc8);
+DG(G_QUIETNET,       0x68afb2d9, 0xee95, 0x47a8, 0x8f, 0x50, 0x41, 0x15, 0x08, 0x80, 0x73, 0xb1);
+DG(G_HYBRID,         0x94ac6d29, 0x73ce, 0x41a6, 0x80, 0x9f, 0x63, 0x63, 0xba, 0x21, 0xb4, 0x7e);
+DG(G_SUB_USB,        0x2a737441, 0x1930, 0x4402, 0x8d, 0x77, 0xb2, 0xbe, 0xbb, 0xa3, 0x08, 0xa3);
+DG(G_USB3,           0xd4e98f31, 0x5ffe, 0x4ce1, 0xbe, 0x31, 0x1b, 0x38, 0xb3, 0x84, 0xc0, 0x09);
 /* which plan is active */
 DG(G_PLAN,           0x31f9f286, 0x5084, 0x42fe, 0xb7, 0x20, 0x2b, 0x02, 0x64, 0x99, 0x37, 0x63);
 
@@ -456,10 +461,12 @@ static wpm M_ASPM = { &G_ASPM, NULL, &G_SUB_PCIE };
 static wpm M_NVMEIDLE = { &G_NVMEIDLE, NULL, &G_SUB_DISK }, M_NVMELAT = { &G_NVMELAT, NULL, &G_SUB_DISK };
 static wpm M_NVMEIDLE2 = { &G_NVMEIDLE2, NULL, &G_SUB_DISK }, M_NVMELAT2 = { &G_NVMELAT2, NULL, &G_SUB_DISK };
 static wpm M_DISKMAX = { &G_DISKMAX, NULL, &G_SUB_DISK };
+static wpm M_QUIET = { &G_QUIETNET, NULL, &GUID_SUB_NONE_ }, M_HYBRID = { &G_HYBRID, NULL, &G_SUB_SLEEP }, M_USB3 = { &G_USB3, NULL, &G_SUB_USB };
 static wpm M_UNATT = { &G_UNATTEND, NULL, &G_SUB_SLEEP }, M_DEVIDLE = { &G_DEVIDLE, NULL, &GUID_SUB_NONE_ };
 
-enum { A_HYB = 1, A_EPP = 2, A_OV = 4, A_FLAT = 8, A_OLD = 16, A_TWO = 32 };
+enum { A_HYB = 1, A_EPP = 2, A_OV = 4, A_FLAT = 8, A_OLD = 16, A_TWO = 32, A_AOAC = 64, A_S3 = 128 };
 /* A_FLAT: only on CPUs with one kind of core. A_OLD: not from Windows 11 24H2 on, which goes by its own rule there.
+   A_AOAC, A_S3: only with Modern Standby, only without it.
    A_TWO: a sleeping PC is unplugged without Phawx ON, so the values for the charger and the battery are both in the plan. */
 
 static void reapply_shared(const ph_ctl *c);
@@ -727,6 +734,16 @@ static void fmt_after(const ph_ctl *c, int32_t v, wchar_t *b, int n)
     else ph_swprintf(b, n, L"%d h", m / 60);
 }
 
+/* On Modern Standby 0 is not "never": Windows then hibernates when it thinks fit */
+static void fmt_hiber(const ph_ctl *c, int32_t v, wchar_t *b, int n)
+{
+    if (v <= 0 && ph_sleep_caps() & PC_MODERN) lstrcpynW(b, L"Windows decides", n);
+    else fmt_after(c, v, b, n);
+}
+static int sub_hiber(const ph_ctl *c, wchar_t *b, int n) { lstrcpynW(b, L"Windows' own timer: it works in a bag", n); return TONE_DIM; }
+static int sub_usb3(const ph_ctl *c, wchar_t *b, int n) { lstrcpynW(b, L"Some docks drop out", n); return TONE_DIM; }
+static int sub_quiet(const ph_ctl *c, wchar_t *b, int n) { lstrcpynW(b, L"Windows does not say what it changes", n); return TONE_DIM; }
+
 /* ---------- a calmer CPU ----------
    What makes Windows slow to raise the clocks and quick to lower them: settings that Microsoft
    documents for its processor power management. One that has a row of its own here follows that. */
@@ -774,6 +791,7 @@ static int calm_sub(const ph_ctl *c, wchar_t *b, int n)
 static const wchar_t *const devidle_ch[] = { L"Stay ready", L"Save power", NULL };
 static const wchar_t *const net_ch[] = { L"Off", L"On", L"Windows decides", NULL };
 static const wchar_t *const timer_ch[] = { L"Off", L"On", L"Important only", NULL };
+static const wchar_t *const usb3_ch[] = { L"Off", L"A little", L"Moderate", L"Maximum", NULL };
 static const wchar_t *const aspm_ch[] = { L"Off", L"Moderate", L"Maximum", NULL };
 static const wchar_t *const boost_ch[] = {
     L"Off", L"On", L"Aggressive", L"Efficient", L"Efficient, faster",
@@ -854,12 +872,15 @@ static ph_ctl ctls[] = {
     { .key = "power.calm", .label = L"Calm CPU", .type = CT_TOGGLE, .page = PG_SYSTEM, .order = 12, .flags = OPT, .fmt = fmt_onoff,
       .get = calm_get, .set = calm_set, .sub = calm_sub, .release = wp_release },
 
-    HD(L"Sleep", PG_SYSTEM, 13, 0, 0),
-    SL("power.hibernate", L"Hibernate after sleeping", PG_SYSTEM, 14, SLEEP, 0, 43200, 900, 0, NULL, fmt_after, M_HIBER, A_TWO),
-    SL("power.budget", L"Hibernate after battery loss", PG_SYSTEM, 15, SLEEP, 0, 50, 1, 5, L"%", fmt_pct, M_BUDGET, A_OLD | A_TWO),
-    SL("power.unattend", L"Sleep again if it woke by itself", PG_SYSTEM, 15, SLEEP, 60, 1800, 60, 120, NULL, fmt_after, M_UNATT, A_TWO),
-    CH("power.sleepnet", L"Network while asleep", PG_SYSTEM, 16, SLEEP, net_ch, 1, M_SBNET, A_TWO),
-    CH("power.waketimer", L"Timers that wake the PC", PG_SYSTEM, 17, SLEEP, timer_ch, 1, M_WAKET, A_TWO),
+    /* on the Sleep page, with the rows of sleep.c and wake.c */
+    SL("power.hibernate", L"Hibernate after sleeping", PG_SLEEP, SO_WHILE + 1, SLEEP, 0, 43200, 900, 0, NULL, fmt_hiber, M_HIBER, A_TWO),
+    SL("power.budget", L"Hibernate after battery loss", PG_SLEEP, SO_WHILE + 2, SLEEP, 0, 50, 1, 5, L"%", fmt_pct, M_BUDGET, A_OLD | A_TWO),
+    CH("power.sleepnet", L"Network while asleep", PG_SLEEP, SO_WHILE + 3, SLEEP, net_ch, 1, M_SBNET, A_TWO | A_AOAC),
+    CH("sleep.usb3", L"USB 3 power saving", PG_SLEEP, SO_WHILE + 5, SLEEP, usb3_ch, 2, M_USB3, A_TWO),
+    TG("sleep.aggr", L"Save harder without a network", PG_SLEEP, SO_WHILE + 6, SLEEP | CF_ADVANCED, 0, M_QUIET, A_TWO | A_AOAC),
+    CH("power.waketimer", L"Timers that wake the PC", PG_SLEEP, SO_WAKE + 2, SLEEP, timer_ch, 1, M_WAKET, A_TWO),
+    SL("power.unattend", L"Sleep again if it woke by itself", PG_SLEEP, SO_OTHER + 1, SLEEP, 60, 1800, 60, 120, NULL, fmt_after, M_UNATT, A_TWO),
+    TG("sleep.hybrid", L"Also save to disk when sleeping", PG_SLEEP, SO_OTHER + 2, SLEEP, 1, M_HYBRID, A_TWO | A_S3),
 
     HD(L"Devices", PG_SYSTEM, 18, 0, 0),
     CH("power.aspm", L"PCIe power saving", PG_SYSTEM, 19, OPT, aspm_ch, 1, M_ASPM, 0),
@@ -890,6 +911,45 @@ static int own_row(const GUID *g, const ph_ctl *but)
         const GUID *const *h = k->ctx;
         if (k != but && h && k->active && !(k->flags & CF_HIDDEN) && (h[0] == g || h[1] == g)) return 1;
     }
+    return 0;
+}
+
+/* ---------- less drain while asleep ----------
+   What one switch on the Sleep page sets, in this plan, as if it were set by rows; a row that the user has
+   set himself comes first, for either power source. Values that are lower already stay. */
+
+static const struct { const wpm *m; uint8_t dc_only, low, need; DWORD v; } stby[] = {
+    { &M_HIBER, 1, 1, PC_HIBER, 3600 },         /* an hour asleep costs 2 % at most; then nothing */
+    { &M_SBNET, 0, 0, PC_MODERN, 0 },           /* programs of the user's do not run in it anyway */
+    { &M_QUIET, 0, 0, PC_MODERN, 1 },
+    { &M_WAKET, 0, 0, 0, 0 },
+    { &M_UNATT, 0, 1, 0, 60 },
+    { &M_USB3, 1, 0, 0, 3 },                    /* on the charger a dock may hang on it */
+    { &M_HYBRID, 1, 0, PC_S3, 0 },
+};
+static ph_ctl *stby_row;
+
+int wp_standby(ph_ctl *owner, int on)
+{
+    GUID act;
+    int caps = ph_sleep_caps();
+    stby_row = on ? owner : NULL;
+    LK();
+    int has = active_scheme(&act) == 0;
+    for (int i = 0; on && has && i < PH_ARRAY(stby); i++) {
+        const wpm *m = stby[i].m;
+        DWORD ac, dc;
+        int used = 0;
+        for (int k = 0; k < PH_ARRAY(ctls); k++) used |= ctls[k].ctx == m && (ctls[k].active || ctls[k].dc);
+        if (used || (stby[i].need && !(caps >= 0 && caps & stby[i].need)) || read_pair(&act, m->sub, m->g0, &ac, &dc)) continue;
+        if (!stby[i].dc_only && !(stby[i].low && ac && ac < stby[i].v)) ac = stby[i].v;
+        if (!(stby[i].low && dc && dc < stby[i].v)) dc = stby[i].v;
+        write_ex(m->sub, m->g0, ac, dc, owner);
+    }
+    for (int i = 0; !on && i < ntt; i++) if (tt[i].owner == owner) restore_touch(&tt[i], has ? &act : NULL);
+    journal_sync();
+    if (pending) arm_commit();
+    UL();
     return 0;
 }
 
@@ -1001,6 +1061,7 @@ static void reapply_shared(const ph_ctl *c)
         if (n + 2 <= PH_ARRAY(hit)) { hit[n++] = g[0]; hit[n++] = g[1]; }
     }
     if (calm_row()->active && calm_row()->val) calm_set(calm_row(), 1);
+    if (stby_row && stby_row->active) wp_standby(stby_row, 1);
 }
 
 /* ---------- Windows frequency cap clock domain ---------- */
@@ -1230,7 +1291,7 @@ static int wp_init(void)
     journal_recover();
     if (active_scheme(&sch)) return -1;
     int maxmhz = cpu_max_mhz();
-    int hyb = g_plat.hybrid;
+    int hyb = g_plat.hybrid, caps = ph_sleep_caps();
     plans_list();
 
     if (hyb) {
@@ -1258,7 +1319,11 @@ static int wp_init(void)
         if (c->set == plan_set) { pl_ctl = c; c->max = nplans - 1; }
         if (c->ctx == &M_FREQ0 || c->ctx == &M_FREQ1) c->max = maxmhz;
         /* a PC goes to sleep the same way whatever ran before */
-        c->all_games = c->ctx == &M_HIBER || c->ctx == &M_BUDGET || c->ctx == &M_UNATT || c->ctx == &M_SBNET || c->ctx == &M_WAKET;
+        c->all_games = c->two_src;
+        if (caps >= 0 && ((c->arg & A_AOAC && !(caps & PC_MODERN)) || (c->arg & A_S3 && !(caps & PC_S3)))) hide = 1;
+        if (c->ctx == &M_HIBER) c->sub = sub_hiber;
+        if (c->ctx == &M_USB3) c->sub = sub_usb3;
+        if (c->ctx == &M_QUIET) c->sub = sub_quiet;
         if (!hide && c->type != CT_HEADER) {
             int32_t v;
             if (c->get(c, &v)) hide = 1;

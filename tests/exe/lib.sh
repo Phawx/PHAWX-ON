@@ -25,7 +25,7 @@ freqcap() { get_hw pw_ac_${PLAN}_75b0ae3f00 0; }      # MHz, 0 = none
 CORES=$(lscpu -p=CORE,SOCKET | grep -v '#' | sort -u | wc -l)     # of the machine this runs on: 4, or 2 on some runners
 coresmax() { get_hw pw_ac_${PLAN}_ea06203128 100; }   # %
 coresmin() { get_hw pw_ac_${PLAN}_0cc5b64783 10; }
-logged() { grep -c "$1" "$HW/log.txt" 2>/dev/null; }
+logged() { tr -d '\r' <"$HW/log.txt" 2>/dev/null | grep -c "$1"; }
 # phawx.ini as plain text: it is UTF-16 once the app has run
 initext() { if [ "$(head -c2 "$INI" | od -An -tx1 | tr -d ' ')" = fffe ]; then iconv -f UTF-16 -t UTF-8 "$INI"; else cat "$INI"; fi; }
 cfg() { initext | awk -v s="[$1]" -v k="$2" -F= '{sub(/\r$/,"")} $0==s{f=1;next} /^\[/{f=0} f&&$1==k{print $2}'; }
@@ -48,3 +48,21 @@ reg_set() { wine reg add "$1" /v "$2" /t REG_DWORD /d "$3" /f >/dev/null 2>&1; }
 journal() { { wine reg query 'HKLM\Software\PhawxON'; wine reg query 'HKLM\Software\PhawxON.Boot'; } 2>/dev/null | grep -c HKEY; }   # journal keys left
 reset_page() { for i in $(seq ${1:-14}); do ctl hold 700; sleep 0.1; ctl nav 1; done; }   # hold-to-reset on every row of the page shown
 gone() { for i in $(seq 60); do [ -z "$(apppid)" ] && return 0; sleep 0.25; done; return 1; }   # wait until it has ended
+# the sleep page: nap <hours ago it ended> <minutes> <mWh before> <mWh after> <plugged in> <reason> <deepest state, %> <network off>: the
+# events of one sleep into Windows' log; the newest first, so call it in that order
+nap() {
+    local end=$(($(date +%s) - $1 * 3600)) us=$(($2 * 60000000)) k="<Provider Name='Microsoft-Windows-Kernel-Power' Guid='{331c3b3a}'/>"
+    local at="<TimeCreated SystemTime='$(date -u -d @$end +%FT%T).1234567Z'/>" from="<TimeCreated SystemTime='$(date -u -d @$((end - $2 * 60)) +%FT%T).1234567Z'/>"
+    { echo "<Event><System>$k<EventID>507</EventID><Version>12</Version>$at</System><EventData><Data Name='EnergyDrain'>1</Data><Data Name='DripsResidencyInUs'>$((us / 100 * $7))</Data><Data Name='DurationInUs'>$us</Data><Data Name='Reason'>$6</Data><Data Name='PowerStateAc'>$5</Data><Data Name='HwDripsResidencyInUs'>0</Data><Data Name='DisconnectedStandby'>$8</Data><Data Name='BatteryRemainingCapacityOnExit'>$4</Data><Data Name='BatteryFullChargeCapacityOnExit'>50000</Data></EventData></Event>"
+      echo "<Event><System>$k<EventID>506</EventID><Version>3</Version>$from</System><EventData><Data Name='Reason'>12</Data><Data Name='BatteryRemainingCapacityOnEnter'>$3</Data><Data Name='BatteryFullChargeCapacityOnEnter'>50000</Data></EventData></Event>"; } >>"$HW/events.xml"
+}
+dev() { local k="HKLM\\SYSTEM\\CurrentControlSet\\Enum\\$2"; wine reg add "$k" /v ClassGUID /d "$1" /f >/dev/null 2>&1; wine reg add "$k" /v DeviceDesc /d "$3" /f >/dev/null 2>&1
+    wine reg add "$k" /v HardwareID /t REG_MULTI_SZ /d "${4-${2%\\*}}" /f >/dev/null 2>&1; [ -z "$5" ] || wine reg add "$k" /v Driver /d "$5" /f >/dev/null 2>&1; }   # dev <class> <id> <description> [hardware id] [driver key]
+handheld() {   # the devices of one, as Windows lists them
+    dev '{4d36e96b-e325-11ce-bfc1-08002be10318}' 'HID\VID_0B05\1' 'HID Keyboard Device'; dev '{4d36e96f-e325-11ce-bfc1-08002be10318}' 'HID\VID_046D\1' 'Mouse'
+    dev '{36fc9e60-c465-11cf-8056-444553540000}' 'USB\ROOT_HUB30\1' 'USB Root Hub'; dev '{4d36e96c-e325-11ce-bfc1-08002be10318}' 'HDAUDIO\FUNC_01\1' 'Realtek High Definition Audio'
+    dev '{4d36e96c-e325-11ce-bfc1-08002be10318}' 'HDAUDIO\FUNC_02\1' 'AMD High Definition Audio Device'; dev '{4d36e972-e325-11ce-bfc1-08002be10318}' 'PCI\VEN_10EC\1' 'Realtek 2.5GbE' 'PCI\VEN_10EC' '{4d36e972-e325-11ce-bfc1-08002be10318}\0001'
+    dev '{4d36e972-e325-11ce-bfc1-08002be10318}' 'PCI\VEN_14C3\1' 'AMD RZ616 Wi-Fi 6E 160MHz' 'PCI\VEN_14C3' '{4d36e972-e325-11ce-bfc1-08002be10318}\0002'
+    dev '{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}' 'USB\VID_0E8D\1' 'MediaTek Bluetooth Adapter'
+}
+OVR='HKLM\SYSTEM\CurrentControlSet\Control\Power\PowerRequestOverride'
