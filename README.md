@@ -268,7 +268,7 @@ static int set_clk(ph_ctl *c, int32_t mhz)  { /* write hardware */ wrote = 1; re
 static void rel_clk(ph_ctl *c)              { if (wrote) set_clk(c, orig_mhz); }     /* back at Default */
 
 static ph_ctl ctls[] = {
-    { .key = "mygpu.maxclk", .label = L"Max GPU clock", .type = CT_SLIDER, .page = PG_GPU,
+    { .key = "mygpu.maxclk", .label = L"GPU max clock", .type = CT_SLIDER, .page = PG_GPU,
       .flags = CF_OPTIONAL | CF_REAPPLY | CF_PROFILE | CF_AUTOTDP,
       .min = 300, .max = 2000, .step = 50, .unit = L"MHz",
       .get = get_clk, .set = set_clk, .release = rel_clk, .fmt = fmt_mhz, .order = 10 },

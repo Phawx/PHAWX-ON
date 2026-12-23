@@ -5,16 +5,16 @@
 #include <string.h>
 
 #define UI_W    380
-#define HDR_H   86
-#define TAB_H   40
-#define FOOT_H  28
+#define HDR_H   78
+#define TAB_H   36
+#define FOOT_H  44      /* what the selected row does, and what the buttons do */
 #define PAD     16
 #define MAXROWS 512
 
 #define IND     20      /* label indent: the pin column */
 #define PIN_HIT 22      /* taps left of PAD + this hit the pin */
 
-enum { TM_ANIM = 1, TM_LIVE, TM_COMMIT, TM_TOAST, TM_HOLD, TM_EASE, TM_TRIAL };
+enum { TM_ANIM = 1, TM_LIVE, TM_COMMIT, TM_TOAST, TM_HOLD, TM_EASE, TM_TRIAL, TM_MISSED };
 enum { WM_UI_SHOW = WM_APP + 40, WM_UI_TOAST, WM_UI_NAV, WM_UI_REFRESH, WM_UI_HOLD };
 enum { DR_NONE, DR_TAP, DR_SCROLL, DR_SLIDER, DR_CANCEL, DR_CURVE,     /* DR_CANCEL: slid off its tap */
        DR_KNOB };                       /* on a slider's track or a curve point, not yet clear what it becomes */
@@ -22,11 +22,13 @@ enum { DR_NONE, DR_TAP, DR_SCROLL, DR_SLIDER, DR_CANCEL, DR_CURVE,     /* DR_CAN
 #define C_BG     RGB(24, 24, 28)
 #define C_HDR    RGB(33, 33, 39)
 #define C_ROW    RGB(44, 44, 52)
-#define C_SEL    RGB(54, 56, 67)
+#define C_SEL    RGB(38, 40, 48)       /* the selected row: it is the green frame that shows it */
+#define C_BTN    RGB(54, 56, 67)
 #define C_TEXT   RGB(236, 236, 242)
 #define C_DIM    RGB(148, 148, 160)
-#define C_FAINT  RGB(96, 96, 108)
+#define C_FAINT  RGB(106, 106, 118)
 #define C_ACC    RGB(64, 214, 128)
+#define C_ACC2   RGB(38, 122, 76)       /* on, but only because it is the default */
 #define C_TRACK  RGB(74, 74, 86)
 #define C_TRY    RGB(240, 188, 72)      /* a value AutoTDP is trying right now */
 #define C_DANGER RGB(240, 98, 86)
@@ -67,6 +69,9 @@ static int hold_src, hold_ms;
 static uint64_t hold_t0;
 static ph_ctl *hold_ctl;
 
+static int unseen(void);
+static void missed_note(void);
+static void confirm_close(int yes);
 static ph_ctl *pend, *conf;
 static int32_t pend_v, conf_v;
 enum { CK_CHANGE, CK_HIGH, CK_MODE };   /* a risky change; above the row's ask point; keep the new screen mode? */
@@ -259,7 +264,8 @@ static int idle_speed(const ph_ctl *c)
 static int row_visible(const ph_ctl *c)
 {
     if (c->flags & CF_HIDDEN) return 0;
-    if ((c->flags & CF_ADVANCED) && !ph_advanced()) return 0;
+    /* an advanced row that was set works on: it stays in view until it is back at Default */
+    if ((c->flags & CF_ADVANCED) && !ph_advanced() && (!c->key || !(c->active || c->dc))) return 0;
     return !idle_speed(c);
 }
 
@@ -287,11 +293,12 @@ static int has_default(const ph_ctl *c) { return (c->key && !ph_ctl_acts(c)) || 
 
 static int holdable(const ph_ctl *c)
 {
+    if (c == &guide_row) return 1;
     return c && has_default(c) && selectable(c) && (c->type != CT_ACTION || c->release) && !locked(c);
 }
 
 /* ... and it is away from Default */
-static int resettable(const ph_ctl *c) { return holdable(c) && (bat_view(c) ? c->dc : vact(c)); }
+static int resettable(const ph_ctl *c) { return holdable(c) && (c == &guide_row || bat_view(c) ? c->dc : vact(c)); }
 
 static int is_section(const ph_ctl *c) { return c->type == CT_HEADER && (c->flags & CF_SECTION); }
 static int is_table(const ph_ctl *c) { return c->type == CT_INFO && (c->flags & CF_TABLE); }
@@ -430,10 +437,17 @@ static void ensure_visible(int i)
 {
     if (i < 0 || i >= nrows) return;
     int t = row_y[i], b = row_y[i] + row_h[i], vh = view_h();
-    if (i > 0 && rows[i - 1]->type == CT_HEADER) t = row_y[i - 1];
+    if (i > 0 && rows[i - 1]->type == CT_HEADER && b - row_y[i - 1] <= vh) t = row_y[i - 1];
     if (b > scroll + vh) scroll = b - vh;
     if (t < scroll) scroll = t;
     clamp_scroll();
+}
+
+/* all of the row is on the screen, or as much as fits */
+static int in_view(int i)
+{
+    int vh = view_h(), y = row_y[i] - scroll;
+    return vh < S(60) || (row_h[i] <= vh ? y >= 0 && y + row_h[i] <= vh : y <= 0 && y + row_h[i] >= vh);
 }
 
 static int first_sel(int from, int dir)
@@ -448,6 +462,7 @@ static void rebuild(void)
     ph_ctl *keep = (sel >= 0 && sel < nrows) ? rows[sel] : NULL;
     if (for_ac != g_plat.on_ac) { for_ac = g_plat.on_ac; for_row.val = !g_plat.on_ac; }
     memset(ease_ok, 0, sizeof ease_ok);
+    guide_update();
     ntabs = 0;
     for (int pg = 0; pg < PG_COUNT; pg++)
         if (page_rows(pg, tmp_rows) > 0) tabs[ntabs++] = pg;
@@ -473,6 +488,9 @@ static void rebuild(void)
     }
     sel_hint = -1;
     if (sel < 0) sel = first_sel(0, 1);
+    /* where the menu opens a press must not lead to the other set of values, or away */
+    if (sel >= 0 && page == PG_QUICK && !keep)
+        for (int i = sel; i >= 0; i = first_sel(i + 1, 1)) if (rows[i] != &for_row && rows[i] != &guide_row) { sel = i; break; }
     if (pend) {
         int f = 0;
         for (int i = 0; i < nrows; i++) if (rows[i] == pend) f = 1;
@@ -551,12 +569,23 @@ static void trial_start(ph_ctl *c, int32_t v, int set, int had, int32_t was, uin
 int ui_mode_ask(ph_ctl *c)
 {
     if (mode_known()) return 0;
-    if (!hw || trial.c || conf) return -1;
+    if (!hw || trial.c || conf || (!vis && unseen())) return -1;
     ui_show(1);
     trial_start(c, 1, cfg_dc_in(), 1, 0, c->dirty, TRIAL_MS);
     trial.led = 1;
     return 1;
 }
+
+static void refused(const ph_ctl *c, int32_t v, int say)
+{
+    wchar_t w[64], m[160];
+    ph_why_not(c, w, PH_ARRAY(w));
+    ph_log("refused: %s = %ld (%ls)", c->key ? c->key : "?", (long)v, w);
+    if (!say) return;                   /* the row has said more */
+    ph_swprintf(m, PH_ARRAY(m), L"%s not changed. %s", c->label ? c->label : L"Setting", w);
+    ui_toast(m);
+}
+void ui_refused(const ph_ctl *c) { refused(c, c->val, 1); }
 
 static void apply_val(ph_ctl *c, int32_t v, int confirmed)
 {
@@ -578,11 +607,7 @@ static void apply_val(ph_ctl *c, int32_t v, int confirmed)
     if (mode) { had = vget(c, &was); if (bat_view(c)) had = c->dc; if (!uv) ui_mode_note(); }
     int r = cfg_dc_edit(c, set, v);
     if (r) {
-        if (seq == toast_seq && c->type != CT_ACTION) {
-            wchar_t m[96];
-            ph_swprintf(m, PH_ARRAY(m), L"Could not apply %s", c->label ? c->label : L"setting");
-            ui_toast(m);
-        }
+        if (c->type != CT_ACTION) refused(c, v, seq == toast_seq);
     } else if (mode && in_force(c) && (uv || c->by_text != 1 || !mode_known())) {
         ui_show(1);
         trial_start(c, v, set, had, was, dirty, uv ? TRIAL_UV_MS : TRIAL_MS);
@@ -599,8 +624,10 @@ int ui_change(ph_ctl *c, int32_t v)
 {
     int32_t now;
     if (!hw || trial.c || conf) return -1;
+    int blind = !vis && unseen();
     if (!vis) for_row.val = !g_plat.on_ac;      /* as the menu would open */
     apply_val(c, v, 0);
+    if (conf && blind) { confirm_close(0); ui_show(0); missed_note(); return -1; }      /* nobody could answer */
     return conf ? 1 : vget(c, &now) && now == v ? 0 : -1;
 }
 
@@ -639,7 +666,8 @@ static void reset_sel(void)
     ph_ctl *c = rows[sel];
     if (!holdable(c)) return;
     if (pend == c) { pend = NULL; KillTimer(hw, TM_COMMIT); }
-    int bat = bat_view(c);
+    if (c == &guide_row) { guide_hide(); rebuild(); inval(); return; }
+    int bat = bat_view(c), seq = toast_seq;
     if (bat ? !c->dc : !vact(c)) return;
     cfg_dc_clear(c, eset());
     cfg_mark_dirty();
@@ -647,8 +675,10 @@ static void reset_sel(void)
     ph_swprintf(m, PH_ARRAY(m), bat ? L"%s on battery: same as plugged in" : (c->flags & CF_KEPT) ?
                 L"%s stays until Windows restarts" : L"%s set to Default",
                 c->label ? c->label : L"Setting");
-    ui_toast(m);
+    if (seq == toast_seq) ui_toast(m);  /* else it has said something of its own, like that Windows must restart */
+    sel_hint = sel;                     /* an advanced row may go now */
     rebuild();
+    if (sel >= 0 && !in_view(sel)) ensure_visible(sel);
     inval();
 }
 
@@ -664,6 +694,7 @@ static void hold_end(void)
 }
 
 static ph_ctl *cur(void);
+static int brought_back(void);
 
 /* A hold belongs to the row that was selected when it started and ends if the
    selection moves, the source is released, a dialog opens or the menu closes. */
@@ -717,7 +748,7 @@ void ui_hold(int src, int down)
     if (!down) { hold_stop(src); return; }
     if (!vis || conf) return;
     ph_ctl *c = cur();
-    if (!c) return;
+    if (!c || brought_back()) return;
     if (!resettable(c)) {
         if (locked(c)) ui_toast(L"Managed by AutoTDP");
         else if (holdable(c)) ui_toast(bat_view(c) ? L"Already the same as plugged in" : L"Already at Default");
@@ -758,17 +789,40 @@ static void confirm_close(int yes)
 
 /* ---------- navigation ---------- */
 
+/* most of a screenful: past rows that only show something, so that all of them come by */
+static void page_scroll(int d)
+{
+    int st = view_h() - S(40);
+    scroll += d * (st > S(40) ? st : S(40));
+    clamp_scroll();
+}
+
 static void move_sel(int d)
 {
     commit_pending();
     cedit = NULL;
     if (!nrows) return;
-    int n = sel < 0 ? first_sel(d > 0 ? 0 : nrows - 1, d) : first_sel(sel + d, d);
-    if (n >= 0) sel = n;
-    else if (d < 0) scroll = 0;
-    else scroll = content_h;
-    clamp_scroll();
-    if (n >= 0) ensure_visible(sel);
+    int n = -1;
+    if (sel >= 0 && !in_view(sel)) {
+        /* scrolled away from it: go on from what is on the screen */
+        for (int i = d > 0 ? 0 : nrows - 1; i >= 0 && i < nrows && n < 0; i += d) if (selectable(rows[i]) && in_view(i)) n = i;
+        if (n >= 0) { sel = n; return; }
+        page_scroll(d);
+        return;
+    }
+    n = sel < 0 ? first_sel(d > 0 ? 0 : nrows - 1, d) : first_sel(sel + d, d);
+    if (n < 0 || (d > 0 ? row_y[n] + row_h[n] - view_h() > scroll + view_h() : row_y[n] + view_h() < scroll)) { page_scroll(d); return; }
+    sel = n;
+    ensure_visible(sel);
+}
+
+/* A press never acts on a row that cannot be seen: the first one brings it back */
+static int brought_back(void)
+{
+    if (sel < 0 || sel >= nrows || in_view(sel)) return 0;
+    ensure_visible(sel);
+    inval();
+    return 1;
 }
 
 static void goto_tab(int idx)
@@ -782,6 +836,7 @@ static void goto_tab(int idx)
     if (page == PG_PLUGINS) plugins_page_opened();
     if (page == PG_SETTINGS) profiles_list();
     rebuild();
+    if (sel >= 0 && row_y[sel] < view_h()) ensure_visible(sel);
 }
 
 static void switch_tab(int d)
@@ -890,6 +945,7 @@ void ui_nav(int a)
         inval();
         return;
     }
+    if ((a == IN_LEFT || a == IN_RIGHT || a == IN_OK || a == IN_PIN) && brought_back()) return;
     switch (a) {
     case IN_UP: move_sel(-1); break;
     case IN_DOWN: move_sel(1); break;
@@ -961,7 +1017,7 @@ static void update_live(void)
         join(live, PH_ARRAY(live), t);
     }
     if (!live[0]) lstrcpynW(live, !fps_status() ? L"No frame rate without PresentMon" : run ? L"AutoTDP waiting for a game" :
-                            L"No game detected", PH_ARRAY(live));
+                            L"No game in front", PH_ARRAY(live));
 }
 
 /* whose settings every page shows and changes */
@@ -1240,6 +1296,18 @@ static void draw_hold(HDC m, int i, int y, int h)
     rrect(m, l, by, l + (int)((int64_t)(r - l) * p / 1000), by + S(3), S(3), C_ACC);
 }
 
+/* the width for a value beside its label: the label is not cut for it, so a long value gets smaller first */
+static int val_room(HDC m, const ph_ctl *c, const wchar_t *v, int room, HFONT *f)
+{
+    int lw = text_w(m, c->type == CT_ACTION ? f_bold : f_body, c->label ? c->label : L"") + S(c->dc ? 31 : 9), vw = text_w(m, f_body, v);
+    *f = f_body;
+    if (lw > room * 2 / 3) lw = room * 2 / 3;
+    if (vw <= room - lw) return vw;
+    *f = f_small;
+    vw = text_w(m, f_small, v);
+    return vw < room - lw ? vw : room - lw;
+}
+
 static void draw_row(HDC m, int i, int y)
 {
     ph_ctl *c = rows[i];
@@ -1266,13 +1334,19 @@ static void draw_row(HDC m, int i, int y)
         text(m, f_small, C_TEXT, v, vx, y, x1, y + h, DT_RIGHT);
         return;
     }
-    if (i == sel) rrect(m, S(8), y + S(2), pw - S(8), y + h - S(2), S(12), C_SEL);
+    if (i == sel) {
+        int w = S(2) > 1 ? S(2) : 2;
+        rrect(m, S(8), y + S(2), pw - S(8), y + h - S(2), S(12), C_ACC);
+        rrect(m, S(8) + w, y + S(2) + w, pw - S(8) - w, y + h - S(2) - w, S(9), C_SEL);
+    }
     if (c->type == CT_STATUS) { draw_status(m, i, y, h, x0, x1); return; }
     if (c->type == CT_CURVE) { draw_curve(m, i, y, h, x0, x1); draw_hold(m, i, y, h); return; }
     int32_t lv_;
     COLORREF lc = lk ? (live_val(c, &lv_) ? C_DIM : C_FAINT) : (c->flags & CF_DANGER) ? C_DANGER : C_TEXT;
     COLORREF vc = value_text(i, v, PH_ARRAY(v));
-    int vw = v[0] ? text_w(m, f_body, v) : 0;
+    HFONT vf;
+    int aw = c->type == CT_CHOICE ? text_w(m, f_body, L"\x2039 ") : 0, cw = c->type == CT_ACTION ? text_w(m, f_body, L"\x203A") + S(10) : 0;
+    int vw = v[0] ? val_room(m, c, v, x1 - x0 - 2 * aw - cw, &vf) : 0;
 
     /* the label line, and the line under it for pinned rows and plugin status */
     int tone = TONE_DIM;
@@ -1292,10 +1366,9 @@ static void draw_row(HDC m, int i, int y)
     switch (c->type) {
     case CT_SLIDER: {
         int vx = x1 - vw;
-        if (vx < x0 + (x1 - x0) / 3) vx = x0 + (x1 - x0) / 3;
         row_vx[i] = vx;
         draw_label(m, f_body, lc, c, x0, lt, vx - S(8), lb);
-        text(m, f_body, vc, v, vx, lt, x1, lb, DT_RIGHT);
+        if (vw) text(m, vf, vc, v, vx, lt, x1, lb, DT_RIGHT);
         if (two) text(m, f_small, tone_color(tone), sub, x0, st, x1, sb, DT_LEFT);
         int32_t cv = pend == c ? pend_v : base_val(i), lv;
         int range = c->max - c->min, kx0, kx1;
@@ -1337,35 +1410,30 @@ static void draw_row(HDC m, int i, int y)
         row_vx[i] = sx;
         draw_label(m, f_body, lc, c, x0, lt, lx, lb);
         if (two) text(m, f_small, tone_color(tone), sub, x0, st, lx, sb, DT_LEFT);
-        COLORREF tc = on ? ((optdef || lk) ? C_FAINT : C_ACC) : C_TRACK;
+        COLORREF tc = on ? ((optdef || lk) ? C_ACC2 : C_ACC) : C_FAINT;
         rrect(m, sx, sy, sx + sw, sy + sh, sh, tc);
         int r = sh / 2 - S(3);
-        circle(m, on ? sx + sw - sh / 2 : sx + sh / 2, sy + sh / 2, r, optdef ? C_DIM : C_TEXT);
+        circle(m, on ? sx + sw - sh / 2 : sx + sh / 2, sy + sh / 2, r, C_TEXT);
         break;
     }
     case CT_CHOICE: {
-        int aw = text_w(m, f_body, L"\x2039 ");
-        int total = vw + 2 * aw;
-        int vx = x1 - total;
-        if (vx < x0 + (x1 - x0) / 3) vx = x0 + (x1 - x0) / 3;
+        int vx = x1 - vw - 2 * aw;
         row_vx[i] = vx;
         draw_label(m, f_body, lc, c, x0, lt, vx - S(8), lb);
         if (two) text(m, f_small, tone_color(tone), sub, x0, st, vx - S(8), sb, DT_LEFT);
         int32_t cv = pend == c ? pend_v : base_val(i);
         text(m, f_body, lk || cv <= c->min ? C_TRACK : C_DIM, L"\x2039", vx, y, vx + aw, y + h, DT_LEFT);
-        text(m, f_body, vc, v, vx + aw, y, x1 - aw, y + h, DT_CENTER);
+        if (vw) text(m, vf, vc, v, vx + aw, y, x1 - aw, y + h, DT_CENTER);
         text(m, f_body, lk || cv >= c->max ? C_TRACK : C_DIM, L"\x203A", x1 - aw, y, x1, y + h, DT_RIGHT);
         break;
     }
     case CT_ACTION: {
-        int cw = text_w(m, f_body, L"\x203A");
-        int vx = x1 - cw - (vw ? vw + S(10) : 0);
-        if (vx < x0 + (x1 - x0) / 2) vx = x0 + (x1 - x0) / 2;
+        int vx = x1 - cw - vw + (vw ? 0 : S(10));
         row_vx[i] = vx;
         text(m, f_bold, lc, c->label, x0, lt, vx - S(8), lb, DT_LEFT);
         if (two) text(m, f_small, tone_color(tone), sub, x0, st, vx - S(8), sb, DT_LEFT);
-        if (vw) text(m, f_body, vc, v, vx, y, x1 - cw - S(10), y + h, DT_RIGHT);
-        text(m, f_body, C_DIM, L"\x203A", x1 - cw, y, x1, y + h, DT_RIGHT);
+        if (vw) text(m, vf, vc, v, vx, y, x1 - cw, y + h, DT_RIGHT);
+        text(m, f_body, C_DIM, L"\x203A", x1 - cw + S(10), y, x1, y + h, DT_RIGHT);
         break;
     }
     case CT_INFO: {
@@ -1400,10 +1468,18 @@ static void draw_close(HDC m)
     DeleteObject(p);
 }
 
+/* how high the box of a question gets */
+static int conf_need(HDC m, HFONT f, const wchar_t *msg, int w)
+{
+    RECT r = { 0, 0, w, 0 };
+    SelectObject(m, f);
+    DrawTextW(m, msg, -1, &r, DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_CALCRECT);
+    return S(108) + (r.bottom > S(68) ? r.bottom : S(68));
+}
+
 static void draw_confirm(HDC m)
 {
     int t = top_y(), vh = view_h();
-    fill(m, 0, t, pw, t + vh, C_SHADE);
     int bx0 = S(20), bx1 = pw - S(20);
     wchar_t v[64], up[64], msg[640];
     v[0] = 0;
@@ -1430,22 +1506,24 @@ static void draw_confirm(HDC m)
     } else if (conf->desc) lstrcpynW(msg, conf->desc, PH_ARRAY(msg));
     else if (v[0]) ph_swprintf(msg, PH_ARRAY(msg), L"Set %s to %s? This can cause instability.", lbl, v);
     else ph_swprintf(msg, PH_ARRAY(msg), L"%s? This cannot be undone.", lbl);
-    /* three lines fit; a longer message (plugin warnings) grows the box, up to the view */
+    /* Three lines fit; a longer message grows the box over the whole panel if it must, and gets
+       smaller before anything of it is cut: the end may be what matters */
     const UINT fl = DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX;
-    RECT mr = { bx0 + S(16), 0, bx1 - S(16), 0 };
-    SelectObject(m, f_body);
-    DrawTextW(m, msg, -1, &mr, fl | DT_CALCRECT);
-    int bh = S(176), grow = mr.bottom - mr.top - S(68);
-    if (grow > 0) bh += grow;
-    if (grow > 0 && bh > vh - S(16)) bh = vh - S(16) > S(176) ? vh - S(16) : S(176);
+    RECT mr;
+    HFONT mf = f_body;
+    int bh = conf_need(m, mf, msg, bx1 - bx0 - S(32));
+    if (bh > vh - S(16)) { t = 0; vh = ph_h; }
+    if (bh > vh - S(16)) { mf = f_small; bh = conf_need(m, mf, msg, bx1 - bx0 - S(32)); }
+    if (bh > vh - S(16)) bh = vh - S(16) > S(176) ? vh - S(16) : S(176);
     int by = t + (vh - bh) / 2;
     if (by < t) by = t;
+    fill(m, 0, t, pw, t + vh, C_SHADE);
     rrect(m, bx0, by, bx1, by + bh, S(16), C_ROW);
     int danger = (conf->flags & CF_DANGER) != 0;
     text(m, f_bold, danger ? C_DANGER : C_TEXT, head ? head : danger ? L"Confirm change" : L"Are you sure?",
          bx0 + S(16), by + S(12), bx1 - S(16), by + S(40), DT_LEFT);
     SetRect(&mr, bx0 + S(16), by + S(44), bx1 - S(16), by + S(112) + bh - S(176));
-    SelectObject(m, f_body);
+    SelectObject(m, mf);
     SetTextColor(m, C_TEXT);
     DrawTextW(m, msg, -1, &mr, fl | DT_END_ELLIPSIS);
     int gy = by + bh - S(52), gh = S(40), mid = (bx0 + bx1) / 2;
@@ -1454,27 +1532,50 @@ static void draw_confirm(HDC m)
     COLORREF yc = danger ? C_DANGER : C_ACC;
     if (conf_btn == 0) rrect(m, rc_no.left - S(2), rc_no.top - S(2), rc_no.right + S(2), rc_no.bottom + S(2), S(12), C_ACC);
     else rrect(m, rc_yes.left - S(2), rc_yes.top - S(2), rc_yes.right + S(2), rc_yes.bottom + S(2), S(12), yc);
-    rrect(m, rc_no.left, rc_no.top, rc_no.right, rc_no.bottom, S(10), C_SEL);
-    rrect(m, rc_yes.left, rc_yes.top, rc_yes.right, rc_yes.bottom, S(10), C_SEL);
+    rrect(m, rc_no.left, rc_no.top, rc_no.right, rc_no.bottom, S(10), C_BTN);
+    rrect(m, rc_yes.left, rc_yes.top, rc_yes.right, rc_yes.bottom, S(10), C_BTN);
     text(m, f_bold, C_TEXT, no, rc_no.left, rc_no.top, rc_no.right, rc_no.bottom, DT_CENTER);
     text(m, f_bold, yc, danger ? L"Apply" : yes, rc_yes.left, rc_yes.top, rc_yes.right, rc_yes.bottom, DT_CENTER);
 }
 
-/* tab widths follow their labels, so eight names fit without ellipses */
+/* Tab widths follow their labels. Where they do not all fit the strip moves, with the current one in
+   its middle; the one cut at the edge shows that there is more. */
+static void tab_fit(const int *w, int n, int cur, int room, int gap, int *l, int *r)
+{
+    int sum = 0, x = 0, off = 0;
+    for (int k = 0; k < n; k++) sum += w[k];
+    int spare = room - sum;
+    if (spare < n * gap) {
+        spare = n * gap;
+        for (int k = 0; k < cur; k++) off += w[k] + gap;
+        off = PH_CLAMP(off + (w[cur] + gap - room) / 2, 0, sum + spare - room);
+    }
+    for (int k = 0; k < n; k++) {
+        l[k] = x - off;
+        x += w[k] + spare * (k + 1) / n - spare * k / n;
+        r[k] = x - off;
+    }
+}
+
 static void layout_tabs(HDC m)
 {
-    int w[PG_COUNT], sum = 0, x = 0;
+    int w[PG_COUNT], at = 0;
     for (int k = 0; k < ntabs; k++) {
         w[k] = text_w(m, f_tab, tab_names[tabs[k]]);
-        sum += w[k];
+        if (tabs[k] == page) at = k;
     }
-    int spare = pw - sum;
-    for (int k = 0; k < ntabs; k++) {
-        int r = spare > 0 ? x + w[k] + spare * (k + 1) / ntabs - spare * k / ntabs : pw * (k + 1) / ntabs;
-        tab_l[k] = x;
-        tab_r[k] = k == ntabs - 1 ? pw : r;
-        x = tab_r[k];
-    }
+    tab_fit(w, ntabs, at, pw, S(7), tab_l, tab_r);
+}
+
+/* why the selected row's value is not in force, else what the row does; the colour, 0 = nothing to say */
+static COLORREF foot_help(wchar_t *b, int n)
+{
+    ph_ctl *c = cur();
+    b[0] = 0;
+    if (!c || conf) return 0;
+    if (c->failed && vact(c) && in_force(c)) { ph_why_not(c, b, n); return C_DANGER; }
+    if (c == &for_row) { lstrcpynW(b, L"Less power on battery: values of their own for it", n); return C_TEXT; }
+    return ph_help(c, b, n) ? C_TEXT : 0;
 }
 
 /* what the selected row reacts to, and how to close the menu */
@@ -1485,6 +1586,7 @@ static void foot_hint(wchar_t *b, int n)
     const wchar_t *t = L"LB / RB pages  \x00B7  B closes";
     if (conf) t = pad ? L"A confirms  \x00B7  B cancels" : L"";
     else if (hold_progress() >= 0) t = L"Keep holding to restore Default";
+    else if (c == &guide_row) t = pad ? L"Hold X: hide it  \x00B7  LB / RB pages" : L"Hold it to hide it";
     else if (c && locked(c)) t = c->lent ? L"Follows the FPS target" : L"Locked while AutoTDP runs";
     else if (!pad) {
         /* the panel never takes the keyboard from the game, so Esc cannot close it */
@@ -1501,6 +1603,15 @@ static void foot_hint(wchar_t *b, int n)
     else if (hold) t = L"Hold X or R to restore Default";
     else if (pin) t = pinned ? L"Y removes from Quick  \x00B7  LB / RB pages" : L"Y pins to Quick  \x00B7  LB / RB pages";
     lstrcpynW(b, t, n);
+}
+
+/* a toast in the menu gets a second line where it needs one */
+static int toast_h(HDC m, int w)
+{
+    RECT r = { 0, 0, w, 0 };
+    SelectObject(m, f_body);
+    DrawTextW(m, toast_msg, -1, &r, DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+    return r.bottom;
 }
 
 static void render(HDC m)
@@ -1551,17 +1662,21 @@ static void render(HDC m)
 
     int fy = ph_h - S(FOOT_H);
     fill(m, 0, fy, pw, ph_h, C_HDR);
+    COLORREF hc = foot_help(sl, PH_ARRAY(sl));
+    if (hc) text(m, f_small, hc, sl, S(PAD), fy + S(4), pw - S(PAD), fy + S(23), DT_CENTER);
     foot_hint(sl, PH_ARRAY(sl));
-    text(m, f_small, C_DIM, sl, S(PAD), fy, pw - S(PAD), ph_h, DT_CENTER);
+    text(m, f_small, C_DIM, sl, S(PAD), hc ? fy + S(21) : fy, pw - S(PAD), hc ? ph_h - S(3) : ph_h, DT_CENTER);
 
     if (conf) draw_confirm(m);
 
     if (toast_on && toast_msg[0]) {
         int tw = text_w(m, f_body, toast_msg) + S(32);
         if (tw > pw - S(24)) tw = pw - S(24);
-        int th = S(40), tx = (pw - tw) / 2, ty = fy - th - S(12);
+        int th = toast_h(m, tw - S(28)) + S(20), tx = (pw - tw) / 2, ty = fy - th - S(12);
+        RECT tr = { tx + S(14), ty + S(10), tx + tw - S(14), ty + th - S(10) };
         rrect(m, tx, ty, tx + tw, ty + th, S(14), C_TOAST);
-        text(m, f_body, C_TEXT, toast_msg, tx + S(14), ty, tx + tw - S(14), ty + th, DT_CENTER);
+        SetTextColor(m, C_TEXT);
+        DrawTextW(m, toast_msg, -1, &tr, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
     }
 }
 
@@ -1636,16 +1751,27 @@ static void toast_hide(void)
     if (toast_hw) { KillTimer(toast_hw, TM_TOAST); ShowWindow(toast_hw, SW_HIDE); }
 }
 
-/* Over a game that has the screen to itself the menu can be open without being seen,
-   and takes the buttons all the same: a sound says so, once for each game. */
-static void full_screen_note(void)
+/* A game that owns the screen: Windows draws nothing over it, the menu neither. Most games that
+   say "full screen" today do not really own it, so Windows' word for the state alone is not enough. */
+static BOOLEAN (WINAPI *owns_screen)(void);
+static int unseen(void)
 {
-    static HWND told;
-    HWND fg = GetForegroundWindow();
+    static int tried;
     QUERY_USER_NOTIFICATION_STATE q;
-    if (fg == told || FAILED(SHQueryUserNotificationState(&q)) || q != QUNS_RUNNING_D3D_FULL_SCREEN) return;
-    told = fg;
+    if (!tried) {
+        HMODULE g = GetModuleHandleW(L"gdi32.dll");
+        tried = 1;
+        if (g && !owns_screen) owns_screen = (BOOLEAN (WINAPI *)(void))(void *)GetProcAddress(g, "D3DKMTCheckExclusiveOwnership");
+    }
+    return !FAILED(SHQueryUserNotificationState(&q)) && q == QUNS_RUNNING_D3D_FULL_SCREEN && owns_screen && owns_screen();
+}
+
+/* There the menu would take the buttons unseen. It stays shut, a sound says so each time, and
+   the words follow as soon as they can be read. */
+static void missed_note(void)
+{
     MessageBeep(MB_ICONASTERISK);
+    SetTimer(hw, TM_MISSED, 1000, NULL);
 }
 
 void ui_show(int show)
@@ -1665,7 +1791,6 @@ void ui_show(int show)
         InterlockedExchange(&vis, 1);
         fps_start();
         input_menu_open(1);
-        full_screen_note();
         update_live();
         last_tick = 0;
         live_ms = autotdp_running() ? 250 : 500;
@@ -1705,10 +1830,19 @@ void ui_show_page(int pg)
     inval();
 }
 
+void ui_goto(int pg, const char *key)
+{
+    ui_show_page(pg);
+    for (int i = 0; vis && page == pg && key && i < nrows; i++)
+        if (rows[i]->key && !lstrcmpA(rows[i]->key, key)) { sel = i; ensure_visible(i); }
+    inval();
+}
+
 void ui_toggle(void)
 {
     if (!hw) return;
     if (!on_ui()) { PostMessageW(hw, WM_UI_SHOW, 2, 0); return; }
+    if (!vis && unseen()) { missed_note(); return; }
     ui_show(!vis);
 }
 
@@ -2096,6 +2230,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         case TM_TRIAL: if (!trial.c || ph_ms() >= trial.end) trial_end(0); inval(); break;
         case TM_TOAST: KillTimer(h, TM_TOAST); toast_on = 0; inval(); break;
         case TM_HOLD: hold_tick(); break;
+        case TM_MISSED:
+            if (unseen()) break;
+            KillTimer(h, TM_MISSED);
+            ui_toast(L"The menu cannot show over this game. Set the game to borderless window");
+            break;
         case TM_LIVE: {
             if (!vis) { KillTimer(h, TM_LIVE); break; }
             /* faster while AutoTDP runs, so its sliders follow it closely */
@@ -2196,6 +2335,7 @@ void ui_init(HINSTANCE hi)
     toast_hw = CreateWindowExW(ex, L"PhawxON.toast", PH_APPNAME_W, WS_POPUP, 0, 0, 1, 1, NULL, NULL, hi, NULL);
     lstrcpynW(live, L"", PH_ARRAY(live));
     clock_limits();
+    ph_register_ctl(&guide_row);
     /* the plugged in / on battery switch, on machines with a battery */
     SYSTEM_POWER_STATUS ps;
     if (!GetSystemPowerStatus(&ps) || ps.BatteryFlag != 128) {

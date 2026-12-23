@@ -1241,10 +1241,10 @@ static ph_ctl ctls[C_N] = {
     [C_LOAD] = { .label = L"GPU load", .type = CT_INFO, .page = PG_GPU, .get = get_load, .fmt = fmt_pct, .order = 103 },
     [C_PWR] = { .label = L"GPU power", .type = CT_INFO, .page = PG_GPU, .get = get_mw, .fmt = fmt_watts_mw, .order = 104 },
     [C_TEMP] = { .label = L"GPU temperature", .type = CT_INFO, .page = PG_GPU, .get = get_temp, .fmt = fmt_temp, .order = 105 },
-    [C_MAX] = { .key = "amdgpu.maxclk", .label = L"Max GPU clock", .type = CT_SLIDER, .page = PG_GPU,
+    [C_MAX] = { .key = "amdgpu.maxclk", .label = L"GPU max clock", .type = CT_SLIDER, .page = PG_GPU,
                 .flags = GF | CF_AUTOTDP, .step = 25, .unit = L"MHz", .set = set_clk,
                 .release = release_hw, .fmt = fmt_mhz, .arg = 1, .order = 106 },
-    [C_MIN] = { .key = "amdgpu.minclk", .label = L"Min GPU clock", .type = CT_SLIDER, .page = PG_GPU,
+    [C_MIN] = { .key = "amdgpu.minclk", .label = L"GPU min clock", .type = CT_SLIDER, .page = PG_GPU,
                 .flags = GF | CF_AUTOTDP | CF_ADVANCED, .step = 25, .unit = L"MHz", .set = set_clk,
                 .release = release_hw, .fmt = fmt_mhz, .arg = 0, .order = 107 },
     [C_PLIM] = { .key = "amdgpu.power", .label = L"GPU power limit", .type = CT_SLIDER, .page = PG_GPU,
@@ -1262,7 +1262,7 @@ static ph_ctl ctls[C_N] = {
                      RS_FN, .arg = RS_CHILLMAX, .order = 153 },
     [C_FRTC] = { .key = "radeon.frtc", .label = L"Frame rate target", .type = CT_TOGGLE, .page = PG_GPU,
                  .flags = RF, RS_FN, .fmt = fmt_onoff, .arg = RS_FRTC, .order = 154 },
-    [C_FRTCFPS] = { .key = "radeon.frtcfps", .label = L"Target FPS", .type = CT_SLIDER, .page = PG_GPU,
+    [C_FRTCFPS] = { .key = "radeon.frtcfps", .label = L"Highest frame rate", .type = CT_SLIDER, .page = PG_GPU,
                     .flags = RF, .min = 30, .max = 300, .step = 1, .def = 60, .unit = L"FPS",
                     RS_FN, .arg = RS_FRTCFPS, .order = 155 },
     [C_ANTILAG] = { .key = "radeon.antilag", .label = L"Radeon Anti-Lag", .type = CT_TOGGLE, .page = PG_GPU,
@@ -1282,7 +1282,9 @@ static ph_ctl ctls[C_N] = {
     [C_AFMF] = { .key = "radeon.afmf", .label = L"AMD Fluid Motion Frames", .type = CT_TOGGLE, .page = PG_GPU,
                  .flags = RF, RS_FN, .fmt = fmt_onoff, .arg = RS_AFMF, .order = 162 },
     [C_RESTART] = { .key = "radeon.restart", .label = L"Restart GPU driver", .type = CT_ACTION, .page = PG_GPU,
-                    .flags = CF_NOSAVE | CF_DANGER | CF_ADVANCED, .set = act_restart, .fmt = fmt_restart, .order = 163 },
+                    .flags = CF_NOSAVE | CF_DANGER | CF_ADVANCED, .set = act_restart, .fmt = fmt_restart, .order = 163,
+                    .desc = L"The screen goes black for a few seconds. A game that is running will most likely close, and what it has not "
+                            L"saved is lost: save and close it first." },
 };
 
 /* ---------- for gpu/amd_display.c ---------- */
