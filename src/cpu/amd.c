@@ -222,7 +222,9 @@ static int32_t dc_cap(int32_t mw) { return capped() && mw > ctls[C_DCMAX].val ? 
 
 /* the TDP as the user or the firmware has it, whatever AutoTDP holds; 0 = not known */
 static int32_t tdp_set_to(void) { return ctls[C_TDP].active ? ctls[C_TDP].val : orig[S_STAPM_LIMIT] > 0 ? orig[S_STAPM_LIMIT] : 0; }
-static int32_t tdp_now(void) { return dc_cap(tdp_set_to()); }
+/* Van Gogh and Mendocino do not tell their limits: until the user sets one, AutoTDP counts what they are rated for */
+static int32_t rated;
+static int32_t tdp_now(void) { int32_t t = tdp_set_to(); return dc_cap(t ? t : rated); }
 
 /* A setting as the rows want it: its own row, else, for a power limit, the TDP, else the original.
    A TDP is a cap: the chip goes past it for a moment only where the boost (or slow) row says so,
@@ -281,6 +283,7 @@ static void limits_changed(void)
     }
     owed &= late;
     tdp_clk.max_mhz = PH_CLAMP(tdp_now(), 0, ctls[C_TDP].max);
+    tdp_clk.rated = rated && !ctls[C_TDP].active;
     /* every second while somebody has to be kept off, or while the iGPU's clock is looked at */
     int quick = free_ms || (ph_watch_insist() && ((fight[0].redo && ph_ms() - fight[0].ms < KEEP_MS) || (fight[1].redo && ph_ms() - fight[1].ms < KEEP_MS)));
     ph_watch(look, quick ? 2 : on);
@@ -492,6 +495,8 @@ static int hold_all(int32_t mw)
     learn();
     owed = !mw;
     held_mw = mw;
+    for (int i = 0; rated && mw && i < PH_ARRAY(tdp_set); i++)      /* from now on this is what they go back to */
+        if (smu_has(tdp_set[i]) && orig[tdp_set[i]] <= 0) orig[tdp_set[i]] = rated;
     for (int i = 0; i < PH_ARRAY(tdp_set); i++) {
         int s = tdp_set[i];
         /* nothing to go back to where the limits cannot be read */
@@ -503,13 +508,15 @@ static int hold_all(int32_t mw)
     return r;
 }
 
+/* the user's own rows allow more than the TDP for a while */
+static int boosts(void) { return ctls[C_BOOST].active || ctls[C_SLOW].active || ctls[C_APUSLOW].active || ctls[C_PLUS].active; }
+
 static int tclk_reset(ph_clk *d) { return held_mw || owed ? hold_all(0) : 0; }
 static int tclk_max(ph_clk *d, int mw)
 {
     if (d->max_mhz <= d->min_mhz) return -1;
-    /* All of the TDP while nothing is held is no limit at all. AutoTDP asks for that when a reset
-       was refused, and holding every limit there would take the bursts away. */
-    if (!held_mw && mw >= d->max_mhz) return tclk_reset(d);
+    /* all of the TDP: the firmware's bursts above it do not count, the user's do */
+    if (mw >= d->max_mhz && boosts()) return tclk_reset(d);
     return hold_all(PH_CLAMP(mw, d->min_mhz, d->max_mhz));
 }
 
@@ -1284,6 +1291,7 @@ static void limits_init(const saved *j)
     else hide(C_FCLK);
     if (!smu_has(S_MIN_GFXCLK)) { hide(C_GMIN); gpu_clk.set_min = NULL; }
     tdp_clk.min_mhz = lo;
+    rated = (fam == AF_VANGOGH || fam == AF_MENDOCINO) && orig[S_STAPM_LIMIT] <= 0 ? 15000 : 0;
     if (smu_has(S_STAPM_LIMIT)) ph_register_tdp_clk(&tdp_clk);
 }
 

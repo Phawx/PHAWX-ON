@@ -434,9 +434,8 @@ static int tclk_reset(ph_clk *d) { return held_mw || owed ? hold_both(0) : 0; }
 static int tclk_max(ph_clk *d, int mw)
 {
     if (d->max_mhz <= d->min_mhz) return -1;
-    /* All of the TDP while nothing is held is no limit at all. AutoTDP asks for that when a reset
-       was refused, and holding both limits there would take the bursts away. */
-    if (!held_mw && mw >= d->max_mhz) return tclk_reset(d);
+    /* all of the TDP: the firmware's bursts above it do not count, the user's do */
+    if (mw >= d->max_mhz && (ctls[C_PL2].active || ctls[C_PLUS].active)) return tclk_reset(d);
     return hold_both(PH_CLAMP(mw, d->min_mhz, d->max_mhz));
 }
 

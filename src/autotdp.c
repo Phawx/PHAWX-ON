@@ -246,9 +246,7 @@ static void dom_apply(dom *x, int force)
     if (!force && x->cur == x->applied) return;
     int moved = x->cur != x->applied;
     if (x->failed && ph_ms() - x->fail_t < RETRY_MS) return;
-    /* the whole TDP: the user's own limits, with the bursts they may allow */
-    int full = x->mw && x->cur >= x->ceil && x->d->reset;
-    if ((full ? x->d->reset(x->d) : x->d->set_max(x->d, x->cur)) == 0) {
+    if (x->d->set_max(x->d, x->cur) == 0) {
         x->applied = x->cur;
         x->touched = 1;
         x->failed = 0;
@@ -264,7 +262,7 @@ static int dom_release(dom *x)
 {
     if (x->d && x->touched) {
         if (x->failed && ph_ms() - x->fail_t < RETRY_MS) return -1;
-        if ((!x->d->reset || x->d->reset(x->d)) && x->d->set_max(x->d, x->d->max_mhz)) {
+        if ((!x->d->reset || x->d->reset(x->d)) && (x->mw || x->d->set_max(x->d, x->d->max_mhz))) {
             dom_failed(x);
             return -1;
         }
@@ -1248,7 +1246,7 @@ static void search(uint64_t now, const ph_fps *f, float cs_, float gs, int cmax,
 static void kn_back1(int i, uint64_t now)
 {
     knob *k = &kn[i];
-    if (k->cur == k->home) return;
+    if (k->cur == k->home || (brake_t && i == KN_EPP)) return;
     if (now - again_t < 10000 || !k->won) { kn_mark_bad(k, k->cur, now); k->won = 0; }
     k->cur = k->home;
 }
