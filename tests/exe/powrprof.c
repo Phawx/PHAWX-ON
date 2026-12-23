@@ -79,12 +79,37 @@ X DWORD WINAPI PowerGetActiveScheme(HKEY r, GUID **g)
     if (st_get("planB", &b) && b) (*g)->Data1 = 0xBBBBBBBB;
     return 0;
 }
-X DWORD WINAPI PowerSetActiveScheme(HKEY r, const GUID *g) { return 0; }
+X DWORD WINAPI PowerSetActiveScheme(HKEY r, const GUID *g)
+{
+    unsigned long long b = 0;
+    int to = g->Data1 == 0xBBBBBBBB;
+    st_get("planB", &b);
+    if (to != (int)b) { st_set("planB", to); hlog("PLAN %08lx", g->Data1); }
+    return 0;
+}
 static int flag(const char *k)
 {
     unsigned long long v = 0;
     st_get(k, &v);
     return v != 0;
+}
+/* like most handhelds only Balanced; "plans 1" = B too, and "plans 2" = another program's before it */
+X DWORD WINAPI PowerEnumerate(HKEY r, const GUID *s, const GUID *u, int what, ULONG i, UCHAR *b, DWORD *n)
+{
+    static const DWORD id[3][3] = {{0x381b4222}, {0x381b4222, 0xBBBBBBBB}, {0x381b4222, 0xCCCCCCCC, 0xBBBBBBBB}};
+    unsigned long long k = 0;
+    GUID g = A;
+    st_get("plans", &k);
+    if (what != 16 || i >= 3 || !id[k % 3][i]) return ERROR_NO_MORE_ITEMS;
+    g.Data1 = id[k % 3][i];
+    memcpy(b, &g, sizeof g);
+    return 0;
+}
+X DWORD WINAPI PowerReadFriendlyName(HKEY r, const GUID *s, const GUID *u, const GUID *g, UCHAR *b, DWORD *n)
+{
+    const wchar_t *w = s->Data1 == A.Data1 ? L"Balanced" : s->Data1 == 0xBBBBBBBB ? L"dock \x7701\x96fb" : L"Vendor";
+    lstrcpyW((wchar_t *)b, w);
+    return 0;
 }
 X BOOLEAN WINAPI GetPwrCapabilities(void *p)
 {

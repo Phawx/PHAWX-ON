@@ -21,3 +21,12 @@ inc() { get_hw pw_ac_${PLAN}_06cadf0e5d 30; }
 ini "[global]" "app.migrated=1" "power.calm=1"; start; is "busy before a higher clock" "$(inc)" 90; is "boost mode" "$(get_hw pw_ac_${PLAN}_be337238c7 2)" 3
 is "input hint" "$(get_hw pw_ac_${PLAN}_619b750571 99)" 0; ctl toggle; sleep 1; for i in 1 2 3; do ctl nav 7; done; sleep 0.5; shot system; ctl toggle
 quit; is "after exit" "$(inc)" 30; is "boost mode" "$(get_hw pw_ac_${PLAN}_be337238c7 2)" 2; is "journal keys left" "$(journal)" 0
+echo "choosing the plan"
+B=bbbbbbbb; cur() { get_hw planB 0; }
+printf '\xef\xbb\xbf[global]\r\napp.migrated=1\r\npower.boost=3\r\npower.plan=dock \xe7\x9c\x81\xe9\x9b\xbb\r\n' | iconv -f UTF-8 -t UTF-16LE >"$INI"; set_hw plans 1
+start; is "the other plan" "$(cur)" 1; is "boost mode in it" "$(bm ac $B 2)" 3; is "not in the old one" "$(bm ac $PLAN 2)" 2
+ctl toggle; sleep 1; for i in 1 2 3; do ctl nav 7; done; ctl nav 1; sleep 0.5; shot plans; ctl toggle
+quit; is "after exit" "$(cur)" 0; is "boost mode in it" "$(bm ac $B 2)" 2; is "journal keys left" "$(journal)" 0
+set_hw plans 2; start; is "a third plan came: still the same one" "$(cur)" 1; kill_app; is "left behind" "$(cur)" 1
+is "saved by its name" "$(cfg global power.plan)" "$(printf 'dock \xe7\x9c\x81\xe9\x9b\xbb')"
+ini "[global]" "app.migrated=1"; start; is "the next start puts it back" "$(cur)" 0; quit; is "journal keys left" "$(journal)" 0

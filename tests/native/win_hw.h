@@ -77,6 +77,10 @@ void SetThreadpoolTimer(PTP_TIMER t, FILETIME *due, DWORD period, DWORD window);
 void WaitForThreadpoolTimerCallbacks(PTP_TIMER t, BOOL cancel);
 void CloseThreadpoolTimer(PTP_TIMER t);
 DWORD PowerGetActiveScheme(HKEY r, GUID **g);
+typedef unsigned char UCHAR;
+#define ACCESS_SCHEME 16
+DWORD PowerEnumerate(HKEY r, const GUID *s, const GUID *u, int what, ULONG i, UCHAR *b, DWORD *n);
+DWORD PowerReadFriendlyName(HKEY r, const GUID *s, const GUID *u, const GUID *g, UCHAR *b, DWORD *n);
 DWORD PowerSetActiveScheme(HKEY r, const GUID *g);
 DWORD PowerReadACValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD *v);
 DWORD PowerReadDCValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD *v);

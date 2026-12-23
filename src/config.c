@@ -444,9 +444,10 @@ static void load_sec(const wchar_t *ws, int what, const ph_ctl *only)
         int32_t x = c->def;
         w2a(trim(v), a, sizeof a);
         int on = a[0] && a[0] != 'd';
-        if (on && c->by_text && !old) {
+        if (c->by_name) on = *v && lstrcmpW(trim(v), L"d");
+        if (on && (c->by_text || c->by_name) && !old) {
             for (x = c->max; x >= 0 && lstrcmpiW(c->choices[x], trim(v)); x--) {}
-            on = x >= 0;        /* a mode this monitor does not offer changes nothing, and stays saved */
+            on = x >= 0;        /* a mode this monitor (or a plan this PC) does not offer changes nothing, and stays saved */
             if (!on) c->held = 1;
         } else if (on) {
             x = parse_int(a, c->def);
@@ -473,7 +474,7 @@ static int line_for(const ph_ctl *c, int what, wchar_t *b, int n)
     if (!on && c->held && !c->dirty) return 0;
     if (!on && what == SV_DC) return -1;
     if (!on) lstrcpynW(b, L"d", n);
-    else if (c->by_text) lstrcpynW(b, c->choices[v], n);
+    else if (c->by_text || c->by_name) lstrcpynW(b, c->choices[v], n);
     else ph_swprintf(b, n, L"%d", (int)v);
     return 1;
 }
@@ -522,7 +523,7 @@ static void save_sec(const wchar_t *ws, int what)
     for (i = 0; i < n; i++) {
         const ph_ctl *c = ph_ctl_at(i);
         if (done[i] || !saves(c, what) || line_for(c, what, t, PH_ARRAY(t)) <= 0) continue;
-        if (what != SV_GAME && t[0] == L'd') continue;      /* no line means Default, except in a profile */
+        if (what != SV_GAME && !lstrcmpW(t, L"d")) continue;      /* no line means Default, except in a profile */
         if (!MultiByteToWideChar(CP_UTF8, 0, save_key(c), -1, key, PH_ARRAY(key))) continue;
         changed++;
         one_set = 1;

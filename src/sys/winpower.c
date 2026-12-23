@@ -102,6 +102,7 @@ static uint64_t last_commit;
 
 #define JVAL L"PowerRestore"
 #define JOV  L"OverlayRestore"
+#define JPL  L"PlanRestore"
 
 static int jdirty;
 
@@ -115,6 +116,12 @@ static pfn_get_ov p_get_ov, p_get_set, p_get_src[2];
 static int ov_resolved;
 static struct { GUID orig[2], now[2]; DWORD mod; } ov;  /* mod: a bit for each source that was changed */
 static ph_ctl *ov_ctl;
+
+/* The power plan that a row switched to, and the one before. As with the power mode, another one
+   that is active now is somebody else's choice and stays. */
+static struct { GUID orig, now; } pl;
+static int pl_mod;
+static ph_ctl *pl_ctl;
 
 static BOOL CALLBACK lock_init(PINIT_ONCE o, PVOID p, PVOID *ctx)
 {
@@ -178,6 +185,7 @@ static void journal_sync(void)
     for (int i = 0; i < ntt; i++) if (tt[i].mod) r[n++] = tt[i].r;
     jr_put(JR_ANY, JVAL, r, (DWORD)(n * sizeof r[0]));
     jr_put(JR_ANY, JOV, &ov, ov.mod ? sizeof ov : 0);
+    jr_put(JR_ANY, JPL, &pl, pl_mod ? sizeof pl : 0);
 }
 
 static wtouch *find_touch(const GUID *sch, const GUID *sub, const GUID *set)
@@ -343,6 +351,18 @@ static void ov_back(void)
     }
 }
 
+/* the plan from before, if ours is still the one that is active; 1 = it was switched */
+static int plan_back(void)
+{
+    GUID g;
+    if (!pl_mod) return 0;
+    int r = !active_scheme(&g) && IsEqualGUID(&g, &pl.now) && PowerSetActiveScheme(NULL, &pl.orig) == ERROR_SUCCESS;
+    pl_mod = 0;
+    jdirty = 1;
+    if (r) ph_watch_plan();
+    return r;
+}
+
 static int deactivated(ph_ctl *o) { return o && !o->active && !(o->two_src && o->dc); }
 
 static void restore_deactivated(void)
@@ -352,6 +372,7 @@ static void restore_deactivated(void)
     for (int i = 0; i < ntt; i++)
         if (tt[i].mod && deactivated(tt[i].owner)) restore_touch(&tt[i], has ? &act : NULL);
     if (ov.mod && deactivated(ov_ctl)) ov_back();
+    if (pl_mod && deactivated(pl_ctl)) plan_back();
     journal_sync();
 }
 
@@ -600,6 +621,87 @@ static int mode_get(ph_ctl *c, int32_t *out)
     return 0;
 }
 
+/* ---------- which power plan ----------
+   Many handhelds have only Balanced: then there is no row. Saved by its name, since other
+   programs add and remove plans. */
+
+#define MAX_PLANS 16
+static GUID plans[MAX_PLANS];
+static wchar_t plan_name[MAX_PLANS][40];
+static const wchar_t *plan_ch[MAX_PLANS + 1] = { L"" };
+static int nplans;
+static const GUID PLAN_BALANCED = { 0x381b4222, 0xf694, 0x41f0, { 0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e } };
+
+static void plans_list(void)
+{
+    nplans = 0;
+    for (ULONG i = 0; nplans < MAX_PLANS && i < 64; i++) {
+        wchar_t w[256] = L"", *s = w;
+        DWORD n = sizeof plans[0], sz = sizeof w - sizeof w[0];
+        if (PowerEnumerate(NULL, NULL, NULL, ACCESS_SCHEME, i, (UCHAR *)&plans[nplans], &n) != ERROR_SUCCESS) break;
+        if (PowerReadFriendlyName(NULL, &plans[nplans], NULL, NULL, (UCHAR *)w, &sz) != ERROR_SUCCESS) continue;
+        while (*s == L' ') s++;
+        lstrcpynW(plan_name[nplans], s, PH_ARRAY(plan_name[0]) - 3);
+        int k = lstrlenW(plan_name[nplans]), same = 1;
+        while (k > 0 && plan_name[nplans][k - 1] == L' ') plan_name[nplans][--k] = 0;
+        if (!k) continue;
+        for (int j = 0; j < nplans; j++) same += !lstrcmpiW(plan_name[j], plan_name[nplans]);
+        if (same > 1) ph_swprintf(plan_name[nplans] + k, 4, L" %d", same);
+        plan_ch[nplans] = plan_name[nplans];
+        nplans++;
+    }
+    plan_ch[nplans] = NULL;
+}
+
+static int plan_get(ph_ctl *c, int32_t *out)
+{
+    GUID g;
+    if (nplans < 2 || active_scheme(&g)) return -1;
+    for (int i = 0; i < nplans; i++) if (IsEqualGUID(&g, &plans[i])) { *out = i; return 0; }
+    return -1;
+}
+
+static int plan_set(ph_ctl *c, int32_t v)
+{
+    GUID g;
+    int r = -1;
+    if (v < 0 || v >= nplans) return -1;
+    LK();
+    if (!active_scheme(&g)) {
+        int had = pl_mod && IsEqualGUID(&g, &pl.now);
+        if (IsEqualGUID(&g, &plans[v])) r = 0;
+        else {
+            GUID was = pl.now;
+            if (!had) pl.orig = g;
+            pl.now = plans[v];
+            pl_mod = 1;
+            jdirty = 1;
+            journal_sync();
+            r = PowerSetActiveScheme(NULL, &plans[v]) == ERROR_SUCCESS ? 0 : -1;
+            if (r) { pl.now = was; pl_mod = had; }
+            else if (IsEqualGUID(&pl.orig, &pl.now)) pl_mod = 0;
+            jdirty = 1;
+            journal_sync();
+            if (!r) ph_watch_plan();        /* the rows' values go along */
+        }
+    }
+    UL();
+    return r;
+}
+
+static int plan_sub(const ph_ctl *c, wchar_t *b, int n)
+{
+    GUID g;
+    if (active_scheme(&g)) return TONE_DIM;
+    if (c->active && c->val < nplans && !IsEqualGUID(&g, &plans[c->val])) {
+        lstrcpynW(b, L"Another program switched it", n);
+        return TONE_BAD;
+    }
+    lstrcpynW(b, IsEqualGUID(&g, &PLAN_BALANCED) ? L"Settings here go into this plan" :
+              L"The power mode may not work in it", n);
+    return TONE_DIM;
+}
+
 static void fmt_us(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 {
     (void)c;
@@ -749,6 +851,8 @@ static ph_ctl ctls[] = {
 
     /* the first section of the System page */
     HD(L"Power", PG_SYSTEM, 10, CF_SECTION, 0),
+    { .key = "power.plan", .label = L"Power plan", .type = CT_CHOICE, .page = PG_SYSTEM, .order = 11, .flags = OPT, .choices = plan_ch,
+      .get = plan_get, .set = plan_set, .sub = plan_sub, .release = wp_release, .by_name = 1 },
     SL("power.minstate", L"Min processor state", PG_SYSTEM, 11, OPT, 0, 100, 5, 5, L"%", fmt_pct, M_THRMIN, 0),
     SL("power.maxstate", L"Max processor state", PG_SYSTEM, 12, OPT, 0, 100, 5, 100, L"%", fmt_pct, M_THRMAX, 0),
 
@@ -1038,7 +1142,8 @@ static void journal_recover(void)
     int has = active_scheme(&act) == 0, hit = 0;
     int n = jr_get(JR_ANY, JVAL, r, sizeof r) / (int)sizeof r[0];
     if (jr_get(JR_ANY, JOV, &ov, sizeof ov) != sizeof ov) ov.mod = 0;
-    if (!n && !ov.mod) n = take_over(r);
+    pl_mod = jr_get(JR_ANY, JPL, &pl, sizeof pl) == sizeof pl;
+    if (!n && !ov.mod && !pl_mod) n = take_over(r);
     for (int i = 0; i < n; i++) {
         DWORD ac, dc;
         /* a value that somebody else has changed since is theirs */
@@ -1050,7 +1155,7 @@ static void journal_recover(void)
     if (n) ph_log("winpower: restored %d settings left by an unclean exit", n);
     for (int i = 0; i < 2; i++) if (ov_theirs(i)) ov.mod &= ~(1u << i);
     ov_back();
-    if (hit) PowerSetActiveScheme(NULL, &act);
+    if (!plan_back() && hit) PowerSetActiveScheme(NULL, &act);
     jdirty = 1;
     journal_sync();
 }
@@ -1118,6 +1223,7 @@ static int wp_init(void)
     if (active_scheme(&sch)) return -1;
     int maxmhz = cpu_max_mhz();
     int hyb = g_plat.hybrid;
+    plans_list();
 
     if (hyb) {
         for (int i = 0; i < PH_ARRAY(ctls); i++) {
@@ -1141,6 +1247,7 @@ static int wp_init(void)
             ov_ctl = c;
             if (!p_set_ov && !p_set_src[0]) hide = 1;
         }
+        if (c->set == plan_set) { pl_ctl = c; c->max = nplans - 1; }
         if (c->ctx == &M_FREQ0 || c->ctx == &M_FREQ1) c->max = maxmhz;
         if (!hide && c->type != CT_HEADER) {
             int32_t v;
@@ -1170,7 +1277,7 @@ static void wp_tick(void)
     LK();
     for (int i = 0; i < ntt && !need; i++)
         if (tt[i].mod && deactivated(tt[i].owner)) need = 1;
-    if (ov.mod && deactivated(ov_ctl)) need = 1;
+    if ((ov.mod && deactivated(ov_ctl)) || (pl_mod && deactivated(pl_ctl))) need = 1;
     if (need) commit_locked();
     UL();
 }
@@ -1191,7 +1298,7 @@ static void wp_shutdown(void)
     int has = active_scheme(&act) == 0;
     for (int i = 0; i < ntt; i++) restore_touch(&tt[i], has ? &act : NULL);
     ov_back();
-    if (pending && has) PowerSetActiveScheme(NULL, &act);
+    if (!plan_back() && pending && has) PowerSetActiveScheme(NULL, &act);
     pending = 0;
     jdirty = 1;
     journal_sync();

@@ -31,6 +31,8 @@ static void *sys_fn(const wchar_t *dll, const char *name)
 #define NOFN ERROR_PROC_NOT_FOUND
 typedef const GUID *cguid;
 SYSFN(PW, BOOLEAN, FALSE, GetPwrCapabilities, (PSYSTEM_POWER_CAPABILITIES c), (c))
+SYSFN(PW, DWORD, NOFN, PowerEnumerate, (HKEY r, cguid s, cguid u, POWER_DATA_ACCESSOR a, ULONG i, UCHAR *b, DWORD *n), (r, s, u, a, i, b, n))
+SYSFN(PW, DWORD, NOFN, PowerReadFriendlyName, (HKEY r, cguid s, cguid u, cguid g, UCHAR *b, LPDWORD n), (r, s, u, g, b, n))
 SYSFN(PW, DWORD, NOFN, PowerGetActiveScheme, (HKEY r, GUID **s), (r, s))
 SYSFN(PW, DWORD, NOFN, PowerSetActiveScheme, (HKEY r, cguid s), (r, s))
 SYSFN(PW, DWORD, NOFN, PowerReadACValueIndex, (HKEY r, cguid s, cguid u, cguid g, LPDWORD v), (r, s, u, g, v))

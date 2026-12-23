@@ -87,6 +87,7 @@ struct ph_ctl {
     uint8_t            failed : 1;    /* the hardware refused val when it was applied again */
     /* a CT_CHOICE whose list depends on the monitor: saved by its text, as key@cfg_monitor */
     uint8_t            by_text : 1;
+    uint8_t            by_name : 1;   /* saved by its text too, under its own key: the list is this PC's (power plans) */
     uint8_t            old_index : 1; /* ... and a list position saved by 1.5 still means the same */
     uint8_t            held : 1;      /* ... and the file has a choice that is not offered now */
     uint8_t            two_src : 1;   /* Windows keeps a value for each power source: the row writes both (wp_sources) */

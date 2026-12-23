@@ -71,6 +71,30 @@ static void test_monitor(void)
     ph_ctl_apply(&hz, 0);
     cfg_save();
     CHECK(!wcscmp(ini_get(L"global", L"display.refresh@PNL"), L"30 Hz"));
+    /* one whose list is the PC's: its text under its own key, whatever the monitor and however it starts */
+    static const wchar_t *const plans[] = { L"Balanced", L"dock", NULL }, *const more[] = { L"Balanced", L"Vendor", L"dock", NULL };
+    ini_reset(); fresh();
+    hz.by_text = 0; hz.by_name = 1; hz.choices = plans; hz.max = 1;
+    cfg_load();
+    ph_ctl_apply(&hz, 1);
+    cfg_save();
+    CHECK(!wcscmp(ini_get(L"global", L"display.refresh"), L"dock"));
+    hz.choices = more; hz.max = 2; lstrcpyA(cfg_monitor, "TV");
+    cfg_load();
+    CHECK(hz.active && hz.val == 2);
+    hz.choices = plans; hz.max = 0;
+    cfg_load();
+    CHECK(!hz.active);
+    cfg_save();
+    CHECK(!wcscmp(ini_get(L"global", L"display.refresh"), L"dock"));
+    hz.max = 1;
+    cfg_load();
+    ph_ctl_reset(&hz);
+    cfg_save();
+    CHECK(!ini_get(L"global", L"display.refresh") || !wcscmp(ini_get(L"global", L"display.refresh"), L"d"));
+    cfg_load();
+    CHECK(!hz.active);
+    hz.by_text = 1; hz.by_name = 0;
     /* a place in the list, from 1.5: read only when it is known to mean the same */
     ini_reset(); fresh();
     ini_put(L"global", L"display.refresh", L"1");

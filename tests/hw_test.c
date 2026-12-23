@@ -229,7 +229,28 @@ static DWORD *pws(const GUID *s, const GUID *g)
 static DWORD *pw(const GUID *g) { return pws(&plan, g); }
 DWORD PowerGetActiveScheme(HKEY r, GUID **g) { *g = malloc(sizeof plan); **g = plan; return 0; }
 static int plan_sets;
-DWORD PowerSetActiveScheme(HKEY r, const GUID *g) { plan_sets++; return 0; }
+static int nplans = 1;              /* Balanced alone, or also B and C */
+static const GUID PLANS[3] = { { 0x381b4222, 0, 0, { 0 } }, { 0xbbbbbbbb, 0, 0, { 0 } }, { 0xcccccccc, 0, 0, { 0 } } };
+DWORD PowerSetActiveScheme(HKEY r, const GUID *g)
+{
+    int k = 0;
+    while (k < 3 && !IsEqualGUID(g, &PLANS[k])) k++;
+    if (k >= 3) return 2;
+    plan_sets++;
+    plan = *g;
+    return 0;
+}
+DWORD PowerEnumerate(HKEY r, const GUID *s, const GUID *u, int what, ULONG i, UCHAR *b, DWORD *n)
+{
+    if ((int)i >= nplans) return 259;
+    memcpy(b, &PLANS[i], sizeof(GUID));
+    return 0;
+}
+DWORD PowerReadFriendlyName(HKEY r, const GUID *s, const GUID *u, const GUID *g, UCHAR *b, DWORD *n)
+{
+    lstrcpyW((wchar_t *)b, s->Data1 == 0x381b4222 ? L"Balanced" : L" Quiet ");
+    return 0;
+}
 DWORD PowerReadACValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD *v) { *v = pws(s, g)[0]; return 0; }
 DWORD PowerReadDCValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD *v) { *v = pws(s, g)[1]; return 0; }
 DWORD PowerWriteACValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD v) { if (!deaf || !is_mode_guid(s)) pws(s, g)[0] = v; return 0; }
@@ -1121,6 +1142,59 @@ static void test_plan(void)
     CHECK(pw(&BOOSTM)[0] == 4 && pw(&BOOSTM)[1] == 0 && pw(&THRMAX)[0] == 0 && pw(&MAX0)[0] == 100 && pw(&FREQ0)[0] == 0 && journal() == 0);
 }
 
+/* choosing the plan itself */
+static void test_choose(void)
+{
+    ph_ctl *p = ph_ctl_find("power.plan");
+    int32_t v;
+    printf("choosing a power plan\n");
+    restart(&bk_winpower);
+    CHECK(p->flags & CF_HIDDEN);                                /* one plan: nothing to choose */
+    nplans = 3;
+    p->flags &= (uint16_t)~CF_HIDDEN;
+    p->step = 0; p->min = 0;
+    restart(&bk_winpower);
+    ph_watch_plan();
+    CHECK(!(p->flags & CF_HIDDEN) && p->max == 2 && p->def == 0 && p->by_name);
+    CHECK(!wcscmp(p->choices[1], L"Quiet") && !wcscmp(p->choices[2], L"Quiet 2"));
+    /* the rows' values go along, and all of it goes back */
+    pw(&BOOSTM)[0] = pw(&BOOSTM)[1] = 2;
+    pws(&PLANS[1], &BOOSTM)[0] = pws(&PLANS[1], &BOOSTM)[1] = 1;
+    set("power.boost", 3);
+    CHECK(set("power.plan", 1) == 0 && IsEqualGUID(&plan, &PLANS[1]) && !p->get(p, &v) && v == 1);
+    CHECK(pws(&PLANS[0], &BOOSTM)[0] == 2 && pws(&PLANS[1], &BOOSTM)[0] == 3);
+    set("power.plan", 2);
+    reset("power.plan");
+    CHECK(IsEqualGUID(&plan, &PLANS[0]) && pw(&BOOSTM)[0] == 3 && pws(&PLANS[1], &BOOSTM)[0] == 1);
+    set("power.plan", 1);
+    bk_winpower.shutdown();
+    CHECK(IsEqualGUID(&plan, &PLANS[0]) && pw(&BOOSTM)[0] == 2 && pws(&PLANS[1], &BOOSTM)[0] == 1 && journal() == 0);
+    /* a profile without one: the row went to Default on its own */
+    p->active = 0;
+    set("power.plan", 1);
+    p->active = 0;
+    bk_winpower.tick();
+    CHECK(IsEqualGUID(&plan, &PLANS[0]) && journal() == 0);
+    /* ended: the next run puts it back */
+    reset("power.boost");
+    set("power.plan", 1);
+    killed();
+    plan = PLANS[1];
+    restart(&bk_winpower);
+    CHECK(IsEqualGUID(&plan, &PLANS[0]) && journal() == 0);
+    /* another program switches: that one stays, and is what Default goes back to after the next choice */
+    set("power.plan", 1);
+    plan = PLANS[2];
+    reset("power.plan");
+    CHECK(IsEqualGUID(&plan, &PLANS[2]) && journal() == 0);
+    set("power.plan", 1);
+    bk_winpower.shutdown();
+    CHECK(IsEqualGUID(&plan, &PLANS[2]) && journal() == 0);
+    p->active = 0;
+    plan = PLANS[0];
+    nplans = 1;
+}
+
 /* the power mode's own value counts where it has one, and another plan or mode takes the rows along */
 static void test_moves(void)
 {
@@ -1492,6 +1566,7 @@ int main(void)
     test_plan();
     test_mode();
     test_moves();
+    test_choose();
     test_sources();
     test_tweaks();
     test_cppc();
