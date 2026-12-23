@@ -245,9 +245,12 @@ struct ph_uv {
     int     bad, why, down, slept;  /* the value the graphics driver or a test failed with; Windows went down with; sleep may have dropped it */
     uint8_t ok, merged;             /* set anew since Windows went down; one value took the place of several (2: none did) */
     int     before;                 /* then: the most there was */
+    int     none;                   /* a search saw no drop in watts: the chip ignores it */
     ph_ctl  row;
 };
-enum { UB_DRIVER = 1, UB_TEST, UB_DOWN, UB_OTHER };     /* UB_DOWN: Windows went down in the test; UB_OTHER: a reset of the driver or another program, so the value itself is not to blame */
+/* UB_DOWN: Windows went down in the test; UB_OTHER: a reset of the driver or another program, so the value itself is
+   not to blame; UB_ENDED: Phawx ON itself ended in the middle of the test; UB_ERRORS: Windows logged hardware errors */
+enum { UB_DRIVER = 1, UB_TEST, UB_DOWN, UB_OTHER, UB_ENDED, UB_ERRORS };
 void uv_register(ph_uv *u);
 void uv_start(void);                /* before the backends: did Windows go down with one in force? */
 int  uv_count(void);
@@ -271,10 +274,24 @@ void uv_hold(int on);               /* all of them off for a test, and back */
 int  uv_pick(const ph_uv *u, int good);     /* clear of the deepest value that held */
 void uv_text(const ph_uv *u, int v, wchar_t *b, int n);
 /* a test of undervolts leaves word, on disk, of what it tries */
-typedef struct { char key[24]; int32_t find, v, mhz, good; } uv_trying;
+enum { UT_TEST, UT_FIND, UT_CYCLE };        /* find: the undervolts in use, a search, "Cycle the clocks" */
+/* under what it failed. CUT: nothing did, the test was not finished */
+enum { UH_FULL, UH_LIGHT, UH_JUMP, UH_IDLE, UH_MEM, UH_BOTH, UH_LOG, UH_CUT };
+typedef struct { char key[24]; int32_t find, v, mhz, good, how, all; } uv_trying;    /* all: in the whole test, not the short one */
 void uv_note_try(const uv_trying *t);       /* NULL = over */
 int  uv_take(void);                 /* use what uv_offer keeps */
-void uv_offer(const ph_uv *u, int v, int good, int bad, int mhz);   /* v 0 = none */
+void uv_offer(const ph_uv *u, int v, int good, int bad, int mhz, int how, int mw, int all);  /* v 0 = none; mw: what it saved in the test, 0 = not known; all: it held the whole test */
+int  uv_failed_at(const ph_uv *u, int *mhz, int *how, int *all);   /* a value that is known to be too deep: a search need not try it again. 0 = none */
+void uv_where(int how, int mhz, wchar_t *b, int n);        /* " at 3500 MHz", " at light load" ... */
+void uv_no_effect(ph_uv *u, int none);
+void uv_logged(int bits);           /* UL_RESET, UL_CPU: found in Windows' log while undervolts are in force */
+void uv_hint_show(void);            /* the line below Power use */
+/* the first signs of too little voltage, in Windows' System log (uvlog.c) */
+enum { UL_RESET = 1, UL_CPU_ERR };
+uint64_t uv_log_now(void);
+int  uv_log_since(uint64_t t);      /* the bits of what was logged since then */
+void uv_log_watch(int on);          /* look now and then; 2: and forget what was logged until now, which a test did. Main thread */
+void uv_log_soon(void);             /* the screen went black for a moment: look in a few seconds */
 
 /* ---------- low level hardware access (hw/drv.c) ---------- */
 typedef struct ph_drv {
@@ -470,6 +487,7 @@ int  autotdp_live(const ph_ctl *c, int32_t *out); /* the value it holds it at: 1
 
 /* ---------- Test clocks (testclk.c, loads.c) ---------- */
 int  testclk_running(void);                      /* it has the clocks: nothing else may move them */
+int  testclk_cycling(void);                      /* ... but only their limits, while the user plays: no window, and the menu works */
 int  testclk_ceil_ok(int gpu, int mhz);         /* 0: it found this ceiling under a lower TDP, or on another GPU */
 int  testclk_cfg_loaded(void);                  /* 1: dropped what the test of 1.7.0 had found */
 int  testclk_open(void);                         /* its window is there */
@@ -478,8 +496,10 @@ void testclk_abort(int sleep);                   /* stop now; the clocks are bac
 void testclk_crash(void);
 void testclk_register_ctls(void);
 /* one core, all, memory copies, single reads, the GPU; from LD_VCORE on every result is checked:
-   one core (its number in place of the vendor), all, memory, the GPU. LD_GCOPY: copies in the GPU's memory */
-enum { LD_CORE, LD_CORES, LD_COPY, LD_WALK, LD_GPU, LD_VCORE, LD_VCORES, LD_VMEM, LD_VGPU, LD_GCOPY };
+   one core (its number in place of the vendor), all, memory, the GPU. LD_GCOPY: copies in the GPU's memory.
+   LD_VLIGHT: short bursts on one core; LD_VQUIET: hardly any work, on one core or on all (-1); LD_VGLIGHT: bursts on
+   the GPU; LD_VBOTH: all cores and the GPU */
+enum { LD_CORE, LD_CORES, LD_COPY, LD_WALK, LD_GPU, LD_VCORE, LD_VCORES, LD_VMEM, LD_VGPU, LD_GCOPY, LD_VLIGHT, LD_VQUIET, LD_VGLIGHT, LD_VBOTH };
 int    ld_begin(int kind, int vendor, int igpu); /* 0 = it runs */
 double ld_done(void);                            /* work done so far; LD_COPY in bytes, LD_WALK in reads */
 void   ld_end(void);
@@ -693,6 +713,7 @@ extern HWND g_main;
 extern HINSTANCE g_inst;
 enum { TOGGLE_ANY, TOGGLE_PAD };        /* wParam of WM_PH_TOGGLE: a gamepad asked for it */
 void app_tray_update(void);
+void app_front_again(void);             /* what is in front decides about the profile again: it was held back for a while */
 int  app_step(int gpu, int dir);        /* the TDP or the GPU max clock one step up or down; 0 = done */
 void app_auto_toggle(void);             /* AutoTDP on or off, in the set of values that is in force */
 void profiles_list(void);               /* the Settings page opens: which profiles there are */

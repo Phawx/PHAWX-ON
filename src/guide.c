@@ -49,7 +49,8 @@ static const char help[] =
     H("cpu.co*", "Further down saves power; too far and Windows stops")
     H("uv.part", "What the search below lowers the voltage of")
     H("uv.find", "Saves power at the same speed. The PC may crash in it")
-    H("uv.test", "Checks what you have set, under full load")
+    H("uv.test", "Full load, light load and idle, about 3 min for each")
+    H("uv.cycle*", "Until you stop it. Play, or leave the PC alone")
     H("cpu.turbo_e", "Lower saves power; background work takes longer")
     H("cpu.turbo_p", "Lower saves power; too low and busy scenes stutter")
     H("cpu.turbo_*", "The top clock with so many cores busy. Lower saves")
@@ -65,8 +66,9 @@ static const char help[] =
     H("cpu.het_down", "Lower saves power: P-cores go to sleep sooner")
     H("cpu.het_pinit", "Lower saves power: P-cores wake up at a lower clock")
     H("cpu.het_efloor", "Lower saves power: E-cores slow down beside P-cores")
-    H("auto.testclk", "Finds the clocks that waste power, for AutoTDP. 4 min")
+    H("auto.testclk", "Finds the clocks that waste power, for AutoTDP. 3 min")
     H("auto.testforget", "AutoTDP saves less until you test again")
+    H("auto.sweet", "To play without AutoTDP. Above it speed costs much more")
     H("auto.tolerance", "Higher saves power; the FPS may fall this far short")
     H("auto.raise", "Lower saves power; a drop in FPS lasts longer")
     H("auto.lower", "Higher saves power sooner; too high can cause dips")
@@ -183,8 +185,9 @@ static int no_gpu(void) { return shown("gpu.igpufix") && !used("gpu.igpufix"); }
 static int no_test(void) { return shown("auto.testclk") && !shown("auto.testforget"); }
 static int no_uv(void)
 {
-    for (int i = 0; i < uv_count(); i++) if (used(uv_at(i)->key)) return 0;
-    return shown("uv.find") && !shown("uv.offer");
+    int left = 0;
+    for (int i = 0; i < uv_count(); i++) if (used(uv_at(i)->key)) return 0; else left |= !uv_at(i)->none;
+    return left && shown("uv.find") && !shown("uv.offer");
 }
 
 static const struct { int (*open)(void); const wchar_t *next; const char *key; uint8_t page; } steps[] = {
@@ -237,6 +240,7 @@ ph_ctl guide_row = { .key = "app.start", .label = L"Get started", .type = CT_ACT
 /* each time the menu looks at its rows */
 void guide_update(void)
 {
+    uv_hint_show();
     int n, k = cfg_get_int("global", "app.started", 0) ? -1 : next_step(&n);
     back = k == 0 && drv_came_back();
     if (k < 0) guide_row.flags |= CF_HIDDEN;

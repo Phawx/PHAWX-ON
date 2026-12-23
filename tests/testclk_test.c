@@ -17,7 +17,7 @@ static int fails, checks;
 /* ---------- a chip ---------- */
 
 static struct {
-    int cpu_end, cpu_all, gpu_end, gpu_tdp, unc_end;    /* the clocks they really get to */
+    int cpu_end, cpu_all, gpu_end, unc_end;    /* the clocks they really get to */
     int deaf_cpu, deaf_gpu, no_power, no_gpu_load;
     int cap_cpu, cap_gpu, cap_unc, tdp;
     int temp, stop_at;                                  /* ms after which the user presses Stop */
@@ -27,7 +27,13 @@ static struct {
     int gauge, lag;                                     /* only the battery's gauge is there; ms the reading lags behind */
     int busy_from, busy_to, busy_pct, busy_every;       /* another program, in ms */
     int own_unc, own_turbo;                             /* the user's limits in the chip */
-    int uv, uv_top, uv_mid, uv_one, down;               /* the undervolt; how deep it goes at most clocks, at 70 %, with one core; Windows goes down */
+    int uv, uv_top, uv_mid, uv_one, down;               /* the undervolt; how deep it goes at most clocks, between 3000 and 4000, with one core; Windows goes down */
+    int uv_light, light_from;                           /* ... in short bursts of one core from this clock on */
+    int uv_idle, uv_jump, uv_both, uv_log;              /* ... next to idle, when the clock jumps, with the GPU beside it, before Windows logs an error */
+    int uv_deaf, no_mhz;                                /* it takes the undervolt and ignores it; no clock can be read */
+    int uv_ms;                                          /* how long it takes to show */
+    int mid_lo, mid_hi;                                 /* where uv_mid counts */
+    int flat_at;                                        /* ms after which the battery is down to 20 % */
     int mclk;
 } m;
 static double T, work, noise = 1, slow_mw;
@@ -41,8 +47,13 @@ static double busy(void)
     return m.busy_pct && t >= m.busy_from && t < m.busy_to ? m.busy_pct / 100.0 : 0;
 }
 
+static double real_c, real_g;            /* the clocks they run at now */
+static int uv2_v;                        /* the iGPU's undervolt, where a case has two rows */
+static double less(int mv) { return m.uv_deaf ? 1 : pow(1 + mv / 1000.0, 2); }     /* of a volt or so */
+
 static double part(double *rate, double *gpu_mw, double scale)
 {
+    const int k = kind == LD_VCORES || kind == LD_VBOTH ? LD_CORES : kind == LD_VCORE || kind == LD_VLIGHT ? LD_CORE : kind == LD_VGPU ? LD_GPU : kind;
     double cpu = m.deaf_cpu ? 5000 : m.cap_cpu, gpu = m.deaf_gpu ? 2000 : m.cap_gpu, u = fmin(m.cap_unc, m.unc_end);
     double p = 2000 + 300 * u / 1000;
     if (m.own_unc) u = fmin(u, m.own_unc);
@@ -50,23 +61,25 @@ static double part(double *rate, double *gpu_mw, double scale)
     *rate = *gpu_mw = 0;
     cpu *= scale; gpu *= scale;
     if (kind >= 0) p += m.awake;
-    if (kind == LD_CORE) { cpu = fmin(cpu, m.cpu_end); *rate = cpu; p += 1000 * cpu / 1000 * pow(0.7 + fmax(0, cpu - 1400) * 0.00015, 2); }
-    if (kind == LD_CORES) {
+    if (k == LD_CORE) { cpu = fmin(cpu, m.cpu_end); *rate = cpu; p += 1000 * cpu / 1000 * pow(0.7 + fmax(0, cpu - 1400) * 0.00015, 2) * less(m.uv) * (kind == LD_VLIGHT ? 0.1 : 1); }
+    if (k == LD_CORES) {
         cpu = fmin(cpu, m.cpu_all);
         *rate = cpu * 8;
-        p += 8 * (300 + 900 * cpu / 1000 * pow(0.7 + fmax(0, cpu - 1600) * 0.00018, 2));
+        p += 8 * (300 + 900 * cpu / 1000 * pow(0.7 + fmax(0, cpu - 1600) * 0.00018, 2) * less(m.uv));
     }
-    if (kind == LD_GPU) {
-        gpu = fmin(gpu, m.real || m.tdp > 15000 ? m.gpu_end : m.gpu_tdp);
+    real_c = k == LD_CORE || k == LD_CORES ? cpu : 0;
+    real_g = kind == LD_VGLIGHT ? fmin(gpu, m.gpu_end) : 0;
+    if (k == LD_GPU || kind == LD_VBOTH) {
+        gpu = fmin(gpu, m.gpu_end);
         if (m.fade) gpu = fmin(gpu, m.gpu_end - m.fade * T / 1000);
-        *rate = gpu;
-        *gpu_mw = 1200 + (m.heavy ? m.heavy : 100) * 60.0 * gpu / 1000 * pow(0.65 + fmax(0, gpu - 900) * 0.0004, 2);
+        *rate = real_g = gpu;
+        *gpu_mw = 1200 + (m.heavy ? m.heavy : 100) * 60.0 * gpu / 1000 * pow(0.65 + fmax(0, gpu - 900) * 0.0004, 2) * less(uv2_v);
         p += *gpu_mw;
     }
     if (kind == LD_COPY) *rate = 90e9 * fmin(1, u / (m.unc_end * 0.8));
     if (kind == LD_WALK) *rate = 1e9 / (60 + 30000.0 / u);
     if (kind == LD_GCOPY) *rate = 400e9 * fmin(1, m.mclk / 9000.0);
-    if (kind >= LD_VCORE && kind != LD_GCOPY) *rate = 100;
+    if (kind == LD_VMEM || kind == LD_VQUIET || kind == LD_VGLIGHT) *rate = 100;
     return p;
 }
 
@@ -84,15 +97,50 @@ static double draw(double *rate)
     return p;
 }
 
-/* too little voltage: at which clocks it shows */
+/* too little voltage: at which of the clocks it really runs at, and in what state, it shows */
+static int jumped;
 static int unstable(void)
 {
-    if (kind == LD_VCORES) { int mid = m.cap_cpu > 3000 && m.cap_cpu < 4000; return m.uv < (mid ? m.uv_mid : m.uv_top); }
+    double x;
+    draw(&x);
+    if (kind == LD_VCORES || kind == LD_VBOTH)
+        return m.uv < (real_c > m.mid_lo && real_c < m.mid_hi ? m.uv_mid : m.uv_top) || (kind == LD_VBOTH && m.uv < m.uv_both) || (jumped > 3 && m.uv < m.uv_jump);
+    if (kind == LD_VLIGHT) return real_c >= m.light_from && m.uv < m.uv_light;
+    if (kind == LD_VQUIET) return m.uv < m.uv_idle;
     return kind == LD_VCORE && m.uv < m.uv_one;
 }
+static int battery = -1;                 /* %, -1 = plugged in */
 static jmp_buf bsod;
+static int bad_ms, logged, log_after;
+#define F_N_TEST 6
+int ph_core_aperf(int *mhz, int max)
+{
+    double x;
+    if (m.no_mhz) return -1;
+    draw(&x);
+    for (int i = 0; i < 8 && i < max; i++) mhz[i] = kind == LD_VCORES || kind == LD_VBOTH || (i == ld_core && (kind == LD_VCORE || kind == LD_VLIGHT)) ? (int)real_c : kind == LD_VQUIET ? (int)fmin(m.cap_cpu, m.cpu_end) : 0;
+    return 8;
+}
+int ph_igpu_read(int *mhz, int *pct) { double x; if (m.no_mhz) return -1; draw(&x); *mhz = (int)real_g; *pct = 50; return 0; }
+/* Windows' log: an error of the processor now, if there has been one, then an old one */
+int ph_winlog(const wchar_t *channel, const wchar_t *query, int max, int (*got)(void *, const wchar_t *), void *ctx)
+{
+    SYSTEMTIME s;
+    wchar_t x[512];
+    (void)query; (void)max;
+    CHECK(!lstrcmpW(channel, L"System"));
+    GetSystemTime(&s);
+    for (int i = logged ? 0 : 1; i < 2; i++) {
+        _snwprintf(x, 512, L"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='%ls' Guid='{c26c4f3c-3f66-4e99-8f8a-39405cfed220}'/>"
+                   L"<EventID>%d</EventID><TimeCreated SystemTime='%04d-%02d-%02dT%02d:%02d:%02d.1234567Z'/></System></Event>", logged == 2 ? L"Display" : L"Microsoft-Windows-WHEA-Logger",
+                   logged == 2 ? 4101 : 19, s.wYear - i, s.wMonth, s.wDay, s.wHour, s.wMinute, s.wSecond);
+        if (got(ctx, x)) break;
+    }
+    logged = 0;
+    return 1;
+}
 
-int  ld_begin(int k, int v, int i) { (void)i; if ((k == LD_GPU || k == LD_GCOPY) && m.no_gpu_load) return -1; kind = k; ld_core = v; errors = 0; work = 1; return 0; }
+int  ld_begin(int k, int v, int i) { (void)i; if ((k == LD_GPU || k == LD_GCOPY) && m.no_gpu_load) return -1; kind = k; ld_core = v; errors = 0; work = 1; jumped = 0; bad_ms = 0; return 0; }
 double ld_done(void) { return work; }
 void ld_end(void) { kind = -1; }
 void ld_abandon(void) { }
@@ -109,7 +157,10 @@ static void t_sleep(DWORD ms)
     slow_mw = m.lag ? slow_mw + (p - slow_mw) * (1 - exp(-(double)ms / m.lag)) : p;
     T += ms;
     work += r * (1 - busy()) * ms / 1000.0 * (1 + nr() * 0.004 * noise);
-    if (unstable() && !errors) { errors = 1; if (m.down) longjmp(bsod, 1); }
+    if (unstable()) bad_ms += (int)ms;
+    if (bad_ms > m.uv_ms && !errors) { errors = 1; if (m.down) longjmp(bsod, 1); }
+    if ((kind == LD_VCORES && m.uv < m.uv_log) || (log_after && T > log_after)) logged = 1;
+    if (m.flat_at && T > m.flat_at) battery = 20;
     if (m.stop_at && T > m.stop_at) { testclk_nav(IN_BACK); m.stop_at = 0; }
 }
 double ph_qpc_ms(void) { return T; }
@@ -124,6 +175,8 @@ static HANDLE t_thread(LPSECURITY_ATTRIBUTES a, SIZE_T s, LPTHREAD_START_ROUTINE
     return CreateThread(a, s, dummy, NULL, fl, id);
 }
 /* a window without a screen: the machine that runs this may have none */
+static BOOL t_battery(SYSTEM_POWER_STATUS *b) { memset(b, 0, sizeof *b); b->ACLineStatus = battery < 0; b->BatteryLifePercent = (BYTE)(battery < 0 ? 100 : battery); return TRUE; }
+#define GetSystemPowerStatus t_battery
 static HWND t_window(DWORD ex, LPCWSTR c, LPCWSTR n, DWORD st, int x, int y, int w, int h, HWND p, HMENU mn, HINSTANCE i, LPVOID l)
 {
     (void)ex; (void)p;
@@ -140,6 +193,8 @@ static HWND t_window(DWORD ex, LPCWSTR c, LPCWSTR n, DWORD st, int x, int y, int
 /* ---------- the rest of the app ---------- */
 
 ph_platform g_plat = { .on_ac = 1 };
+HWND g_main;
+void app_front_again(void) {}
 void ph_log(const char *f, ...) { va_list a; va_start(a, f); if (getenv("V")) { vprintf(f, a); putchar('\n'); } va_end(a); }
 int ph_swprintf(wchar_t *b, int n, const wchar_t *f, ...) { va_list a; va_start(a, f); int r = _vsnwprintf(b, (size_t)n, f, a); va_end(a); b[n - 1] = 0; return r; }
 int ph_snprintf(char *b, int n, const char *f, ...) { va_list a; va_start(a, f); int r = _vsnprintf(b, (size_t)n, f, a); va_end(a); b[n - 1] = 0; return r; }
@@ -218,7 +273,7 @@ int ph_power_read(ph_power *p)
     return 0;
 }
 
-static int s_cpu(ph_clk *d, int v) { CHECK(v >= d->min_mhz && v <= d->max_mhz); m.cap_cpu = v; sets++; return 0; }
+static int s_cpu(ph_clk *d, int v) { CHECK(v >= d->min_mhz && v <= d->max_mhz); m.cap_cpu = v; sets++; jumped += kind == LD_VCORES; return 0; }
 static int s_gpu(ph_clk *d, int v) { CHECK(v >= d->min_mhz && v <= d->max_mhz); m.cap_gpu = v; sets++; return 0; }
 static int s_unc(ph_clk *d, int v) { CHECK(v >= d->min_mhz && v <= d->max_mhz); m.cap_unc = v; sets++; return 0; }
 static int r_c(ph_clk *d) { m.cap_cpu = d->max_mhz; resets++; return 0; }
@@ -227,7 +282,7 @@ static int r_u(ph_clk *d) { m.cap_unc = d->max_mhz; resets++; return 0; }
 static ph_clk k_cpu = { .name = L"c", .min_mhz = 400, .max_mhz = 5100, .step_mhz = 100, .set_max = s_cpu, .reset = r_c };
 static ph_clk k_gpu = { .name = L"g", .min_mhz = 400, .max_mhz = 2800, .step_mhz = 50, .set_max = s_gpu, .reset = r_g };
 static int g_held(ph_clk *d) { double r; (void)d; draw(&r); return card_held ? HB_POWER : 0; }
-static int g_cur(ph_clk *d, int *mhz) { (void)d; *mhz = m.deaf_gpu ? 2000 : m.cap_gpu; return 0; }
+static int g_cur(ph_clk *d, int *mhz) { double x; (void)d; draw(&x); *mhz = (int)real_g; return 0; }
 static const unsigned int mem_list[] = { 10500, 9500, 5000, 810 };
 static int s_mem(ph_clk *d, int v) { (void)d; m.mclk = v; return 0; }
 static int r_mem(ph_clk *d) { (void)d; m.mclk = 10500; return 0; }
@@ -243,25 +298,27 @@ ph_clk *ph_gpu_clk_at(int i) { return i ? NULL : &k_gpu; }
 ph_clk *ph_unc_clk(void) { return has_unc ? &k_unc : NULL; }
 
 static int st_plain(ph_ctl *c, int32_t v) { (void)c; (void)v; return 0; }
-static int st_tdp(ph_ctl *c, int32_t v) { (void)c; m.tdp = v; return 0; }
+static int tdp_sets;
+static int st_tdp(ph_ctl *c, int32_t v) { (void)c; m.tdp = v; tdp_sets++; return 0; }
 static int gt_tdp(ph_ctl *c, int32_t *v) { (void)c; *v = m.tdp; return 0; }
 static int st_fix(ph_ctl *c, int32_t v) { (void)c; k_gpu.off = !v; return 0; }
 static int st_turbo(ph_ctl *c, int32_t v) { (void)c; m.own_turbo = v; return 0; }
 static int st_unc(ph_ctl *c, int32_t v) { (void)c; m.own_unc = v; return 0; }
 static int eager_n, eager[8];     /* what was set of the user's EPP and Calm CPU, in that order */
 static int st_eager(ph_ctl *c, int32_t v) { if (eager_n < 8) eager[eager_n++] = (c->type == CT_TOGGLE ? 1000 : 0) + v; return 0; }
-enum { T_CC, T_CF, T_GC, T_GF, T_UC, T_UF, T_FIX, T_TDP, T_CM, T_TURBO, T_UNC, T_EPP, T_CALM, T_TCTL, T_N };
+enum { T_CC, T_CF, T_GC, T_GF, T_UC, T_UF, T_FIX, T_TDP, T_CM, T_TURBO, T_UNC, T_EPP, T_CALM, T_TCTL, T_GM, T_N };
 static int applied;
 static int st_own(ph_ctl *c, int32_t v) { (void)c; (void)v; applied++; return 0; }
 #define SL(k, mx) { .key = k, .type = CT_SLIDER, .max = mx, .set = st_plain }
 static ph_ctl tab[T_N] = {
     SL("auto.cpuceil", 5100), SL("auto.cpufloor", 5100), SL("auto.gpuceil", 2800), SL("auto.gpufloor", 2800), SL("auto.uncceil", 4000),
     SL("auto.uncfloor", 4000), { .key = "gpu.igpufix", .type = CT_TOGGLE, .max = 1, .set = st_fix },
-    { .key = "cpu.tdp", .min = 4000, .max = 60000, .ask = 30000, .set = st_tdp, .get = gt_tdp, .def = 15000 },
+    { .key = "cpu.tdp", .min = 4000, .max = 60000, .ask = 40000, .set = st_tdp, .get = gt_tdp, .def = 30000 },
     { .key = "auto.cpumax", .type = CT_SLIDER, .max = 5100, .set = st_own },
     { .key = "cpu.turbo_p", .type = CT_SLIDER, .max = 5100, .set = st_turbo }, { .key = "cpu.uncmax", .type = CT_SLIDER, .max = 4000, .set = st_unc },
     { .key = "power.epp", .type = CT_SLIDER, .max = 100, .set = st_eager }, { .key = "power.calm", .type = CT_TOGGLE, .max = 1, .set = st_eager },
     { .key = "cpu.tctl", .type = CT_SLIDER, .min = 45, .max = 100, .set = st_plain },
+    SL("auto.gpumax", 2800),
 };
 /* the test may only just have allowed this GPU, and its rows are written after this */
 void autotdp_limits_of_gpu(void) { lim_calls += !k_gpu.off && !tab[T_GC].active && !tab[T_GF].active ? 1 : 100; }
@@ -270,15 +327,15 @@ ph_ctl *ph_tdp_ctl(void) { return &tab[T_TDP]; }
 int ph_ctl_apply(ph_ctl *c, int32_t v) { int r = c->set(c, v); if (!r) { c->val = v; c->active = 1; } return r; }
 void ph_ctl_reset(ph_ctl *c) { c->active = 0; c->val = c->def; if (c->release) c->release(c); else c->set(c, c->def); }
 void ph_register_ctls(ph_ctl *c, int n) { (void)c; (void)n; }
-static ph_ctl *quick[4];          /* undervolt.c: its row, the question after a crash, the value it offers */
+static ph_ctl *quick[6];          /* undervolt.c: its row, the question after a crash, the value it offers, the line below Power use */
 static int n_quick;
-void ph_register_ctl(ph_ctl *c) { if (n_quick < 4) quick[n_quick++] = c; }
+void ph_register_ctl(ph_ctl *c) { if (n_quick < 6) quick[n_quick++] = c; }
 
 static void chip(void)
 {
     memset(&m, 0, sizeof m);
-    m.cpu_end = 4630; m.cpu_all = 3900; m.gpu_end = 2230; m.gpu_tdp = 1500; m.unc_end = 3400;
-    m.tdp = 15000;
+    m.cpu_end = 4630; m.cpu_all = 3900; m.gpu_end = 2230; m.unc_end = 3400;
+    m.tdp = 30000; m.real = 1; m.mid_lo = 3000; m.mid_hi = 4000;
     m.cap_cpu = 5100; m.cap_gpu = 2800; m.cap_unc = 4000;
     for (int i = 0; i < T_N; i++) { tab[i].active = 0; tab[i].val = tab[i].def; }
     k_gpu.off = k_gpu.fixed = has_unc = has_mem = 0;
@@ -290,7 +347,7 @@ static void chip(void)
     T = 1000;
 }
 
-static int tdp0 = 15000;
+static int tdp0 = 30000;
 static double go(void)
 {
     double t = T;
@@ -323,32 +380,39 @@ static void more(void)
     for (int w = 5; w <= 20; w += 5) for (int h = 100; h <= 220; h += 40) for (int read = 0; read < 2; read++) {
         chip(); k_gpu.fixed = k_gpu.off = m.real = 1; m.heavy = h; tdp0 = m.tdp = w * 1000; g_plat.on_ac = 0;
         if (read) k_gpu.cur = g_cur;
-        go(); g_plat.on_ac = 1; tdp0 = 15000;
+        go(); g_plat.on_ac = 1; tdp0 = 30000;
         CHECK(V(T_FIX) == 1 || (w == 5 && find(L"GPU: could not be tested, the TDP is too low")));
         CHECK(!V(T_GC) && !(w == 5 && V(T_CC) && V(T_CC) < 4500));     /* and what the TDP ends is not where the chip ends */
         chip(); k_gpu.fixed = k_gpu.off = m.real = 1; m.heavy = h; tdp0 = m.tdp = w * 1000; m.deaf_gpu = 1; g_plat.on_ac = 0;
         if (read) k_gpu.cur = g_cur;
-        go(); g_plat.on_ac = 1; tdp0 = 15000;
+        go(); g_plat.on_ac = 1; tdp0 = 30000;
         CHECK(!V(T_FIX));
     }
-    /* what a low TDP found holds for that TDP */
-    chip(); m.real = 1; m.heavy = 160; tab[T_TDP].ask = 20000; testclk_register_ctls(); go();
-    int c = V(T_GC);
-    CHECK(c && c < 2200 && testclk_ceil_ok(1, c) && !strncmp(cfg_of("tc.result"), "2 20000 ", 8));
-    T += 5000; ph_ctl_apply(&tab[T_TDP], 21000); CHECK(testclk_ceil_ok(1, c));
-    T += 5000; ph_ctl_apply(&tab[T_TDP], 30000); CHECK(!testclk_ceil_ok(1, c) && testclk_ceil_ok(1, c - 50) && testclk_ceil_ok(1, 0));
-    rec_read(); T += 5000; CHECK(!testclk_ceil_ok(1, c));                   /* also after a restart of the program */
-    CHECK(testclk_ceil_ok(0, V(T_CC)) == 0);
-    T += 5000; ph_ctl_apply(&tab[T_TDP], 15000); CHECK(testclk_ceil_ok(1, c));
+    /* where the TDP ends an iGPU is not where the chip ends: no ceiling, and it is said. The sweet spot is there all the same */
+    chip(); m.heavy = 160; tdp0 = m.tdp = 15000; go();
+    CHECK(!V(T_GC) && V(T_GF) && find(L"the TDP is too low") && rec.hi && !strncmp(cfg_of("tc.result"), "3 15000 ", 8) && find(L"your TDP of 15 W"));
+    tdp0 = 30000;
+    /* a CPU's holds for the TDP it was found at */
+    chip(); tdp0 = m.tdp = 20000; go(); tdp0 = 30000;
+    int c = V(T_CC);
+    CHECK(c && testclk_ceil_ok(0, c));
+    T += 5000; ph_ctl_apply(&tab[T_TDP], 21000); CHECK(testclk_ceil_ok(0, c));
+    T += 5000; ph_ctl_apply(&tab[T_TDP], 30000); CHECK(!testclk_ceil_ok(0, c) && testclk_ceil_ok(0, c - 100) && testclk_ceil_ok(0, 0));
+    rec_read(); T += 5000; CHECK(!testclk_ceil_ok(0, c));                   /* also after a restart of the program */
+    /* the GPU's does not depend on it any more, but on which GPU it is */
+    T += 5000; ph_ctl_apply(&tab[T_TDP], 15000); CHECK(testclk_ceil_ok(0, c));
+    chip(); go(); c = V(T_GC); CHECK(c && testclk_ceil_ok(1, c)); T += 5000; ph_ctl_apply(&tab[T_TDP], 40000); CHECK(testclk_ceil_ok(1, c)); ph_ctl_reset(&tab[T_TDP]);
+    /* 1.8.0 could have stored one that the TDP had made: an iGPU's from then does not count, a card's does */
+    static const char *const v2[] = { "2 20000 20261222 1200 3000 600 1500 0 0 0 0 g", "2 20000 20261222 1200 3000 600 1500 0 0 0 1 g" };
+    for (int i = 0; i < 2; i++) { char o[200]; lstrcpynA(o, cfg_of("tc.result"), 200); cfg_set_str("global", "tc.result", v2[i]); rec_read(); CHECK(rec.ver == 2 && !lstrcmpW(rec.gpu, L"g") && testclk_ceil_ok(1, 1500) == i); cfg_set_str("global", "tc.result", o); rec_read(); }
     k_gpu.name = L"another"; CHECK(!testclk_ceil_ok(1, c) && testclk_ceil_ok(0, V(T_CC))); k_gpu.name = L"g";
     wchar_t b[64];
-    fmt_when(NULL, 0, b, 64); CHECK(wcsstr(b, L"TDP 20 W")); rows[R_GPU].fmt(&rows[R_GPU], 0, b, 64); CHECK(wcsstr(b, L" to "));
+    fmt_when(NULL, 0, b, 64); CHECK(wcsstr(b, L"TDP 30 W")); rows[R_GPU].fmt(&rows[R_GPU], 0, b, 64); CHECK(wcsstr(b, L" to "));
     CHECK(!(rows[R_FORGET].flags & CF_HIDDEN) && (rows[R_HINT].flags & CF_HIDDEN));
     rows[R_FORGET].set(&rows[R_FORGET], 1);
     CHECK(!V(T_GC) && !V(T_CC) && !V(T_CF) && !cfg_of("tc.result")[0] && (rows[R_FORGET].flags & CF_HIDDEN) && testclk_ceil_ok(1, c));
-    tab[T_TDP].ask = 30000; testclk_register_ctls();
     /* a TDP that cannot be read: no end of the GPU is known to be its own */
-    chip(); m.real = 1; m.heavy = 160; tab[T_TDP].flags |= CF_HIDDEN; go(); tab[T_TDP].flags = 0;
+    chip(); m.heavy = 160; tab[T_TDP].flags |= CF_HIDDEN; go(); tab[T_TDP].flags = 0;
     CHECK(!V(T_GC) && V(T_CC) && find(L"cannot be read"));
     /* a graphics card at its own power limit, and one that is not */
     for (int w = 5000; w <= 60000; w += 55000) {
@@ -403,7 +467,7 @@ static int uv_dead(ph_uv *u) { (void)u; return uv_lost; }
 static ph_uv k_uv = { .key = "cpu.uv", .label = L"CPU undervolt", .unit = L"mV", .deepest = -200, .step = 5, .stage = 25, .put = uv_hw, .gone = uv_dead };
 
 /* the iGPU's, where a case has two rows */
-static int uv2_v, uv2_puts, two;
+static int uv2_puts, two;
 static int uv2_hw(ph_uv *u, int v) { (void)u; uv2_v = v; uv2_puts++; return 0; }
 static ph_uv k_uv2 = { .key = "gpu.uv", .label = L"iGPU undervolt", .unit = L"mV", .deepest = -200, .step = 5, .stage = 25, .put = uv2_hw,
                        .load = UL_GPU, .vendor = 0x1002, .igpu = 1 };
@@ -434,7 +498,7 @@ static int search(int act)
     if (setjmp(bsod)) {
         /* what a restart does to this window */
         kind = -1; c_cpu = c_gpu = c_unc = c_mem = NULL; n_mine = 0;
-        m.cap_cpu = 5100; m.tdp = 15000;
+        m.cap_cpu = 5100; m.tdp = 30000;
         CloseHandle(worker_h); worker_h = NULL;
         InterlockedExchange(&state, TC_DONE);
         testclk_nav(IN_BACK);
@@ -450,7 +514,7 @@ static int search(int act)
 
 static void uv_chip(void)
 {
-    chip(); m.uv_top = -100; m.uv_mid = -72; m.uv_one = -88; m.down = 0;
+    chip(); m.uv_top = -100; m.uv_mid = -72; m.uv_one = m.uv_light = -88; m.uv_idle = m.uv_jump = m.uv_both = m.uv_log = -999; m.down = 0; logged = 0;
     memset(jr, 0, sizeof jr);
     memset(&k_uv.row, 0, sizeof k_uv.row);
     memset(&k_uv2.row, 0, sizeof k_uv2.row);
@@ -545,9 +609,9 @@ static void after_a_failure(void)
     uv_chip(); ph_ctl_apply(&k_uv.row, -60); uv_slept(); uv_lost = 1; uv_check(); CHECK(!k_uv.bad && m.uv == -60); uv_lost = 0;
     /* an iGPU whose clock cannot be set ran at one clock, and that is what the page says */
     uv_chip(); k_gpu.off = k_gpu.fixed = 1; rows[R_PART].val = 1;
-    CHECK(search(R_FIND) && why == END_FOUND && find(L"at one clock only") && find(L"turn on iGPU clock control") && !find(L"every clock at")); testclk_nav(IN_BACK);
+    CHECK(search(R_FIND) && why == END_FOUND && find(L"held at 2230 MHz at full load") && find(L"turn on iGPU clock control")); testclk_nav(IN_BACK);
     k_gpu.off = 0;
-    CHECK(search(R_FIND) && why == END_FOUND && find(L"passed at every clock") && !find(L"one clock only")); testclk_nav(IN_BACK);
+    CHECK(search(R_FIND) && why == END_FOUND && find(L"held from 400 to 2230 MHz") && !find(L"chose")); testclk_nav(IN_BACK);
     rows[R_PART].val = 0;
 }
 
@@ -576,7 +640,7 @@ static void from_170(void)
         }
     }
     chip(); cfg_set_str("global", "tc.result", "1"); testclk_register_ctls(); testclk_cfg_loaded();
-    go(); CHECK(V(T_CC) && cfg_of("tc.result")[0] == '2' && !testclk_cfg_loaded() && !old_test);
+    go(); CHECK(V(T_CC) && cfg_of("tc.result")[0] == '3' && !testclk_cfg_loaded() && !old_test);
 }
 
 static void undervolts(void)
@@ -586,7 +650,7 @@ static void undervolts(void)
     /* it goes down until the clock that takes the least fails, and keeps away from that */
     uv_chip(); allow = quick[1]; offer = quick[2];
     double t = T;
-    CHECK(search(R_FIND) && why == END_FOUND && u_good == -70 && u_bad == -80 && u_mhz == 3500);
+    CHECK(search(R_FIND) && why == END_FOUND && u_good == -70 && u_bad == -80 && u_mhz > 3000 && u_mhz < 4000);
     printf("  -70 mV held, -80 failed at %d MHz, uses %d, in %.0f s\n", u_mhz, u_found, (T - t) / 1000);
     CHECK(u_found == -45 && m.uv == 0 && !k_uv.row.active && !(offer->flags & CF_HIDDEN));       /* nothing before the yes */
     testclk_nav(IN_LEFT); testclk_nav(IN_OK);
@@ -595,26 +659,26 @@ static void undervolts(void)
     CHECK(search(R_FIND)); testclk_nav(IN_OK);
     CHECK(m.uv == -45 && !(offer->flags & CF_HIDDEN)); uv_forget(); CHECK(offer->flags & CF_HIDDEN);
     /* the check of what is in use */
-    CHECK(search(R_UTEST) && why == END_HELD && find(L"passed") && m.uv == -45); testclk_nav(IN_BACK);
+    CHECK(search(R_UTEST) && why == END_HELD && find(L"held from 400 to") && find(L"light load up to 4630 MHz") && m.uv == -45); testclk_nav(IN_BACK);
     ph_ctl_apply(&k_uv.row, -80);
-    CHECK(search(R_UTEST) && why == END_FAILED && find(L"3500 MHz") && m.uv == 0 && k_uv.bad == -80 && !(allow->flags & CF_HIDDEN)); testclk_nav(IN_BACK);
+    CHECK(search(R_UTEST) && why == END_FAILED && find(L"gave wrong results at 3") && m.uv == 0 && k_uv.bad == -80 && !(allow->flags & CF_HIDDEN)); testclk_nav(IN_BACK);
     k_uv.row.set(&k_uv.row, -80); CHECK(m.uv == 0);                         /* a profile or the charger does not bring it back */
     begins(0); CHECK(m.uv == 0 && k_uv.bad == -80);                         /* nor a new start */
     ph_ctl_apply(&k_uv.row, -50); CHECK(m.uv == -50 && !k_uv.bad && (allow->flags & CF_HIDDEN));
     /* a core that fails only when it runs alone */
-    uv_chip(); m.uv_mid = -150; m.uv_top = -150; m.uv_one = -55;
+    uv_chip(); m.uv_mid = -150; m.uv_top = -150; m.uv_light = -55;
     CHECK(search(R_FIND) && u_good == -50 && u_core == 1); testclk_nav(IN_BACK);
     /* nothing to gain, and a PC that is wrong without one */
     uv_chip(); m.uv_mid = -15; CHECK(search(R_FIND) && why == END_NOROOM && m.uv == 0); testclk_nav(IN_BACK);
     uv_chip(); m.uv_top = m.uv_mid = 5; CHECK(search(R_FIND) && why == END_UNSOUND && m.uv == 0); testclk_nav(IN_BACK);
     /* Stop */
-    uv_chip(); ph_ctl_apply(&k_uv.row, -30); m.stop_at = 60000; CHECK(search(R_FIND) && why == END_USER && m.uv == -30 && find(L"Nothing was changed")); testclk_nav(IN_BACK);
+    uv_chip(); ph_ctl_apply(&k_uv.row, -30); m.stop_at = 60000; CHECK(search(R_FIND) && why == END_USER && m.uv == -30 && find(L"held so far")); testclk_nav(IN_BACK);
     /* Windows goes down: the next start blames that value, offers one with room, and sets nothing */
     uv_chip(); m.down = 1; CHECK(!search(R_FIND));
     begins(1);
     CHECK(!uv_waiting() && m.uv == 0 && !(offer->flags & CF_HIDDEN) && (allow->flags & CF_HIDDEN));
     wchar_t b[80];
-    offer->sub(offer, b, 80); CHECK(wcsstr(b, L"70 mV held") && wcsstr(b, L"80 mV failed at 3500 MHz"));
+    offer->sub(offer, b, 80); CHECK(wcsstr(b, L"70 mV held") && wcsstr(b, L"80 mV failed") && !wcsstr(b, L"5100"));
     begins(0); CHECK(!(offer->flags & CF_HIDDEN));
     offer->set(offer, 1); CHECK(m.uv == -45 && k_uv.row.val == -45 && (offer->flags & CF_HIDDEN));
     /* ... and the user's own value that is as deep as what failed waits as well */
@@ -644,6 +708,178 @@ static void undervolts(void)
     CHECK(!(k_uv.row.flags & CF_PROFILE));                                  /* the same in every game */
 }
 
+/* chips that are made to fail in one way only, or not at all */
+static void odd_chips(void)
+{
+    wchar_t b[96];
+    ph_ctl *allow, *offer, *hint;
+    two = 0;
+    printf("  undervolts, chips that go wrong in one way\n");
+#define SOUND() do { uv_chip(); m.uv_top = m.uv_mid = m.uv_light = m.uv_one = -999; allow = quick[1]; offer = quick[2]; hint = quick[3]; } while (0)
+#define SHOW() do { if (getenv("V")) for (int i = 0; i < nlines; i++) printf("      %ls\n", lines[i]); } while (0)
+    /* it takes the undervolt and draws the same: nothing on offer, it is said and kept, and it does not take ten minutes */
+    SOUND(); m.uv_deaf = 1; double t = T;
+    auto_on = 1; uv_hint_show(); CHECK(!(hint->flags & CF_HIDDEN)); auto_on = 0; uv_hint_show(); CHECK(hint->flags & CF_HIDDEN);
+    CHECK(search(R_FIND) && why == END_NOEFFECT && find(L"draws the same") && find(L"ignore it") && (offer->flags & CF_HIDDEN) && !cfg_of("uv.found")[0] && T - t < 300000);
+    printf("  no effect: %.0f s\n", (T - t) / 1000); SHOW(); testclk_nav(IN_BACK);
+    begins(0); k_uv.row.sub(&k_uv.row, b, 96); CHECK(k_uv.none && wcsstr(b, L"No effect was seen"));
+    auto_on = 1; k_uv2.none = 1; uv_hint_show(); CHECK(hint->flags & CF_HIDDEN); auto_on = 0;
+    /* no watts to compare: offered, but it is said */
+    SOUND(); m.no_power = 1; CHECK(search(R_FIND) && why == END_FOUND && u_seen == -1 && find(L"cannot be read here")); testclk_nav(IN_BACK);
+    /* nothing ever fails: down to the end of the row, and what it saved */
+    SOUND(); t = T; CHECK(search(R_FIND) && why == END_FOUND && u_good == -200 && !u_bad && u_found == -150 && find(L"It saved")); SHOW();
+    printf("  nothing fails: %.0f s, %.0f were promised\n", (T - t) / 1000, uv_time(1) / 1000.0); CHECK(T - t <= uv_time(1) * 1.05); testclk_nav(IN_BACK);
+    offer->sub(offer, b, 96); CHECK(wcsstr(b, L"200 mV held. Saved "));
+    /* wrong between two clocks of the short test only: the whole one sees it */
+    SOUND(); m.tdp = tdp0 = 60000; ph_ctl_apply(&tab[T_TDP], 60000); m.mid_lo = 2700; m.mid_hi = 2900; m.uv_mid = -62;
+    CHECK(search(R_FIND) && why == END_FOUND && u_good == -60 && u_bad == -70 && u_mhz == 2800 && u_found > u_good); SHOW();
+    printf("  between two clocks: %d held, %d failed\n", u_good, u_bad); testclk_nav(IN_BACK); ph_ctl_reset(&tab[T_TDP]); tdp0 = 30000;
+    /* only in short bursts, at a clock that a full load never sees */
+    SOUND(); m.light_from = 4300; m.uv_light = -55; CHECK(search(R_FIND) && why == END_FOUND && u_good == -50 && u_how == UH_LIGHT && find(L"at light load") && find(L"light load up to 4630 MHz")); SHOW(); testclk_nav(IN_BACK);
+    offer->sub(offer, b, 96); CHECK(wcsstr(b, L"50 mV held") && wcsstr(b, L"60 mV failed at light load"));
+    /* only next to idle, at once or after some seconds */
+    SOUND(); m.uv_idle = -55; CHECK(search(R_FIND) && why == END_FOUND && u_good == -50 && u_how == UH_IDLE && find(L"when idle")); testclk_nav(IN_BACK);
+    SOUND(); m.uv_idle = -55; m.uv_ms = 20000; t = T; CHECK(search(R_FIND) && why == END_FOUND && u_good == -50 && u_bad == -60 && u_how == UH_IDLE);
+    printf("  idle, after 20 s: %d held, %d failed, %.0f s\n", u_good, u_bad, (T - t) / 1000); CHECK(T - t < 1500000); testclk_nav(IN_BACK);
+    /* only when the clock jumps; only with the GPU at work */
+    SOUND(); m.uv_jump = -55; CHECK(search(R_FIND) && why == END_FOUND && u_good == -50 && u_how == UH_JUMP); testclk_nav(IN_BACK);
+    SOUND(); m.uv_both = -115; CHECK(search(R_FIND) && why == END_FOUND && u_good == -110 && u_how == UH_BOTH && find(L"CPU and GPU busy")); testclk_nav(IN_BACK);
+    /* at its TDP it never gets to the upper clocks at full load: the result says how far it was, and never "every clock" */
+    for (int w = 8; w <= 15; w += 7) for (int blind = 0; blind < 2; blind++) {
+        SOUND(); tdp0 = m.tdp = w * 1000; m.no_mhz = blind; tdp_sets = 0;
+        CHECK(search(R_FIND) && why == END_FOUND && got.hi < 3400 && got.hi > 800 && got.lo == 400 && !tdp_sets && !find(L"every clock"));
+        ph_swprintf(b, 96, L"held from 400 to %d MHz at full load", got.hi); CHECK(find(b) && !!find(L"up to 4630") == !blind);
+        printf("  %d W%s: up to %d MHz\n", w, blind ? ", no clock to read" : "", got.hi); if (!blind) SHOW();
+        testclk_nav(IN_BACK); tdp0 = 30000;
+    }
+    /* Windows logs an error that the cores corrected: that is a failure too, and the one before it is not trusted either */
+    SOUND(); m.uv_log = -65; CHECK(search(R_FIND) && why == END_FOUND && u_good == -50 && u_how == UH_LOG && find(L"errors in Windows' log")); SHOW(); testclk_nav(IN_BACK); m.uv = 0;
+    /* on battery: from half a charge on; and it ends before it is flat, with what it had */
+    SOUND(); battery = 49; CHECK(rows[R_FIND].set(&rows[R_FIND], 1) == -1 && !testclk_open() && wcsstr(toast, L"50 %"));
+    battery = 50; CHECK(search(R_FIND) && why == END_FOUND); testclk_nav(IN_BACK);
+    SOUND(); battery = 60; m.flat_at = (int)T + 200000; CHECK(search(R_FIND) && why == END_FLAT && u_good < -60 && find(L"held so far") && !(offer->flags & CF_HIDDEN)); SHOW(); testclk_nav(IN_BACK); battery = -1;
+    offer->sub(offer, b, 96); CHECK(wcsstr(b, L"held so far, the search was cut short"));
+    /* Stop, sleep or the charger, at any time: what had held is on offer once it was seen to save something, and nothing is set */
+    int offers = 0;
+    for (int i = 0; i < 24; i++) {
+        SOUND(); m.stop_at = (int)T + 3000 + i * 17000; int at_end = !search(R_FIND) || why != END_USER;
+        if (!at_end) { CHECK(m.uv == 0 && !k_uv.row.active && ((offer->flags & CF_HIDDEN) || (u_seen && u_good <= -50 && cfg_of("uv.found")[0]))); offers += !(offer->flags & CF_HIDDEN); }
+        testclk_nav(IN_BACK);
+    }
+    CHECK(offers > 12);
+    /* Windows, or Phawx ON alone, goes down in each kind of state. The next start blames that value, sets nothing, and
+       offers one that is clear of the last good one; the next search does not go there again and gets to its end */
+    for (int alone = 0; alone < 2; alone++) for (int k = 0; k < 6; k++) for (int late = 0; late < 2; late++) {
+        SOUND(); m.down = 1; m.uv_ms = !late ? 0 : k == 5 ? 2000 : 3000;
+        *(k == 0 ? &m.uv_top : k == 1 ? &m.uv_light : k == 2 ? &m.uv_idle : k == 3 ? &m.uv_jump : k == 4 ? &m.uv_both : &m.uv_mid) = -95;
+        ph_ctl_apply(&k_uv.row, -150); cfg_set_int("global", "cpu.uv", -150);
+        int downs = 0, x[3], how, mhz, mw, all;
+        while (!search(R_FIND) && downs++ < 9) {
+            begins(!alone);
+            sscanf(cfg_of("uv.found"), "cpu.uv %d %d %d %d %d %d %d", &x[0], &x[1], &x[2], &mhz, &how, &mw, &all);
+            CHECK(m.uv == 0 && x[2] <= -95 && k_uv.bad >= x[2] && k_uv.why == (alone ? UB_ENDED : UB_DOWN) && !(allow->flags & CF_HIDDEN) && !uv_waiting());
+            /* in the short test every step above it had held: one that is clear of the last is on offer. In the whole one nothing is known */
+            CHECK(all ? all == 2 && !x[0] && !x[1] && (offer->flags & CF_HIDDEN) : x[1] > x[2] && x[0] > x[1] && x[0] < 0 && !(offer->flags & CF_HIDDEN));
+            if (!all) { offer->sub(offer, b, 96); CHECK(wcsstr(b, L"held the short test")); }
+            k_uv.row.sub(&k_uv.row, b, 96); CHECK(wcsstr(b, alone ? L"Phawx ON ended while testing" : L"Windows went down at") && !wcsstr(b, L"5100"));
+        }
+        printf("  part %d%s: %d times down, then %d held, %d offered\n", k, late ? ", after 3 s" : "", downs, u_good, u_found);
+        CHECK(downs <= 5 && (late || k == 4 || downs == 1) && why == END_FOUND && u_good >= -95 && u_good <= -50 && u_found > u_good && m.uv == 0); testclk_nav(IN_BACK);
+    }
+    /* "Test my undervolts": the program goes down alone. The value is off, and that is said */
+    uv_chip(); m.down = 1; ph_ctl_apply(&k_uv.row, -80); cfg_set_int("global", "cpu.uv", -80); CHECK(!search(R_UTEST)); begins(0);
+    CHECK(m.uv == 0 && k_uv.bad == -80 && k_uv.why == UB_ENDED && !uv_waiting() && !(quick[1]->flags & CF_HIDDEN));
+    /* ... as 1.8.0 noted it */
+    uv_chip(); struct { char key[24]; int32_t f, v, mhz, good; } o = { "cpu.uv", 1, -80, 3500, -70 }; jr_put(JR_ANY, L"UndervoltTest", &o, sizeof o);
+    begins(1); quick[2]->sub(quick[2], b, 96); CHECK(!(quick[2]->flags & CF_HIDDEN) && wcsstr(b, L"70 mV held the short test") && wcsstr(b, L"80 mV failed") && jr_at(JR_ANY, L"UndervoltTest") < 0);
+    /* in use: errors in the log turn off the CPU's, a reset of the driver the iGPU's; each alone */
+    two = 1;
+    for (int k = 0; k < 2; k++) {
+        uv_chip(); allow = quick[2]; ph_ctl_apply(&k_uv.row, -40); ph_ctl_apply(&k_uv2.row, -50); toast[0] = 0;
+        logged = k + 1; uint64_t t0 = uv_log_now(); int bits = uv_log_since(t0); CHECK(bits == (k ? UL_RESET : UL_CPU_ERR)); CHECK(!uv_log_since(t0));
+        uv_logged(bits);
+        CHECK(m.uv == (k ? -40 : 0) && uv2_v == (k ? 0 : -50) && k_uv.why == (k ? 0 : UB_ERRORS) && k_uv2.why == (k ? UB_DRIVER : 0) && !(allow->flags & CF_HIDDEN));
+        CHECK(wcsstr(toast, k ? L"Graphics driver reset" : L"hardware errors"));
+        k_uv.row.sub(&k_uv.row, b, 96); CHECK(k || wcsstr(b, L"hardware errors in Windows' log at"));
+    }
+    /* ... the iGPU's is blamed for the cores where it is the only one */
+    uv_chip(); ph_ctl_apply(&k_uv2.row, -50); uv_logged(UL_CPU_ERR); CHECK(!uv2_v && k_uv2.why == UB_ERRORS);
+    two = 0;
+}
+
+/* the clocks go round while the user plays */
+static void cycles(void)
+{
+    wchar_t b[96];
+    printf("  cycling the clocks\n");
+    uv_chip(); CHECK(rows[R_CYCLE].set(&rows[R_CYCLE], 1) == -1 && !testclk_running() && wcsstr(toast, L"No undervolt"));
+    for (int k = 0; k < 6; k++) {
+        /* 0 stopped; 1 wrong results; 2 errors in the log; 3 the battery; 4 Windows goes down; 5 Phawx ON alone does */
+        uv_chip(); ph_ctl_apply(&k_uv.row, -40); cfg_set_int("global", "cpu.uv", -40); auto_on = 1; auto_starts = 0; tdp_sets = 0; battery = 60;
+        CHECK(rows[R_CYCLE].flags & CF_CONFIRM);
+        CHECK(rows[R_CYCLE].set(&rows[R_CYCLE], 1) == 0 && testclk_running() && testclk_cycling() && !testclk_open() && !auto_on);
+        CHECK(!(rows[R_CYCLE].flags & CF_CONFIRM) && !lstrcmpW(rows[R_CYCLE].label, L"Stop cycling the clocks") && !(rows[R_STOP].flags & CF_HIDDEN));
+        CHECK(m.uv == -40);
+        if (k == 0) m.stop_at = (int)T + 700000;
+        if (k == 1 || k >= 4) { m.uv_idle = -30; m.uv_ms = 90000; m.down = k >= 4; }
+        if (k == 2) logged = 0;
+        if (k == 3) m.flat_at = (int)T + 100000;
+        if (setjmp(bsod)) {
+            kind = -1; CloseHandle(worker_h); worker_h = NULL; InterlockedExchange(&state, TC_IDLE); if (win) DestroyWindow(win); rows_show(); m.cap_cpu = 5100; m.cap_gpu = 2800;
+            begins(k == 4);
+            CHECK(m.uv == 0 && uv_waiting() == (k == 4 ? 1 : 2)); quick[1]->sub(quick[1], b, 96);
+            CHECK(wcsstr(b, k == 4 ? L"Windows went down at " : L"Phawx ON ended while cycling"));
+            m.down = 0; quick[1]->set(quick[1], 1); CHECK(m.uv == -40 && !uv_waiting() && !cfg_of("uv.at")[0]);
+            battery = -1; auto_on = 0;
+            continue;
+        }
+        if (k == 2) log_after = (int)T + 50000;
+        todo(NULL);
+        log_after = 0;
+        MSG x;
+        while (PeekMessageW(&x, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&x);
+        CHECK(!testclk_running() && !win && state == TC_IDLE && kind == -1 && m.cap_cpu == 5100 && m.cap_gpu == 2800 && !tdp_sets && jr_at(JR_ANY, L"UndervoltTest") < 0);
+        CHECK(auto_starts == 1 && (rows[R_CYCLE].flags & CF_CONFIRM) && (rows[R_STOP].flags & CF_HIDDEN));
+        CHECK(m.uv == (k == 1 || k == 2 ? 0 : -40) && k_uv.why == (k == 1 ? UB_TEST : k == 2 ? UB_ERRORS : 0));
+        if (k == 0) { CHECK(rounds >= 1 && wcsstr(toast, L"Cycling stopped")); printf("  %d rounds in 700 s, %ls\n", rounds, toast); }
+        if (k == 3) CHECK(wcsstr(toast, L"Battery low"));
+        battery = -1; auto_on = 0;
+    }
+}
+
+/* where the GPU does the most per watt, and what a click on it does */
+static void sweet(void)
+{
+    printf("  sweet spot\n");
+    for (int w = 10; w <= 30; w += 5) for (int h = 100; h <= 180; h += 40) {
+        chip(); m.heavy = h; tdp0 = m.tdp = w * 1000; go();
+        /* by the model itself: the best work per watt of the package, and the highest clock that has 80 % of that */
+        double best = 0, x, g; int lo = 0, hi = 0;
+        kind = LD_GPU; m.real = 1;
+        for (int pass = 0; pass < 2; pass++) for (int f = 600; f <= 2800; f += 50) {
+            m.cap_gpu = f; double p = draw(&x), e = x / p; (void)g;
+            if (!pass && e > best) { best = e; lo = f; }
+            if (pass && e >= best * 0.8 && x >= f - 20) hi = f;
+        }
+        kind = -1; m.cap_gpu = 2800;
+        if (w % 10 == 0) printf("  %d W, load %d: %d to %d MHz (model %d to %d), %d %% of the speed, %d %% of the watts\n", w, h, rec.lo, rec.hi, lo, hi, sweet_work, sweet_mw);
+        CHECK(near_(rec.lo, lo, 250) && near_(rec.hi, hi, 200) && rec.hi <= 2250);
+        CHECK(find(L"The GPU does the most per watt"));
+    }
+    tdp0 = 30000;
+    /* nothing by itself; one press more sets it */
+    chip(); go(); CHECK(!V(T_GM) && rec.hi && !(rows[R_SWEET].flags & CF_HIDDEN));
+    chip(); CHECK(rows[1].set(&rows[1], 1) == 0); todo(NULL); MSG x; while (PeekMessageW(&x, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&x);
+    CHECK(can_use() && find(L"Without AutoTDP") && btn_sel == 0); testclk_nav(IN_LEFT); testclk_nav(IN_OK); CHECK(!testclk_open() && V(T_GM) == rec.hi);
+    ph_ctl_reset(&tab[T_GM]); rec_read(); rows[R_SWEET].set(&rows[R_SWEET], 1); CHECK(V(T_GM) == rec.hi);
+    wchar_t b[64]; rows[R_SWEET].fmt(&rows[R_SWEET], 0, b, 64); CHECK(wcsstr(b, L" MHz"));
+    /* a small program beside it is no reason to throw all away, but it is said */
+    chip(); m.busy_pct = 4; m.busy_to = 1 << 30; go(); CHECK(V(T_CC) && V(T_GC) && find(L"Another program was at work meanwhile (3"));
+    chip(); go(); CHECK(!find(L"Another program"));
+    /* half of the CPU's points and more are where a handheld plays */
+    pt p[MAX_PTS]; int n = points(&k_cpu, p, N_CPU, 20, 6), low = 0; for (int i = 0; i < n; i++) { low += p[i].mhz <= 2400; CHECK(!i || p[i].mhz > p[i - 1].mhz); } CHECK(n == N_CPU && low == 6 && p[n - 1].mhz == 5100);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -658,7 +894,7 @@ int main(void)
         if (s < 2) printf("  CPU %d-%d, GPU %d-%d, uncore %d-%d in %.0f s; %s\n", V(T_CF), V(T_CC), V(T_GF), V(T_GC), V(T_UF), V(T_UC), t, cfg_of("tc.result"));
         CHECK(near_(V(T_CC), 4650, 100) && V(T_CC) >= 4600);        /* where one core ends, not all of them */
         CHECK(V(T_CF) >= 1000 && V(T_CF) <= 2100);
-        CHECK(near_(V(T_GC), 2250, 75) && V(T_GC) >= 2200);         /* with the TDP out of the way, not the 1500 at 15 W */
+        CHECK(near_(V(T_GC), 2250, 75) && V(T_GC) >= 2200);
         CHECK(V(T_GF) >= 560 && V(T_GF) <= 1300);
         CHECK(near_(V(T_UC), 3400, 700) && V(T_UF) > 0 && V(T_UF) < V(T_UC));
         CHECK(auto_starts == (s & 1) && t < 170);
@@ -668,10 +904,12 @@ int main(void)
     CHECK(m.tdp == 8000 && tab[T_TDP].active);
     chip(); ph_ctl_apply(&tab[T_TDP], 45000); go();
     CHECK(m.tdp == 45000);
-    /* on battery the TDP is left alone */
-    chip(); g_plat.on_ac = 0; go(); g_plat.on_ac = 1;
-    CHECK(!V(T_GC) && V(T_CC) && m.tdp == 15000);           /* the 1500 MHz of 15 W are not where the GPU ends */
-    CHECK(find(L"TDP is too low"));
+    /* never raised, whatever the power source */
+    for (int b = 0; b < 2; b++) {
+        chip(); ph_ctl_apply(&tab[T_TDP], 15000); tdp_sets = 0; battery = b ? 60 : -1; g_plat.on_ac = !b; go(); battery = -1; g_plat.on_ac = 1;
+        CHECK(!tdp_sets && !V(T_GC) && V(T_CC) && find(L"TDP is too low"));     /* what 15 W reach is not where the GPU ends */
+    }
+    battery = 25; chip(); CHECK(rows[1].set(&rows[1], 1) == -1 && wcsstr(toast, L"30 %") && !testclk_open()); battery = -1;
     /* a limit of the user's own is taken off, and set again */
     chip(); ph_ctl_apply(&tab[T_CM], 3000); applied = 0; go();
     CHECK(applied == 2 && V(T_CM) == 3000);
@@ -686,9 +924,9 @@ int main(void)
     /* a clock that nothing listens to is no rail */
     chip(); m.deaf_cpu = m.deaf_gpu = 1; go();
     CHECK(!V(T_CC) && !V(T_CF) && !V(T_GC) && !V(T_GF) && !cfg_of("tc.result")[0]);
-    /* no power reading: ceilings only */
+    /* no power reading: the CPU's ceiling only, since nobody can tell whether the TDP ended the GPU */
     chip(); m.no_power = 1; go();
-    CHECK(near_(V(T_CC), 4650, 100) && !V(T_CF) && V(T_GC) && !V(T_GF));
+    CHECK(near_(V(T_CC), 4650, 100) && !V(T_CF) && !V(T_GC) && !V(T_GF) && !rec.hi);
     /* the GPU cannot be loaded */
     chip(); m.no_gpu_load = 1; go();
     CHECK(V(T_CC) && !V(T_GC) && !V(T_GF));
@@ -717,6 +955,9 @@ int main(void)
     more();
     undervolts();
     after_a_failure();
+    odd_chips();
+    cycles();
+    sweet();
     from_170();
     printf("Test clocks: %d checks, %d failed\n", checks, fails);
     return fails != 0;

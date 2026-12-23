@@ -89,10 +89,10 @@ $(GPT): tests/gpu_power_test.c src/gpu/amd.c src/gpu/intel.c src/power.c src/pha
 
 # Test clocks on made-up chips (tests/testclk_test.c)
 TCT = build/testclk_test.exe
-$(TCT): tests/testclk_test.c src/testclk.c src/undervolt.c src/phawx.h
+$(TCT): tests/testclk_test.c src/testclk.c src/undervolt.c src/uvlog.c src/phawx.h
 	@mkdir -p build
 	$(CC) -O1 -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type \
-		-DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc -o $@ $< src/undervolt.c -luser32 -lgdi32
+		-DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc -o $@ $< src/undervolt.c src/uvlog.c -luser32 -lgdi32
 
 # its loads and those of the undervolt test, for real (tests/loads_test.c)
 LDT = build/loads_test.exe
@@ -132,7 +132,7 @@ $(UITEST): build/test/%_test.exe: tests/%_test.c $(wildcard src/*.c src/*.h)
 	@mkdir -p build/test
 	$(CC) -O1 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type \
 		-Wno-unused-function -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc -o $@ $< \
-		$(if $(findstring ui_test,$<),src/undervolt.c) -luser32 -lgdi32 -lshell32 -ladvapi32 -lhid -lsetupapi
+		$(if $(findstring ui_test,$<),src/undervolt.c src/uvlog.c src/sys/winlog.c) -luser32 -lgdi32 -lshell32 -ladvapi32 -lhid -lsetupapi
 
 uitest: $(UITEST)
 	$(WINERUN)build/test/ui_test.exe

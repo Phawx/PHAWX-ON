@@ -46,7 +46,21 @@ void cfg_del_like(const char *sec, const char *head) { (void)sec; (void)head; }
 void ph_log(const char *fmt, ...) {}
 void *ph_alloc(size_t n) { return calloc(1, n); }
 void ph_free(void *p) { free(p); }
-void cpuidex(uint32_t l, uint32_t s, uint32_t r[4]) { memset(r, 0, 16); }
+static int hyperv;                 /* 1 Windows runs on Microsoft's hypervisor, 2 as a guest on it, 3 on somebody else's */
+void cpuidex(uint32_t l, uint32_t s, uint32_t r[4])
+{
+    static const uint32_t name[4] = { 0x40000006, 0x7263694D, 0x666F736F, 0x76482074 };
+    memset(r, 0, 16);
+    if (l == 1) r[2] = hyperv ? 0x80000000u : 0;
+    if (l == 0x40000000) { memcpy(r, name, 16); if (hyperv == 3) r[1]++; }
+    if (l == 0x40000003) r[1] = hyperv == 1 ? 1 : 2;
+}
+static int said(const wchar_t *w)  /* a line on a page says this */
+{
+    wchar_t b[96];
+    for (int i = 0; i < ph_ctl_count(); i++) { ph_ctl *c = ph_ctl_at(i); if (c->type == CT_STATUS && c->fmt && !(c->flags & CF_HIDDEN)) { c->fmt(c, 0, b, 96); if (wcsstr(b, w)) return 1; } }
+    return 0;
+}
 /* the settings file */
 static int saves;
 static struct { char k[48]; char v[96]; } ini[64];
@@ -68,6 +82,8 @@ int cfg_get_str(const char *s, const char *k, char *o, int n) { int i = ini_at(k
 int cfg_get_int(const char *s, const char *k, int def) { int i = ini_at(k, 0); return i < 0 ? def : atoi(ini[i].v); }
 void cfg_set_int(const char *s, const char *k, int v) { char b[16]; snprintf(b, 16, "%d", v); cfg_set_str(s, k, b); }
 int testclk_running(void) { return 0; }
+int testclk_cycling(void) { return 0; }
+void uv_log_watch(int on) { (void)on; }
 void ui_refresh(void) {}
 static int gpu_low, gpu_free, loads;         /* the iGPU follows the driver again, whatever the SMU was told */
 int ld_begin(int kind, int vendor, int igpu) { loads++; return 0; }
@@ -757,6 +773,13 @@ static void test_intel(void)
     restart(&bk_inteltune);
     CHECK(!i_writes && (ph_ctl_find("cpu.turbo_p")->flags & CF_HIDDEN) && (ph_ctl_find("cpu.uncmax")->flags & CF_HIDDEN));
     CHECK(journal() == 0);
+    /* closed while Windows runs on its own hypervisor: that may be why, and it is said; on a real PC only, and only where it is closed */
+    CHECK(!said(L"(VBS)"));
+    hyperv = 2; restart(&bk_inteltune); CHECK(!said(L"(VBS)"));
+    hyperv = 3; restart(&bk_inteltune); CHECK(!said(L"(VBS)"));
+    hyperv = 1; i_uvlocked = 0; restart(&bk_inteltune); CHECK(!said(L"(VBS)"));
+    i_uvlocked = 1; restart(&bk_inteltune); CHECK(said(L"No undervolt: Windows' security (VBS) may block it") && said(L"leaves that on"));
+    hyperv = 0;
     i_locked = i_uvlocked = 0;
     g_plat.vendor = VENDOR_AMD;
 }

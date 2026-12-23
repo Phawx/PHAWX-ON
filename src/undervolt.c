@@ -16,6 +16,9 @@
    A row that is off after such a failure tests nothing, whatever it is set to. So until it is
    allowed again it only goes back, never deeper and never as deep as what is blamed.
 
+   Before that, Windows often writes corrected errors of the cores, or the driver's reset, into its log.
+   One such sign turns off what may have caused it (uvlog.c looks).
+
    How much a chip takes belongs to the chip, so the rows are the same for every game. */
 
 #define MAX_UV 32
@@ -25,7 +28,7 @@
 typedef struct { char key[24]; int32_t v; } entry;
 
 static ph_uv *list[MAX_UV];
-static int n_uv, waiting;
+static int n_uv, waiting;                       /* 1 Windows went down, 2 Phawx ON ended while it cycled the clocks */
 static entry noted[MAX_UV];
 static int n_noted;
 static entry kept[MAX_UV];                      /* an ended run's, where nobody could put them back */
@@ -116,6 +119,7 @@ int uv_put(ph_uv *u, int v)
     else if (r > 0) u->row.flags |= CF_HIDDEN;      /* the firmware locks it */
     note(u, u->now);
     UL();
+    uv_log_watch(uv_any());
     return r ? -1 : 0;
 }
 
@@ -126,10 +130,11 @@ static void offer_show(void);
 
 static void wait_show(void)
 {
-    int any = waiting, down = waiting, driver = 0, test = 0, other = 0;
+    int any = waiting, down = waiting == 1, driver = 0, test = 0, other = 0, ended = waiting == 2, errors = 0;
     for (int i = 0; i < n_uv; i++) {
         const ph_uv *u = list[i];
-        if (u->bad) { any = 1; driver |= u->why == UB_DRIVER; test |= u->why == UB_DOWN; other |= u->why == UB_OTHER; }
+        if (u->bad) { any = 1; driver |= u->why == UB_DRIVER; test |= u->why == UB_DOWN; other |= u->why == UB_OTHER;
+                      ended |= u->why == UB_ENDED; errors |= u->why == UB_ERRORS; }
         else if (u->down) any = down = 1;
     }
     if (any) wait_row.flags &= (uint16_t)~CF_HIDDEN;
@@ -141,6 +146,10 @@ static void wait_show(void)
                  L"the GPU page first. Use the one that is set there now?" :
         test ? L"Windows went down in the undervolt test, and yours is deeper than what held there, so it is off now. Set a smaller "
                L"one first. Use the one that is set there now?" :
+        ended ? L"Phawx ON ended in the middle of an undervolt test. Too little voltage can do that, so it is off now. Set a smaller "
+                L"one first. Use the one that is set there now?" :
+        errors ? L"Windows logged hardware errors of the processor while it was undervolted. That is what comes before a freeze, so the "
+                 L"undervolt is off now. Set a smaller one first. Use the one that is set there now?" :
         other ? L"The GPU undervolt was taken away, by another tuning program or because the graphics driver was reset. If the screen went "
                 L"black for a moment, set a smaller one on the GPU page first. Use the one that is set there now?" :
         L"An undervolt failed its test, so it is off now. Set a smaller one first. Use the one that is set there now?";
@@ -178,25 +187,50 @@ void uv_fail(ph_uv *u, int why)
 {
     int v = u->now;
     if (v == u->orig) return;
-    ph_log("undervolt: %s failed at %d: %s", u->key, v, why == UB_OTHER ? "something has taken it away" : why == UB_DRIVER ? "the graphics driver was reset" : "a wrong result in the test");
+    ph_log("undervolt: %s failed at %d: %s", u->key, v, why == UB_ERRORS ? "Windows logged hardware errors" : why == UB_OTHER ? "something has taken it away" : why == UB_DRIVER ? "the graphics driver was reset" : "a wrong result in the test");
     uv_put(u, u->orig);
     if (u->row.active) bad_set(u, why, v);
 }
 
 static int reset_now;           /* a driver reset ends what is on trial */
 
+static void after_fail(const wchar_t *t)
+{
+    /* the value from before a trial comes back to its row, not to the hardware */
+    if (ui_mode_trial()) { reset_now = 1; ui_mode_revert(); reset_now = 0; }
+    ui_toast(t);
+    ui_refresh();
+}
+
+/* Errors of the cores are blamed on the undervolts of the CPU, or the iGPU's where that is the only one. A
+   graphics driver that was reset, on an iGPU's: a card's driver says so itself (gone). */
+void uv_logged(int bits)
+{
+    int n = 0;
+    if (testclk_running() && !testclk_cycling()) return;
+    for (int cpu = 1; cpu >= 0 && (bits & UL_CPU_ERR) && !n; cpu--)
+        for (int i = 0; i < n_uv; i++) {
+            ph_uv *u = list[i];
+            if (u->now != u->orig && (cpu ? u->load != UL_GPU : u->igpu)) { uv_fail(u, UB_ERRORS); n++; }
+        }
+    if (n) after_fail(L"Windows logged hardware errors. Undervolt off");
+    for (int i = 0; i < n_uv && (bits & UL_RESET); i++) {
+        ph_uv *u = list[i];
+        if (u->load != UL_GPU || !u->igpu || u->gone || u->now == u->orig) continue;
+        uv_fail(u, UB_DRIVER);
+        after_fail(L"Graphics driver reset. The GPU undervolt is off");
+    }
+}
+
 void uv_check(void)
 {
-    if (testclk_running()) return;                  /* it looks for itself */
+    if (testclk_running() && !testclk_cycling()) return;    /* it looks for itself */
     for (int i = 0; i < n_uv; i++) {
         ph_uv *u = list[i];
         int how = !u->gone || u->now == u->orig || u->slept ? 0 : u->gone(u);
         if (how < 1) continue;
         uv_fail(u, how == 1 ? UB_DRIVER : UB_OTHER);
-        /* the value from before a trial comes back to its row, not to the hardware */
-        if (ui_mode_trial()) { reset_now = 1; ui_mode_revert(); reset_now = 0; }
-        ui_toast(how == 1 ? L"Graphics driver reset. The GPU undervolt is off" : L"Another program or a driver reset ended the undervolt");
-        ui_refresh();
+        after_fail(how == 1 ? L"Graphics driver reset. The GPU undervolt is off" : L"Another program or a driver reset ended the undervolt");
     }
 }
 
@@ -268,7 +302,8 @@ static int row_sub(const ph_ctl *c, wchar_t *b, int n)
     if (c->active && (waits(u) || u->bad)) {
         if (u->bad) ph_swprintf(b, n, u->why == UB_DRIVER ? L"Off: the graphics driver was reset at %s" : u->why == UB_OTHER ?
                                 L"Off: driver reset or another program (%s)" : u->why == UB_DOWN ?
-                                L"Off: Windows went down at %s" : L"Off: %s failed the test", t);
+                                L"Off: Windows went down at %s" : u->why == UB_ENDED ? L"Off: Phawx ON ended while testing %s" :
+                                u->why == UB_ERRORS ? L"Off: hardware errors in Windows' log at %s" : L"Off: %s failed the test", t);
         else if (u->down) ph_swprintf(b, n, L"Not in use: Windows went down at %s", t);
         else lstrcpynW(b, L"Not in use until you allow it on Quick", n);
         return TONE_BAD;
@@ -279,6 +314,7 @@ static int row_sub(const ph_ctl *c, wchar_t *b, int n)
         return TONE_BAD;
     }
     if (u->merged) { lstrcpynW(b, L"Now one for all games: the smallest", n); return TONE_DIM; }
+    if (u->none) { lstrcpynW(b, L"No effect was seen: the chip may ignore it", n); return TONE_DIM; }
     lstrcpynW(b, u->sub ? u->sub : u->deepest > 0 ? L"Saves power together with a max GPU clock" : L"Further left is less voltage", n);
     return TONE_DIM;
 }
@@ -294,6 +330,7 @@ void uv_register(ph_uv *u)
     u->why = get("uv.why.", u->key);
     u->down = get("uv.down.", u->key);
     u->ok = get("uv.ok.", u->key) != 0;
+    u->none = get("uv.none.", u->key);
     u->merged = 0;
     ph_ctl *c = &u->row;
     int lo = u->deepest < 0 ? u->deepest : 0, hi = u->deepest > 0 ? u->deepest : 0;
@@ -325,8 +362,8 @@ void uv_ask_yes(const ph_ctl *c) { if (uv_is(c)) set("ask.", c->key, 1); }
 
 void uv_forget(void)
 {
-    for (int i = 0; i < n_uv; i++) set("ask.", list[i]->key, 0);
-    uv_offer(NULL, 0, 0, 0, 0);
+    for (int i = 0; i < n_uv; i++) { set("ask.", list[i]->key, 0); uv_no_effect(list[i], 0); }
+    uv_offer(NULL, 0, 0, 0, 0, 0, 0, 0);
     uv_allow();
 }
 
@@ -348,6 +385,7 @@ void uv_hold(int on)
         if (on) { if (u->now != u->orig) uv_put(u, u->orig); }
         else if (u->row.active && !waits(u) && !u->bad && !(u->row.flags & CF_HIDDEN)) u->row.failed = uv_put(u, u->row.val) != 0;
     }
+    if (!on) uv_log_watch(uv_any() ? 2 : 0);
 }
 
 /* back from the deepest value that held by a stage, or a quarter of the way where that is more */
@@ -361,7 +399,7 @@ int uv_pick(const ph_uv *u, int good)
 /* nothing waits any more, but for rows that are not here now: their own mark stays */
 static void wait_over(void)
 {
-    if (waiting) cfg_set_int("global", "uv.wait", 0);
+    if (waiting) { cfg_set_int("global", "uv.wait", 0); cfg_set_str("global", "uv.at", NULL); }
     waiting = 0;
     for (int i = 0; i < n_uv; i++) {
         ph_uv *u = list[i];
@@ -375,7 +413,7 @@ static void wait_over(void)
 
 static ph_uv *offered;
 static int offer_v;
-static wchar_t offer_name[64], offer_sub_t[80];
+static wchar_t offer_name[64], offer_sub_t[96];
 
 static ph_ctl offer_row;
 
@@ -388,7 +426,7 @@ static int offer_set(ph_ctl *c, int32_t v)
     c->flags |= CF_HIDDEN;
     if (!u) return 0;
     ph_uv was = *u;
-    uv_offer(NULL, 0, 0, 0, 0);
+    uv_offer(NULL, 0, 0, 0, 0, 0, 0, 0);
     u->bad = u->down = 0;
     u->ok = waiting != 0;
     int r = ph_ctl_apply(&u->row, to);
@@ -410,17 +448,20 @@ static int offer_sub(const ph_ctl *c, wchar_t *b, int n) { (void)c; lstrcpynW(b,
 static ph_ctl offer_row = {
     .key = "uv.offer", .label = offer_name, .type = CT_ACTION, .page = PG_QUICK, .order = 9, .set = offer_set, .sub = offer_sub,
     .flags = CF_NOSAVE | CF_NOPIN | CF_CONFIRM | CF_HIDDEN,
-    .desc = L"The undervolt test found this value: every deeper step up to the last one held, and this keeps a distance from it. A game "
+    .desc = L"The undervolt test found this value: every step down to it and beyond held, and this keeps a distance from the last one. A game "
             L"can still ask more of the PC than the test. If it freezes or restarts, undervolts stay off until you allow them again."
 };
 
-/* "key value held failed MHz"; the value is 0 where the test was cut short and it is still to be worked out */
-static ph_uv *found_read(int x[4])
+/* "key value held failed MHz how mW all"; the value is 0 where the test was cut short and it is still to be worked out.
+   all: 0 only the short test was done, 1 the whole, 2 the whole was begun and took the PC or the program down */
+enum { F_V, F_GOOD, F_BAD, F_MHZ, F_HOW, F_MW, F_ALL, F_N };
+
+static ph_uv *found_read(int x[F_N])
 {
     char t[96], k[24] = "", *p = t;
     if (!cfg_get_str("global", "uv.found", t, sizeof t)) return NULL;
     for (int i = 0; *p && *p != ' ' && i < (int)sizeof k - 1; i++) k[i] = *p++;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < F_N; i++) {
         while (*p == ' ') p++;
         int neg = *p == '-';
         for (x[i] = 0, p += neg; *p >= '0' && *p <= '9'; p++) x[i] = x[i] * 10 + *p - '0';
@@ -430,34 +471,82 @@ static ph_uv *found_read(int x[4])
     return NULL;
 }
 
+int uv_failed_at(const ph_uv *u, int *mhz, int *how, int *all)
+{
+    int x[F_N], v = 0, own = u->why == UB_OTHER ? 0 : u->bad;
+    *mhz = *how = *all = 0;
+    if (found_read(x) == u && x[F_BAD]) { v = x[F_BAD]; *mhz = x[F_MHZ]; *how = x[F_HOW]; *all = x[F_ALL] == 2; }
+    if (own && (!v || (v - own) * side(u) > 0)) { v = own; *mhz = *all = 0; *how = UH_CUT; }
+    return v;
+}
+
+void uv_where(int how, int mhz, wchar_t *b, int n)
+{
+    static const wchar_t *const t[] = { [UH_LIGHT] = L" at light load", [UH_JUMP] = L" when the clock jumped", [UH_IDLE] = L" when idle",
+        [UH_MEM] = L" at memory load", [UH_BOTH] = L" with CPU and GPU busy", [UH_LOG] = L": errors in Windows' log" };
+    b[0] = 0;
+    if (how == UH_FULL && mhz > 0) ph_swprintf(b, n, L" at %d MHz", mhz);
+    else if (how > 0 && how < PH_ARRAY(t)) lstrcpynW(b, t[how], n);
+}
+
 static void offer_show(void)
 {
-    int x[4], v, good, bad, mhz;
-    wchar_t a[24], b[24];
+    int x[F_N];
+    wchar_t a[24], b[24], w[40];
     offer_row.flags |= CF_HIDDEN;
     if (!(offered = found_read(x))) return;
-    v = x[0]; good = x[1]; bad = x[2]; mhz = x[3];
-    int blame = blamed(offered);        /* it has gone wrong at less since */
+    int v = x[F_V], blame = blamed(offered);        /* it has gone wrong at less since */
     if (!v || v < offered->row.min || v > offered->row.max || (blame && (v - blame) * side(offered) >= 0)) { offered = NULL; return; }
     offer_v = v;
     uv_text(offered, v, a, PH_ARRAY(a));
     ph_swprintf(offer_name, PH_ARRAY(offer_name), L"Use %s for the %s", a, offered->load == UL_GPU ? L"GPU" : offered->load == UL_MEM ? L"system agent" : L"CPU");
-    uv_text(offered, good, a, PH_ARRAY(a));
-    uv_text(offered, bad, b, PH_ARRAY(b));
-    if (bad) ph_swprintf(offer_sub_t, PH_ARRAY(offer_sub_t), mhz ? L"%s held, %s failed at %d MHz" : L"%s held, %s failed", a, b, mhz);
+    uv_text(offered, x[F_GOOD], a, PH_ARRAY(a));
+    uv_text(offered, x[F_BAD], b, PH_ARRAY(b));
+    uv_where(x[F_HOW], x[F_MHZ], w, PH_ARRAY(w));
+    if (x[F_HOW] == UH_CUT) ph_swprintf(offer_sub_t, PH_ARRAY(offer_sub_t), L"%s held so far, the search was cut short", a);
+    else if (x[F_BAD] && !x[F_ALL]) ph_swprintf(offer_sub_t, PH_ARRAY(offer_sub_t), L"%s held the short test, %s failed", a, b);
+    else if (x[F_BAD]) ph_swprintf(offer_sub_t, PH_ARRAY(offer_sub_t), L"%s held, %s failed%s", a, b, w);
+    else if (x[F_MW] >= 100) ph_swprintf(offer_sub_t, PH_ARRAY(offer_sub_t), L"%s held. Saved %d.%d W in the test", a, x[F_MW] / 1000, x[F_MW] / 100 % 10);
     else ph_swprintf(offer_sub_t, PH_ARRAY(offer_sub_t), L"Undervolt test: %s held", a);
     offer_row.flags &= (uint16_t)~CF_HIDDEN;
 }
 
-void uv_offer(const ph_uv *u, int v, int good, int bad, int mhz)
+void uv_offer(const ph_uv *u, int v, int good, int bad, int mhz, int how, int mw, int all)
 {
     char t[96];
-    if (u && v != u->orig) ph_snprintf(t, sizeof t, "%s %d %d %d %d", u->key, v, good, bad, mhz);
+    if (u && v != u->orig) ph_snprintf(t, sizeof t, "%s %d %d %d %d %d %d %d", u->key, v, good, bad, mhz, how, mw, all);
     cfg_set_str("global", "uv.found", u && v != u->orig ? t : NULL);
     offer_show();
 }
 
-/* ---------- a start after Windows went down ---------- */
+void uv_no_effect(ph_uv *u, int none)
+{
+    if (u->none != none) set("uv.none.", u->key, none);
+    u->none = none;
+}
+
+/* One line below Power use, for whoever plays with AutoTDP: only while no undervolt is in use or on offer, and
+   there is one that nobody has tried yet or that was not seen to be ignored. */
+static int get_hint(ph_ctl *c, int32_t *o) { (void)c; *o = TONE_DIM; return 0; }
+static void fmt_hint(const ph_ctl *c, int32_t v, wchar_t *b, int n) { (void)c; (void)v; lstrcpynW(b, L"An undervolt may lower this. See the CPU page", n); }
+static ph_ctl hint_row = { .label = L"Undervolt", .type = CT_STATUS, .page = PG_QUICK, .order = 6, .flags = CF_NOSAVE | CF_HIDDEN, .get = get_hint, .fmt = fmt_hint };
+
+void uv_hint_show(void)
+{
+    int can = 0, used = waiting || offered;
+    for (int i = 0; i < n_uv; i++) {
+        const ph_uv *u = list[i];
+        if (u->row.flags & CF_HIDDEN) continue;
+        used |= u->row.active || u->bad || u->down;
+        can |= !u->none && !u->core && u->load != UL_MEM;
+    }
+    if (can && !used && autotdp_running()) hint_row.flags &= (uint16_t)~CF_HIDDEN;
+    else hint_row.flags |= CF_HIDDEN;
+}
+
+/* ---------- a start after Windows went down ----------
+   Or after Phawx ON alone did, in the middle of a test: a core with too little voltage can end a program as well
+   as Windows. A test that ends in order takes its note away, so whatever is still there has failed. */
 
 void uv_start(void)
 {
@@ -465,27 +554,36 @@ void uv_start(void)
     uv_trying t;
     DWORD one = 0;
     int n = jr_get(JR_ANY, JNAME, e, sizeof e) / (int)sizeof e[0], down = n > 0 && !jr_get(JR_BOOT, JNAME, &one, sizeof one);
-    int trying = jr_get(JR_ANY, JTRY, &t, sizeof t) == sizeof t;
+    memset(&t, 0, sizeof t);
+    int trying = jr_get(JR_ANY, JTRY, &t, sizeof t) >= (int)offsetof(uv_trying, how);      /* 1.8.0 had no `how` */
     if (trying) {
         t.key[sizeof t.key - 1] = 0;
-        ph_log("undervolt: %s during the test of %s at %d, %d MHz", down ? "Windows went down" : "ended", t.key, (int)t.v, (int)t.mhz);
-        if (t.find) {
+        ph_log("undervolt: %s during the test of %s at %d, %d MHz (%d)", down ? "Windows went down" : "ended", t.key, (int)t.v, (int)t.mhz, (int)t.how);
+        if (t.find == UT_FIND) {
             char s[96];
-            ph_snprintf(s, sizeof s, "%s 0 %d %d %d", t.key, (int)t.good, down ? (int)t.v : 0, (int)t.mhz);
+            ph_snprintf(s, sizeof s, "%s 0 %d %d %d %d 0 %d", t.key, (int)t.good, (int)t.v, (int)t.mhz, (int)t.how, t.all ? 2 : 0);
             cfg_set_str("global", "uv.found", s);
         }
         uv_note_try(NULL);
     }
-    if (down && trying && t.find) {
+    if (trying && t.find == UT_CYCLE) {
+        /* all that were in use are off until the user says so, however it ended */
+        cfg_set_int("global", "uv.at", t.mhz);
+        if (!down) { cfg_set_int("global", "uv.wait", 2); cfg_del_like("global", "uv.ok."); }
+    } else if (trying && !down && t.find == UT_TEST && t.v) {
+        set("uv.bad.", t.key, t.v);
+        set("uv.why.", t.key, UB_ENDED);
+    } else if (trying && t.find == UT_FIND) {
         /* the search had all the others off. The user's own value for this one is good only as far as
            the search has seen one hold */
-        int s = t.v < 0 ? -1 : 1;
-        if ((cfg_get_int("global", t.key, 0) - (int)t.good) * s > 0) { set("uv.bad.", t.key, t.v); set("uv.why.", t.key, UB_DOWN); }
-        down = 0;
-        for (int i = 0; i < n; i++) { e[i].key[sizeof e[i].key - 1] = 0; down |= strcmp(e[i].key, t.key) != 0; }
-        if (!down) cfg_save();
+        int s = t.v < 0 ? -1 : 1, others = 0;
+        if ((cfg_get_int("global", t.key, 0) - (int)t.good) * s > 0) { set("uv.bad.", t.key, t.v); set("uv.why.", t.key, down ? UB_DOWN : UB_ENDED); }
+        for (int i = 0; i < n; i++) { e[i].key[sizeof e[i].key - 1] = 0; others |= strcmp(e[i].key, t.key) != 0; }
+        down = down && others;
     }
+    if (trying && !down) cfg_save();
     if (down) {
+        if (!trying || t.find != UT_CYCLE) cfg_set_str("global", "uv.at", NULL);
         cfg_set_int("global", "uv.wait", 1);
         cfg_del_like("global", "uv.ok.");
         for (int i = 0; i < n; i++) {
@@ -495,7 +593,7 @@ void uv_start(void)
         }
         cfg_save();
     }
-    waiting = cfg_get_int("global", "uv.wait", 0) != 0;
+    waiting = PH_CLAMP(cfg_get_int("global", "uv.wait", 0), 0, 2);
 }
 
 /* ---------- values from 1.7.0 ----------
@@ -540,7 +638,10 @@ static int wait_sub(const ph_ctl *c, wchar_t *b, int n)
     (void)c;
     int down = waiting, on = 0;
     for (int i = 0; i < n_uv; i++) { down |= list[i]->down != 0; on |= list[i]->now != list[i]->orig; }
-    lstrcpynW(b, !down ? L"One failed and is off" : on ? L"Windows went down. The others are off" : L"Windows went down. None is in use", n);
+    int at = down ? cfg_get_int("global", "uv.at", 0) : 0;
+    if (waiting == 2) lstrcpynW(b, L"Phawx ON ended while cycling. None is in use", n);
+    else if (at) ph_swprintf(b, n, L"Windows went down at %d MHz. None is in use", at);
+    else lstrcpynW(b, !down ? L"One failed and is off" : on ? L"Windows went down. The others are off" : L"Windows went down. None is in use", n);
     return TONE_BAD;
 }
 
@@ -570,9 +671,10 @@ void uv_register_ctls(void)
     wait_show();
     ph_register_ctl(&wait_row);
     ph_register_ctl(&offer_row);
+    ph_register_ctl(&hint_row);
     /* a test that was cut short: only now is it known which row, and so the distance to keep */
-    int x[4];
+    int x[F_N];
     ph_uv *u = found_read(x);
-    if (u && !x[0]) uv_offer(u, uv_pick(u, x[1]), x[1], x[2], x[3]);
+    if (u && !x[F_V] && uv_pick(u, x[F_GOOD]) != u->orig) uv_offer(u, uv_pick(u, x[F_GOOD]), x[F_GOOD], x[F_BAD], x[F_MHZ], x[F_HOW], 0, x[F_ALL]);
     offer_show();
 }

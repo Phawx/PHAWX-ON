@@ -91,6 +91,7 @@ void jr_put(int b, const wchar_t *n, const void *d, DWORD z) { (void)b; (void)n;
 void jr_flush(void) {}
 void ph_lock(CRITICAL_SECTION *c) { EnterCriticalSection(c); }
 int testclk_running(void) { return 0; }
+int testclk_cycling(void) { return 0; }
 
 /* ---------- rows ---------- */
 static int uv_mv;

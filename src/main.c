@@ -309,6 +309,8 @@ static void profile_check(void)
     }
 }
 
+void app_front_again(void) { if (g_main) SetTimer(g_main, TM_PROFILE, 200, NULL); }
+
 static void CALLBACK fg_proc(HWINEVENTHOOK h, DWORD ev, HWND w, LONG o, LONG c, DWORD t, DWORD tm)
 {
     (void)h; (void)ev; (void)w; (void)o; (void)c; (void)t; (void)tm;
@@ -911,7 +913,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         switch (LOWORD(l)) {
         case NIN_SELECT:
         case NIN_KEYSELECT: if (!testclk_open()) ui_toggle(); break;
-        case WM_CONTEXTMENU: if (!testclk_running()) tray_menu((short)LOWORD(w), (short)HIWORD(w)); break;
+        case WM_CONTEXTMENU: if (!testclk_running() || testclk_cycling()) tray_menu((short)LOWORD(w), (short)HIWORD(w)); break;
         }
         return 0;
     case WM_PH_TOGGLE:
@@ -995,6 +997,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         return TRUE;
     case WM_DISPLAYCHANGE:
         uv_check();                     /* a graphics driver that was reset sends this too */
+        uv_log_soon();
         /* the limits in force are the test's: nothing is saved or put in force before it is over */
         if (testclk_running()) { SetTimer(h, TM_DISPLAY, 2000, NULL); return 0; }
         if (display_changed()) {
