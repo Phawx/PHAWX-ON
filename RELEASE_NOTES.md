@@ -8,7 +8,7 @@ Changed, please read
 - **Floors and ceilings for AutoTDP are the same in every game**, and clocks that *Test clocks* stored in 1.7 could be wrong, so they are dropped at the first start. Run it again.
 
 AutoTDP
-- **Closer to the target.** It settles 1 to 2 % above the target instead of 4 to 5 %, and takes about 2 to 4 % less power in most simulated games. A light game with a low target takes about a fifth less.
+- **Closer to the target.** It settles about 2 % above the target instead of 4 to 5 %, and takes 2 to 7 % less power in most simulated games. A light game with a low target takes about a fifth less.
 - **Newer AMD handhelds.** While their GPU clock is not in use, AutoTDP lowers the TDP in its place. A game far above its target then takes about 40 % less power in the simulation; 1.7 saved nothing there.
 - With V-Sync fewer frames come late. A single stutter no longer pushes the clocks up.
 - The status says when a target is out of reach, which target would save power, and which ceiling or limit is in the way.
