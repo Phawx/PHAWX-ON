@@ -390,7 +390,7 @@ static void more(void)
     }
     /* where the TDP ends an iGPU is not where the chip ends: no ceiling, and it is said. The sweet spot is there all the same */
     chip(); m.heavy = 160; tdp0 = m.tdp = 15000; go();
-    CHECK(!V(T_GC) && V(T_GF) && find(L"the TDP is too low") && rec.hi && !strncmp(cfg_of("tc.result"), "3 15000 ", 8) && find(L"your TDP of 15 W"));
+    CHECK(!V(T_GC) && V(T_GF) && find(L"the TDP ends it first") && rec.hi && !strncmp(cfg_of("tc.result"), "3 15000 ", 8) && find(L"your TDP of 15 W"));
     tdp0 = 30000;
     /* a CPU's holds for the TDP it was found at */
     chip(); tdp0 = m.tdp = 20000; go(); tdp0 = 30000;
@@ -720,7 +720,7 @@ static void odd_chips(void)
     /* it takes the undervolt and draws the same: nothing on offer, it is said and kept, and it does not take ten minutes */
     SOUND(); m.uv_deaf = 1; double t = T;
     auto_on = 1; uv_hint_show(); CHECK(!(hint->flags & CF_HIDDEN)); auto_on = 0; uv_hint_show(); CHECK(hint->flags & CF_HIDDEN);
-    CHECK(search(R_FIND) && why == END_NOEFFECT && find(L"draws the same") && find(L"ignore it") && (offer->flags & CF_HIDDEN) && !cfg_of("uv.found")[0] && T - t < 300000);
+    CHECK(search(R_FIND) && why == END_NOEFFECT && find(L"the same watts") && find(L"ignore it") && (offer->flags & CF_HIDDEN) && !cfg_of("uv.found")[0] && T - t < 300000);
     printf("  no effect: %.0f s\n", (T - t) / 1000); SHOW(); testclk_nav(IN_BACK);
     begins(0); k_uv.row.sub(&k_uv.row, b, 96); CHECK(k_uv.none && wcsstr(b, L"No effect was seen"));
     auto_on = 1; k_uv2.none = 1; uv_hint_show(); CHECK(hint->flags & CF_HIDDEN); auto_on = 0;
@@ -748,7 +748,7 @@ static void odd_chips(void)
     for (int w = 8; w <= 15; w += 7) for (int blind = 0; blind < 2; blind++) {
         SOUND(); tdp0 = m.tdp = w * 1000; m.no_mhz = blind; tdp_sets = 0;
         CHECK(search(R_FIND) && why == END_FOUND && got.hi < 3400 && got.hi > 800 && got.lo == 400 && !tdp_sets && !find(L"every clock"));
-        ph_swprintf(b, 96, L"held from 400 to %d MHz at full load", got.hi); CHECK(find(b) && !!find(L"up to 4630") == !blind);
+        ph_swprintf(b, 96, L"held from 400 to %d MHz at full load", TENS(got.hi)); CHECK(find(b) && !!find(L"up to 4630") == !blind);
         printf("  %d W%s: up to %d MHz\n", w, blind ? ", no clock to read" : "", got.hi); if (!blind) SHOW();
         testclk_nav(IN_BACK); tdp0 = 30000;
     }
@@ -907,7 +907,7 @@ int main(void)
     /* never raised, whatever the power source */
     for (int b = 0; b < 2; b++) {
         chip(); ph_ctl_apply(&tab[T_TDP], 15000); tdp_sets = 0; battery = b ? 60 : -1; g_plat.on_ac = !b; go(); battery = -1; g_plat.on_ac = 1;
-        CHECK(!tdp_sets && !V(T_GC) && V(T_CC) && find(L"TDP is too low"));     /* what 15 W reach is not where the GPU ends */
+        CHECK(!tdp_sets && !V(T_GC) && V(T_CC) && find(L"the TDP ends it first"));     /* what 15 W reach is not where the GPU ends */
     }
     battery = 25; chip(); CHECK(rows[1].set(&rows[1], 1) == -1 && wcsstr(toast, L"30 %") && !testclk_open()); battery = -1;
     /* a limit of the user's own is taken off, and set again */

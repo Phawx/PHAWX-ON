@@ -994,13 +994,13 @@ static void put(const char *key, int v)
 static void line(const wchar_t *name, const rail *r, const ph_clk *d)
 {
     static const wchar_t *const y[] = {
-        [W_NONE] = L"not known", [W_TDP] = L"the TDP is too low", [W_HOT] = L"too hot", [W_CARD] = L"its power limit held it back",
+        [W_NONE] = L"not known", [W_TDP] = L"the TDP ends it first", [W_HOT] = L"too hot", [W_CARD] = L"its power limit held it back",
         [W_UNKNOWN] = L"its power limit cannot be read", [W_BUSY] = L""
     };
     if (!d) return;
     int hi = r->ceil > 0 ? r->ceil : d->max_mhz;
     if (r->why == W_BUSY) say(L"%s: another program was busy. Close it and test again", name);
-    else if (!r->tested) say(r->why ? L"%s: could not be tested, %s" : L"%s: could not be tested", name, y[r->why]);
+    else if (!r->tested) say(r->why ? L"%s: could not be tested, %s" : L"%s: could not be tested", name, r->why == W_TDP ? L"the TDP is too low" : y[r->why]);
     else if (!r->reacts) say(L"%s: does not follow the clock limit", name);
     else if (r->ceil < 0 && r->floor) say(L"%s: from %d MHz. Top clock not found, %s", name, r->floor, y[r->why]);
     else if (r->ceil < 0) say(L"%s: top clock not found, %s", name, y[r->why]);
@@ -1180,10 +1180,11 @@ static void say_held(const ph_uv *u, int v, const reach *g)
     wchar_t a[24], l[40] = L"";
     uv_text(u, v, a, PH_ARRAY(a));
     if (u->load == UL_MEM) { say(L"%s: %s held at memory load and next to idle", u->label, a); return; }
-    if (g->light) ph_swprintf(l, PH_ARRAY(l), L" up to %d MHz", g->light);
+#define TENS(x) (((x) + 5) / 10 * 10)
+    if (g->light) ph_swprintf(l, PH_ARRAY(l), L" up to %d MHz", TENS(g->light));
     if (!g->hi || (uv_one_clk(u) && !g->told)) say(L"%s: %s held at full load, at the clock the GPU chose", u->label, a);
-    else if (g->lo < g->hi) say(L"%s: %s held from %d to %d MHz at full load", u->label, a, g->lo, g->hi);
-    else say(L"%s: %s held at %d MHz at full load", u->label, a, g->hi);
+    else if (g->lo < g->hi) say(L"%s: %s held from %d to %d MHz at full load", u->label, a, TENS(g->lo), TENS(g->hi));
+    else say(L"%s: %s held at %d MHz at full load", u->label, a, TENS(g->hi));
     say(L"It also held light load%s%s%s", l, g->how >> UH_JUMP & 1 ? L", jumping clocks" : L"", g->how >> UH_IDLE & 1 ? L" and next to idle" : L"");
 }
 
@@ -1213,7 +1214,7 @@ static void uv_results(void)
         uv_no_effect(u, 1);
         uv_offer(NULL, 0, 0, 0, 0, 0, 0, 0);
         uv_text(u, u_found ? u_found : u_good, a, PH_ARRAY(a));
-        say(L"With %s and without, the PC draws the same: about %d.%d W", a, u_of / 1000, u_of / 100 % 10);
+        say(L"With %s and without, the same work takes the same watts: %d.%d W", a, u_of / 1000, u_of / 100 % 10);
         say(u_found ? L"So little less voltage is not worth the risk" : L"This chip may take the command and ignore it");
         return;
     }
@@ -1777,7 +1778,7 @@ static ph_ctl rows[R_N] = {
       .flags = CF_NOSAVE | CF_CONFIRM,
       .desc = L"This lowers the voltage step by step until something fails: full load, light load and idle, from the lowest clocks up. The PC "
               L"may well freeze or restart, and work that is not saved is lost. Save and close everything, and do not use the PC until it is "
-              L"done, twelve minutes at most. On battery it needs half a charge. After a freeze, start Phawx ON again: it knows what failed." },
+              L"done: about ten minutes, longer if something fails. On battery it needs half a charge. After a freeze, start Phawx ON again: it knows what failed." },
     [R_UTEST] = { .key = "uv.test", .label = L"Test my undervolts", .type = CT_ACTION, .page = PG_CPU, .order = 129, .set = act_uvtest,
       .flags = CF_NOSAVE | CF_CONFIRM,
       .desc = L"This checks the undervolts in use under full load, light load and next to idle, about three minutes for each. If one is too deep, "
