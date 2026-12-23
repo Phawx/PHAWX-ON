@@ -30,7 +30,7 @@ static struct {
     int uv, uv_top, uv_mid, uv_one, down;               /* the undervolt; how deep it goes at most clocks, between 3000 and 4000, with one core; Windows goes down */
     int uv_light, light_from;                           /* ... in short bursts of one core from this clock on */
     int uv_idle, uv_jump, uv_both, uv_log;              /* ... next to idle, when the clock jumps, with the GPU beside it, before Windows logs an error */
-    int uv_deaf, no_mhz;                                /* it takes the undervolt and ignores it; no clock can be read */
+    int uv_deaf, no_mhz, stuck;                                /* it takes the undervolt and ignores it; no clock can be read */
     int uv_ms;                                          /* how long it takes to show */
     int mid_lo, mid_hi;                                 /* where uv_mid counts */
     int flat_at;                                        /* ms after which the battery is down to 20 % */
@@ -118,7 +118,7 @@ int ph_core_aperf(int *mhz, int max)
     double x;
     if (m.no_mhz) return -1;
     draw(&x);
-    for (int i = 0; i < 8 && i < max; i++) mhz[i] = kind == LD_VCORES || kind == LD_VBOTH || (i == ld_core && (kind == LD_VCORE || kind == LD_VLIGHT)) ? (int)real_c : kind == LD_VQUIET ? (int)fmin(m.cap_cpu, m.cpu_end) : 0;
+    for (int i = 0; i < 8 && i < max; i++) mhz[i] = kind == LD_VCORES || kind == LD_VBOTH || (i == ld_core && (kind == LD_VCORE || kind == LD_VLIGHT)) ? m.stuck ? m.stuck : (int)real_c : kind == LD_VQUIET ? (int)fmin(m.cap_cpu, m.cpu_end) : 0;
     return 8;
 }
 int ph_igpu_read(int *mhz, int *pct) { double x; if (m.no_mhz) return -1; draw(&x); *mhz = (int)real_g; *pct = 50; return 0; }
@@ -752,6 +752,10 @@ static void odd_chips(void)
         printf("  %d W%s: up to %d MHz\n", w, blind ? ", no clock to read" : "", got.hi); if (!blind) SHOW();
         testclk_nav(IN_BACK); tdp0 = 30000;
     }
+    /* a reading that stands still: the work says otherwise */
+    SOUND(); m.stuck = 1600; m.tdp = tdp0 = 60000; ph_ctl_apply(&tab[T_TDP], 60000); CHECK(search(R_FIND) && why == END_FOUND && got.hi > 3600 && got.lo <= 1600); testclk_nav(IN_BACK); ph_ctl_reset(&tab[T_TDP]); tdp0 = 30000;
+    /* one core of which nobody knows the number: its watts cannot be told, and that is no "no effect" */
+    SOUND(); k_uv.unsure = 1; m.uv_deaf = 1; CHECK(search(R_FIND) && why == END_FOUND && u_seen == -1); testclk_nav(IN_BACK); k_uv.unsure = 0;
     /* Windows logs an error that the cores corrected: that is a failure too, and the one before it is not trusted either */
     SOUND(); m.uv_log = -65; CHECK(search(R_FIND) && why == END_FOUND && u_good == -50 && u_how == UH_LOG && find(L"errors in Windows' log")); SHOW(); testclk_nav(IN_BACK); m.uv = 0;
     /* on battery: from half a charge on; and it ends before it is flat, with what it had */

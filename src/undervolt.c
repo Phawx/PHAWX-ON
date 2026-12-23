@@ -234,7 +234,11 @@ void uv_check(void)
     }
 }
 
-void uv_slept(void) { for (int i = 0; i < n_uv; i++) list[i]->slept = 1; }
+void uv_slept(void)
+{
+    for (int i = 0; i < n_uv; i++) list[i]->slept = 1;
+    uv_log_watch(uv_any() ? 2 : 0);                 /* what drivers write while they go to sleep or wake up is no sign either */
+}
 
 /* ---------- the rows ---------- */
 

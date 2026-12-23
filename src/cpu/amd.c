@@ -753,7 +753,7 @@ static void co_cores_init(void)
         co_core[i] = (ph_uv){ .key = key[i], .label = nm[i], .deepest = -40, .step = 1, .stage = 5, .put = co_one, .arg = i, .page = PG_CPU,
                               .order = 122, .flags = CF_ADVANCED, .zero = L"As the others",
                               .sub = mixed ? L"As the chip counts, perhaps not as Windows" : L"In place of the value for all cores",
-                              .core = (uint8_t)(mixed ? 0 : i + 1) };
+                              .core = (uint8_t)(mixed ? 0 : i + 1), .unsure = (uint8_t)mixed };
         uv_register(&co_core[i]);
     }
 }

@@ -239,6 +239,7 @@ struct ph_uv {
     const wchar_t *sub;             /* optional: the second line */
     const wchar_t *zero;            /* optional: what 0 is called instead of "None" */
     uint8_t  load, igpu, core;      /* UL_*; whose GPU; a single core's: its number from 1 */
+    uint8_t  unsure;                /* a single core's, whose number is not sure: its test loads all of them */
     uint16_t vendor;
     /* undervolt.c */
     int     now;                    /* in force */

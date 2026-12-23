@@ -738,7 +738,11 @@ static int uv_walk(ph_uv *u, int v, int safe, int all, int only)
         if (real) g.told = 1;
         /* no clock to read: the work goes with it */
         if (!base && mhz) { base = mhz; base_rate = rate; }
-        else if (!real && base_rate > 0) real = PH_CLAMP((int)(base * rate / base_rate + 0.5), 0, mhz);
+        else if (base_rate > 0) {
+            /* also where the clock that is read says less than the work does: some drivers' readings stand still */
+            int by_work = PH_CLAMP((int)(base * rate / base_rate + 0.5), 0, mhz);
+            if (!real || (real < mhz * 95 / 100 && by_work >= mhz * 97 / 100)) real = by_work;
+        }
         if (!real) real = mhz;
         if (d && real < mhz * 95 / 100) end = mhz;
         if (!g.lo || real < g.lo) g.lo = real;
@@ -758,6 +762,7 @@ static int saves(ph_uv *u, int v, int good)
     ph_clk *d = uv_clk(u);
     int kind = uv_kind(u), r = 0;
     double c[4], w[4], idle = 0;
+    if (u->unsure) return -2;                       /* one of twelve cores: lost in what the others draw */
     phase = L"measuring the watts";
     InterlockedExchange(&now_mhz, 0);
     if (uv_put(u, u->orig)) return -2;
@@ -950,7 +955,7 @@ static void cycle(void)
         uv_note_try(&t);
         if (nc) c_cpu->set_max(c_cpu, c);
         if (ng) c_gpu->set_max(c_gpu, g);
-        if (c_unc && nc) c_unc->set_max(c_unc, (c_unc->min_mhz + (int)((int64_t)(c_unc->max_mhz - c_unc->min_mhz) * (c - mc[0]) / (mc[nc - 1] - mc[0] + 1))) / 100 * 100);
+        if (c_unc && nc) c_unc->set_max(c_unc, PH_CLAMP((c_unc->min_mhz + (int)((int64_t)(c_unc->max_mhz - c_unc->min_mhz) * (c - mc[0]) / (mc[nc - 1] - mc[0] + 1))) / 100 * 100, c_unc->min_mhz, c_unc->max_mhz));
         InterlockedExchange(&now_mhz, nc ? c : g);
         real_mhz(&cpu, -1);
         for (int k = 0; k < CYCLE_MS / 250 && !over() && !ld_errors(); k++) Sleep(250);
