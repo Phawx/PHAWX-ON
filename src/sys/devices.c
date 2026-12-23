@@ -139,12 +139,13 @@ struct dev_def {
 
 typedef struct fan_def {
     ec_bus   bus;
-    uint16_t reg_pwm;
+    uint16_t reg_pwm;                 /* and the next one with `two` */
     uint16_t reg_rpm_hi, reg_rpm_lo;  /* 0 = no tachometer */
     uint16_t reg_en;                  /* 0 = pwm value 0 means automatic */
     uint8_t  en_manual, en_auto;
     uint8_t  pwm_max;
     uint8_t  unproven;                /* a guess: see fan_check */
+    uint8_t  two;                     /* a second fan, by the register after the first one's */
 } fan_def;
 
 static const fan_def fan_gpd_mini_ite = {
@@ -153,6 +154,18 @@ static const fan_def fan_gpd_mini_ite = {
 
 static const fan_def fan_gpd_mini_acpi = {
     { EC_ACPI, ACPI_CMD, ACPI_DATA }, 0x7A, 0x78, 0x79, 0, 0, 0, 244, 1
+};
+
+/* The Linux kernel (drivers/hwmon/gpd-fan.c) has these boards with the Win Mini's registers, read
+   through ports 4E/4F, which no module here may use. On the Win Mini the same byte is there in the
+   ACPI controller too, 400h lower. That it is on the others is a guess, so the first use proves it.
+   Win 4 and Win Max 2 have their fan where the ACPI controller does not reach (1809h, C311h). */
+static const fan_def fan_gpd_two = {
+    { EC_ACPI, ACPI_CMD, ACPI_DATA }, 0x7A, 0x78, 0x79, 0, 0, 0, 244, 1, 1
+};
+
+static const fan_def fan_gpd_mpc2 = {
+    { EC_ACPI, ACPI_CMD, ACPI_DATA }, 0x7A, 0x76, 0x77, 0, 0, 0, 244, 1
 };
 
 static const fan_def *fan;
@@ -166,7 +179,7 @@ static ph_ctl fan_ctls[F_N];
 
 static uint64_t chk_ms;               /* checking since */
 static int chk_rpm;                   /* the fan before */
-static uint8_t chk_old;               /* the register before */
+static uint8_t chk_old[2];            /* the registers before */
 
 #define CHECK_MS 8000
 
@@ -177,36 +190,73 @@ static int read_rpm(void)
     return (hi << 8) | lo;
 }
 
-/* the next run hands the fan back if this one is ended */
+/* The next run hands the fan back if this one is ended. The controller keeps its registers when
+   Windows restarts, so the note has to outlive that. */
 static void fan_took(void)
 {
-    uint8_t j[2] = { chk_old, (uint8_t)fan_ok };
+    uint8_t j[3] = { chk_old[0], (uint8_t)fan_ok, chk_old[1] };
     if (fan_touched) return;
     fan_touched = 1;
-    jr_put(JR_BOOT, L"Fan", j, sizeof j);
+    jr_put(JR_ANY, L"Fan", j, sizeof j);
+    jr_flush();
 }
 
 /* written only when it does not hold the value already, and once more if the write got lost */
-static int fan_put(uint8_t d)
+static int reg_put(uint16_t reg, uint8_t d)
 {
     uint8_t v;
     for (int i = 0; i < 2; i++) {
-        if (ec_rd(&fan->bus, fan->reg_pwm, &v) == 0 && v == d) return 0;
-        if (ec_wr(&fan->bus, fan->reg_pwm, d)) return -1;
+        if (ec_rd(&fan->bus, reg, &v) == 0 && v == d) return 0;
+        if (ec_wr(&fan->bus, reg, d)) return -1;
     }
-    return ec_rd(&fan->bus, fan->reg_pwm, &v) || v == d ? 0 : 1;
+    return ec_rd(&fan->bus, reg, &v) || v == d ? 0 : 1;
 }
 
-/* to the firmware; a register that may not be the fan's gets back what was in it */
-static int fan_write_auto(void)
+static int fan_put(uint8_t d)
 {
-    if (!fan_touched) return 0;
-    if (fan->reg_en ? ec_wr(&fan->bus, fan->reg_en, fan->en_auto) : ec_wr(&fan->bus, fan->reg_pwm, fan_ok ? 0 : chk_old))
-        return -1;
+    int r = 0;
+    for (int i = 0; i <= fan->two && !r; i++) r = reg_put((uint16_t)(fan->reg_pwm + i), d);
+    return r;
+}
+
+/* the speed that is set for the first or second fan, 0 = automatic, -1 = not known */
+static int fan_set_to(int i)
+{
+    uint8_t v;
+    return ec_rd(&fan->bus, (uint16_t)(fan->reg_pwm + i), &v) ? -1 : v;
+}
+
+static void fan_over(void)
+{
     fan_touched = 0;
     chk_ms = 0;
     jr_put(JR_BOOT, L"Fan", NULL, 0);
+    jr_put(JR_ANY, L"Fan", NULL, 0);
+}
+
+/* To the firmware; a register that may not be the fan's gets back what was in it. A known one is
+   looked at even if nothing here has touched it: a speed may be left from before Windows was
+   restarted, or from another program, and "Auto" has to mean it. */
+static int fan_write_auto(void)
+{
+    int bad = 0;
+    if (!fan_touched && (!fan_ok || fan->reg_en || (fan_set_to(0) <= 0 && (!fan->two || fan_set_to(1) <= 0)))) return 0;
+    if (fan->reg_en) bad = ec_wr(&fan->bus, fan->reg_en, fan->en_auto);
+    else for (int i = 0; i <= fan->two; i++) bad |= ec_wr(&fan->bus, (uint16_t)(fan->reg_pwm + i), fan_ok ? 0 : chk_old[i]);
+    if (bad) return -1;
+    fan_over();
     return 0;
+}
+
+/* what an ended run left: 0 = nothing, 1 = a fan, 2 = a byte that was being tried */
+static int fan_left(uint8_t old[2])
+{
+    uint8_t j[3] = { 0 };
+    int n = jr_get(JR_ANY, L"Fan", j, sizeof j) ? 3 : jr_get(JR_BOOT, L"Fan", j, sizeof j);   /* 1.8.0: two bytes, there only */
+    if (n < 2) return 0;
+    old[0] = j[0];
+    old[1] = j[2];
+    return j[1] ? 1 : 2;
 }
 
 static void fan_refuted(const char *why)
@@ -228,7 +278,12 @@ static int fan_check(void)
 {
     if (chk_ms) return 0;
     chk_rpm = read_rpm();
-    if (chk_rpm < 0 || ec_rd(&fan->bus, fan->reg_pwm, &chk_old)) return -1;
+    int a = fan_set_to(0), b = fan->two ? fan_set_to(1) : 0;
+    if (chk_rpm < 0 || a < 0 || b < 0) return -1;
+    /* no fan turns that fast and none is set that high: this is something else, and stays untouched */
+    if (chk_rpm > 12000 || a > fan->pwm_max || b > fan->pwm_max) { fan_refuted("the registers hold something else"); return -1; }
+    chk_old[0] = (uint8_t)a;
+    chk_old[1] = (uint8_t)b;
     fan_took();
     int r = fan_put(fan->pwm_max);
     if (r > 0) fan_refuted("the register does not keep the value");
@@ -244,7 +299,7 @@ static int fan_checking(ph_fan *f)
     if (rpm >= chk_rpm + chk_rpm / 4 && rpm >= chk_rpm + 300) {
         ph_log("device: the fan follows, %d to %d RPM", chk_rpm, rpm);
         chk_ms = 0;
-        chk_old = 0;
+        chk_old[0] = chk_old[1] = 0;
         fan_ok = 1;
         fan_touched = 0;
         fan_took();
@@ -307,15 +362,18 @@ static int fan_init(const dev_def *d)
         if (ec_rd(&fan->bus, fan->reg_rpm_hi, &a) || ec_rd(&fan->bus, fan->reg_rpm_lo, &b)) return -1;
         if (a == 0xFF && b == 0xFF) return -1;
     }
-    uint8_t j[2];
-    if (jr_get(JR_BOOT, L"Fan", j, sizeof j) == sizeof j) {
-        chk_old = j[0];
-        fan_ok = j[1];
+    int left = fan_left(chk_old);
+    if (left) {
+        fan_ok = left == 1;
         fan_touched = 1;
-        if (fan_write_auto()) return -1;
+        /* a byte that was only tried, and no longer holds what was tried, is somebody else's */
+        if (left == 2 && fan_set_to(0) != fan->pwm_max) fan_over();
+        else if (fan_write_auto()) return -1;
         ph_log("device: handed back the fan that an unclean exit left");
     }
     fan_ok = !fan->unproven || cfg_get_int("global", "dev.fanok", 0) == 1;
+    /* set by hand, and nobody watches the temperature for it: from before a restart, or another program's */
+    if (fan_ok && !fan->reg_en && fan_set_to(0) > 0 && !fan_write_auto()) ph_log("device: a fan speed was left in the controller, automatic again");
     uint16_t fl = CF_OPTIONAL | CF_REAPPLY | CF_PROFILE | d->flags;
     /* the first fan of the Fan control section (100) */
     fan_ctls[F_HDR] = (ph_ctl){ .key = NULL, .label = d->name, .type = CT_HEADER, .page = PG_SYSTEM, .order = 110, .flags = d->flags };
@@ -352,6 +410,10 @@ static const dev_ops ec_fan_ops = { fan_init, fan_shutdown, NULL, NULL };
 static const dev_def devs[] = {
     { L"GPD", L"G1617-", NULL, L"GPD Win Mini", &ec_fan_ops, &fan_gpd_mini_ite, 0 },
     { L"GPD", L"G1617-", NULL, L"GPD Win Mini (ACPI EC)", &ec_fan_ops, &fan_gpd_mini_acpi, CF_ADVANCED },
+    { L"GPD", L"G1628-04", NULL, L"GPD Pocket 4", &ec_fan_ops, &fan_gpd_mini_acpi, CF_ADVANCED },
+    { L"GPD", L"G1618-05", NULL, L"GPD Win 5", &ec_fan_ops, &fan_gpd_two, CF_ADVANCED },
+    { L"GPD", L"G1622-01", NULL, L"GPD Duo", &ec_fan_ops, &fan_gpd_two, CF_ADVANCED },
+    { L"GPD", L"G1688-08", NULL, L"GPD Micro PC 2", &ec_fan_ops, &fan_gpd_mpc2, CF_ADVANCED },
 };
 
 /* ---------- backend ---------- */
@@ -401,10 +463,10 @@ static int dv_find(void)
    the controller: as on exit, whoever does so for two seconds is stuck. */
 static int dv_init(void)
 {
-    uint8_t j[2];
+    uint8_t old[2];
     for (int i = 0; i < 4; i++) {
         if (!dv_find()) return 0;
-        if (jr_get(JR_BOOT, L"Fan", j, sizeof j) != sizeof j) return -1;
+        if (!fan_left(old)) return -1;
     }
     InterlockedExchange(&ph_force, 1);
     int r = dv_find();

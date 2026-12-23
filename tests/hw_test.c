@@ -69,6 +69,9 @@ int cfg_get_int(const char *s, const char *k, int def) { int i = ini_at(k, 0); r
 void cfg_set_int(const char *s, const char *k, int v) { char b[16]; snprintf(b, 16, "%d", v); cfg_set_str(s, k, b); }
 int testclk_running(void) { return 0; }
 void ui_refresh(void) {}
+static int gpu_low, gpu_free, loads;         /* the iGPU follows the driver again, whatever the SMU was told */
+int ld_begin(int kind, int vendor, int igpu) { loads++; return 0; }
+void ld_end(void) {}
 int ld_ram_speed(void) { return 2933; }
 void cfg_mark_dirty(void) {}
 void cfg_save(void) { saves++; }
@@ -79,7 +82,8 @@ void autotdp_clks_changed(void) { clks_changed++; }
 int32_t ph_ask_above(int32_t start, int32_t rated) { return start; }
 int ph_snprintf(char *b, int n, const char *f, ...) { va_list a; va_start(a, f); int r = vsnprintf(b, (size_t)n, f, a); va_end(a); return r; }
 void ph_set_core_reader(int (*fn)(int *, int *, int)) {}
-void ph_set_power_reader(int k, int (*fn)(int *)) {}
+static int (*pkg_power)(int *);
+void ph_set_power_reader(int k, int (*fn)(int *)) { if (k == PWR_PKG) pkg_power = fn; }
 int ph_core_aperf(int *m, int max) { return -1; }
 void fmt_watts_mw(const ph_ctl *c, int32_t v, wchar_t *b, int n) {}
 void fmt_mhz(const ph_ctl *c, int32_t v, wchar_t *b, int n) {}
@@ -298,9 +302,10 @@ static int32_t smu_v[S_COUNT];
 static int smu_n, table = 1;
 static const int32_t smu_factory[S_COUNT] = { [S_STAPM_LIMIT] = 15000, [S_FAST_LIMIT] = 30000, [S_SLOW_LIMIT] = 25000,
     [S_APU_SLOW_LIMIT] = 24000, [S_STAPM_TIME] = 275, [S_SLOW_TIME] = 5, [S_TCTL_TEMP] = 100 };
-int smu_detect(void) { return AF_PHOENIX; }
+static int smu_fam = AF_PHOENIX;
+int smu_detect(void) { return smu_fam; }
 static int smu_old;                 /* the memory's clock */
-static int smu_co_of[8];            /* each core's count */
+static int co_last, co_val, smu_co_of[8], co_junk;   /* each core's count; a message with bits set that public tools leave at 0 */
 static int smu_new;                 /* also the fixed iGPU clock and Curve Optimizer */
 int smu_has(int s)
 {
@@ -322,7 +327,7 @@ int smu_set(int s, uint32_t v)
     if (slost) { slost--; return -2; }
     if (s == S_CO_PER && co_bad && v >> 20 == (uint32_t)co_bad - 1) return -1;
     if (s == S_CO_ALL) for (int i = 0; i < 8; i++) smu_co_of[i] = (int)(v << 12) >> 12;
-    if (s == S_CO_PER) { if (v >> 20 > 7) return -1; smu_co_of[v >> 20] = (int)(v << 12) >> 12; smu_n++; return 0; }
+    if (s == S_CO_PER) { co_last = (int)(v >> 20); co_val = (int16_t)v; if (v & 0xF0000) co_junk = 1; if (v >> 20 > 7) return 0; smu_co_of[v >> 20] = (int16_t)v; smu_n++; return 0; }
     smu_v[s] = (int32_t)v < smu_most ? (int32_t)v : smu_most; smu_n++; return 0;
 }
 int smu_pm_ok(void) { return table; }
@@ -347,8 +352,11 @@ static uint64_t hwcr = 0x0100, cstate = 0x404040;
 #define REQ0 0x000014C8ull
 static uint64_t cppc[8] = { REQ0, REQ0, REQ0, REQ0, REQ0, REQ0, REQ0, REQ0 };
 static int cppc_all(int max) { for (int i = 0; i < 8; i++) if ((int)(cppc[i] & 0xFF) != max) return 0; return 1; }
+static int joules;                   /* the energy counter runs at this many watts, 0 = there is none */
 static int cppc_rd(uint32_t r, int cpu, uint64_t *v)
 {
+    if (joules && r == 0xC0010299) { *v = 0xA0A03; return 0; }
+    if (joules && r == 0xC001029B) { static int e; *v = (uint32_t)(0xFFFFF000u + now_ms * 1024 / 1000 * (uint64_t)joules + (uint64_t)(e++ & 1)); return 0; }
     if (r == 0xC00102B0) *v = 0xC8964614;
     else if (r == 0xC00102B1) *v = 1;
     else if (r == 0xC00102B3 && cpu < 8) *v = cppc[cpu];
@@ -410,10 +418,13 @@ int drv_rmw_all(uint32_t r, uint64_t m, uint64_t v)
     return 0;
 }
 
+static int igpu_now(int *mhz, int *pct) { *mhz = gpu_free ? 1900 : smu_v[S_GFX_CLK] < gpu_low ? gpu_low : smu_v[S_GFX_CLK]; *pct = 99; return 0; }
+
 /* ---------- helpers ---------- */
 
 static int set(const char *key, int32_t v) { return ph_ctl_apply(ph_ctl_find(key), v); }
 static void reset(const char *key) { ph_ctl_reset(ph_ctl_find(key)); }
+static const wchar_t *sub_of(const char *key) { static wchar_t b[96]; ph_ctl *c = ph_ctl_find(key); b[0] = 0; if (c->sub) c->sub(c, b, 96); return b; }
 static int smu_clean(void) { return !memcmp(smu_v, smu_factory, sizeof smu_v); }
 
 /* the app was ended: what the next one's init sees is the journal. The rows' state goes with it. */
@@ -484,7 +495,7 @@ static void test_amd(void)
     set("cpu.stapmtime", 100);
     reset("cpu.stapmtime");
     CHECK(smu_v[S_STAPM_TIME] == 100 && (t->flags >> 15) && t->sub);
-    CHECK(!ph_ctl_find("cpu.tdp")->sub);
+    CHECK(!wcsstr(sub_of("cpu.tdp"), L"restarts"));
     smu_v[S_STAPM_TIME] = 275;
     /* firmware sends its own after plugging in */
     set("cpu.tdp", 10000);
@@ -1070,6 +1081,242 @@ static void test_tdp_clk(void)
     table = 1;
 }
 
+/* what an ended 1.7.0 left: 15 settings, without the core's own Curve Optimizer count in the middle */
+static void test_amd_old(void)
+{
+    struct { uint64_t cc6; uint32_t wrote; int32_t cpb, v[30]; } j = { ~0ull, 0, 1, { 0 } };
+    printf("AMD: what 1.7.0 and 1.6.0 left\n");
+    for (int n = 15; n >= 11; n -= 4) {
+        memcpy(smu_v, smu_factory, sizeof smu_v);
+        for (int i = 0; i < 7; i++) { j.v[i] = smu_factory[i]; j.v[n + i] = 0; }
+        j.wrote = 1u << S_STAPM_LIMIT | 1u << S_TCTL_TEMP;
+        j.v[n + S_STAPM_LIMIT] = 9000; j.v[n + S_TCTL_TEMP] = 75;
+        smu_v[S_STAPM_LIMIT] = 9000; smu_v[S_TCTL_TEMP] = 75;
+        if (n == 15) { j.wrote |= 1u << 12 | 1u << 14; j.v[n + 12] = -20; smu_v[S_CO_ALL] = 0xFFFEC; j.v[14] = -1; j.v[n + 14] = 9000; }
+        hwcr |= 1u << 25;
+        jr_put(JR_BOOT, L"Smu", &j, (DWORD)(16 + 8 * n));
+        smu_new = n == 15;
+        restart(&bk_amd);
+        CHECK(smu_v[S_STAPM_LIMIT] == 15000 && smu_v[S_TCTL_TEMP] == 100 && smu_v[S_CO_ALL] == 0 && hwcr == 0x0100);
+        CHECK(ph_ctl_find("cpu.tdp")->def == 15000);
+        bk_amd.shutdown();
+        windows_restarts();
+    }
+    smu_new = 0;
+    /* of no known length: nothing is made of it */
+    jr_put(JR_BOOT, L"Smu", &j, 16 + 8 * 13);
+    int n = smu_n;
+    restart(&bk_amd);
+    CHECK(smu_n == n);
+    windows_restarts();
+}
+
+/* one highest TDP on battery, a boost that follows the TDP, and insisting */
+static void test_amd_how(void)
+{
+    printf("AMD: what the limits are made of\n");
+    memcpy(smu_v, smu_factory, sizeof smu_v);
+    now_ms += 60000;
+    restart(&bk_amd);
+    set("cpu.tdp", 20000); set("cpu.tdpboost", 12000);
+    CHECK(smu_v[S_FAST_LIMIT] == 20000 && wcsstr(sub_of("cpu.tdpboost"), L"20 W is used"));
+    reset("cpu.tdpboost");
+    set("cpu.boostplus", 5000);
+    CHECK(smu_v[S_FAST_LIMIT] == 25000 && smu_v[S_SLOW_LIMIT] == 20000);
+    set("cpu.tdp", 8000);
+    CHECK(limits(8000, 13000, 8000));
+    set("cpu.dcmax", 10000);
+    CHECK(limits(8000, 13000, 8000));
+    g_plat.on_ac = 0;
+    ph_apply_all(0);
+    CHECK(limits(8000, 10000, 8000));
+    set("cpu.tdp", 20000);                          /* a game's own */
+    CHECK(all_limits(10000) && wcsstr(sub_of("cpu.tdp"), L"10 W at most") && ph_tdp_clk()->max_mhz == 10000);
+    now_ms += 60000;
+    reset("cpu.tdp"); reset("cpu.boostplus");
+    CHECK(all_limits(10000));
+    /* the charger: the firmware has set what it wants there, and that stays */
+    g_plat.on_ac = 1;
+    firmware(28000, 40000, 35000);
+    smu_v[S_APU_SLOW_LIMIT] = 30000;
+    now_ms += 60000;
+    ph_apply_all(0);
+    CHECK(limits(28000, 40000, 35000) && smu_v[S_APU_SLOW_LIMIT] == 30000 && journal() == 0);
+    reset("cpu.dcmax");
+    CHECK(limits(28000, 40000, 35000) && journal() == 0);
+    /* or it has not: then what was there before goes back */
+    memcpy(smu_v, smu_factory, sizeof smu_v);
+    g_plat.on_ac = 0;
+    now_ms += 60000;
+    restart(&bk_amd);
+    set("cpu.dcmax", 10000);
+    CHECK(all_limits(10000));
+    g_plat.on_ac = 1;
+    now_ms += 60000;
+    ph_apply_all(0);
+    CHECK(smu_clean() && journal() == 0);
+    reset("cpu.dcmax");
+    /* a chip that does not tell its TDP: both wait for one */
+    table = 0;
+    restart(&bk_amd);
+    g_plat.on_ac = 0;
+    CHECK(set("cpu.dcmax", 10000) == 0 && set("cpu.boostplus", 3000) == 0 && smu_clean() && wcsstr(sub_of("cpu.dcmax"), L"once a TDP"));
+    set("cpu.tdp", 6000);
+    CHECK(limits(6000, 9000, 6000));
+    set("cpu.tdp", 9000);
+    CHECK(limits(9000, 10000, 9000));
+    g_plat.on_ac = 1;
+    ph_apply_all(0);
+    CHECK(limits(9000, 12000, 9000));
+    bk_amd.shutdown();
+    windows_restarts();
+    table = 1;
+    memcpy(smu_v, smu_factory, sizeof smu_v);
+    /* the maker's software in a game: three tries and a rest, or no rest at all */
+    now_ms += 60000;
+    restart(&bk_amd);
+    watch_for(60000);
+    front = on_screen = 1;
+    set("cpu.tdp", 9000);
+    CHECK(set("cpu.keep", 1) == 0);
+    toast[0] = 0;
+    int ours = 0;
+    for (int i = 0; i < 60; i++) { firmware(28000, 40000, 35000); watch_for(4000); ours += smu_v[S_STAPM_LIMIT] == 9000; }
+    CHECK(ours >= 58 && !toast[0] && w_timer == 1000);
+    watch_for(70000);
+    CHECK(w_timer == 5000);
+    front = on_screen = 0;                          /* on the desktop there is a rest again */
+    ours = 0;
+    for (int i = 0; i < 60; i++) { firmware(28000, 40000, 35000); input_t = (DWORD)now_ms; watch_for(5000); ours += smu_v[S_STAPM_LIMIT] == 9000; }
+    CHECK(ours < 10 && wcsstr(toast, L"Keep my limits"));
+    set("cpu.keep", 0);
+    now_ms += 60000;
+    reset("cpu.tdp");
+    bk_amd.shutdown();
+    windows_restarts();
+    memcpy(smu_v, smu_factory, sizeof smu_v);
+    /* cool and quiet */
+    now_ms += 60000;
+    restart(&bk_amd);
+    CHECK(set("cpu.tctl", 40) == 0 && smu_v[S_TCTL_TEMP] == 45 && wcsstr(sub_of("cpu.tctl"), L"slower"));
+    reset("cpu.tctl");
+    CHECK(smu_clean());
+    bk_amd.shutdown();
+    watch_for(60000);
+    /* a package counter where there is no table, also over its 32 bits */
+    int mw = 0;
+    table = 0;
+    joules = 12;
+    g_plat.family = 0x17;
+    pkg_power = NULL;
+    restart(&bk_amd);
+    CHECK(pkg_power != NULL);
+    if (!pkg_power) return;
+    CHECK(pkg_power(&mw) != 0);
+    for (int i = 0; i < 40; i++) { now_ms += 1000; CHECK(!pkg_power(&mw) && mw > 11900 && mw < 12100); }
+    now_ms += 60000;
+    CHECK(pkg_power(&mw) != 0);                     /* too long ago */
+    bk_amd.shutdown();
+    windows_restarts();
+    joules = 0;
+    pkg_power = NULL;
+    restart(&bk_amd);
+    CHECK(!pkg_power);
+    g_plat.family = 0;
+    table = 1;
+    bk_amd.shutdown();
+    windows_restarts();
+}
+
+/* the fixed iGPU clock after a driver restart: let go of only where it is seen to have ended */
+static void test_igpu_free(void)
+{
+    printf("AMD: a driver restart and the fixed iGPU clock\n");
+    memcpy(smu_v, smu_factory, sizeof smu_v);
+    smu_new = 1;
+    now_ms += 60000;
+    restart(&bk_amd);
+    watch_for(60000);
+    ph_set_igpu_reader(igpu_now);
+    gpu_free = 0;
+    ph_igpu_restart(0); ph_igpu_restart(1);
+    CHECK(!loads && !smu_v[S_GFX_CLK] && !w_timer);         /* it was never used */
+    set("gpu.igpufix", 1);
+    ph_clk *d = ph_gpu_clk();
+    d->set_max(d, 1200); d->reset(d);
+    CHECK(smu_v[S_GFX_CLK] == 2800);
+    /* it does not end: the highest clock again, as before */
+    ph_igpu_restart(0);
+    CHECK(smu_v[S_GFX_CLK] == 800 && loads == 1);
+    ph_igpu_restart(1);
+    CHECK(w_timer == 1000);
+    watch_for(20000);
+    CHECK(smu_v[S_GFX_CLK] == 2800 && journal() && wcsstr(toast, L"top clock") && !w_timer);
+    /* it does: nothing is sent any more, not on exit either */
+    ph_igpu_restart(0);
+    gpu_free = 1;
+    ph_igpu_restart(1);
+    watch_for(20000);
+    CHECK(journal() == 0 && wcsstr(toast, L"its own clock"));
+    smu_v[S_GFX_CLK] = 1;
+    bk_amd.shutdown();
+    CHECK(smu_v[S_GFX_CLK] == 1);
+    /* a chip that takes no clock that low proves nothing */
+    restart(&bk_amd);
+    gpu_free = 0;
+    gpu_low = 1000;
+    set("gpu.igpufix", 1);
+    d->set_max(d, 1200); d->reset(d);
+    ph_igpu_restart(0);
+    CHECK(smu_v[S_GFX_CLK] == 2800);
+    ph_igpu_restart(1);
+    watch_for(20000);
+    CHECK(smu_v[S_GFX_CLK] == 2800 && journal());
+    gpu_low = 0;
+    /* a clock that is set meanwhile counts */
+    ph_igpu_restart(0);
+    gpu_free = 1;
+    ph_igpu_restart(1);
+    d->set_max(d, 1500);
+    watch_for(20000);
+    CHECK(smu_v[S_GFX_CLK] == 1500 && journal());
+    d->reset(d);
+    set("gpu.igpufix", 0);
+    bk_amd.shutdown();
+    ph_set_igpu_reader(NULL);
+    smu_new = 0;
+    gpu_free = 0;
+    memcpy(smu_v, smu_factory, sizeof smu_v);
+}
+
+/* which chips have a count per core, and what goes out for core 10 of one with two blocks */
+static void test_co_cores(void)
+{
+    static const struct { int fam, n, hybrid, rows, last; } c[] = {
+        { AF_STRIX, 12, 1, 12, 0xB }, { AF_STRIX, 8, 1, 0, 0 }, { AF_KRACKAN, 8, 1, 8, 7 }, { AF_KRACKAN, 6, 1, 0, 0 },
+        { AF_STRIXHALO, 16, 0, 16, 0x107 }, { AF_DRAGON, 8, 0, 8, 7 }, { AF_DRAGON, 12, 0, 0, 0 }, { AF_FIRE, 16, 0, 16, 0x107 },
+        { AF_PHOENIX, 8, 0, 8, 7 }, { AF_PHOENIX, 8, 1, 0, 0 }, { AF_VANGOGH, 4, 0, 4, 3 },
+    };
+    printf("AMD: Curve Optimizer per core\n");
+    int nc = g_plat.ncores, hy = g_plat.hybrid;
+    smu_new = 1;
+    for (int i = 0; i < PH_ARRAY(c); i++) {
+        char k[16];
+        smu_fam = c[i].fam; g_plat.ncores = c[i].n; g_plat.hybrid = c[i].hybrid;
+        restart(&bk_amd);
+        snprintf(k, sizeof k, "cpu.co%d", c[i].rows);
+        co_last = -1;
+        if (c[i].rows) { CHECK(set(k, -7) == 0 && co_last == c[i].last && co_val == -7); reset(k); }
+        else { CHECK(set("cpu.co", -7) == 0 && co_last == -1); reset("cpu.co"); }
+        bk_amd.shutdown();
+        CHECK(journal() == 0);
+    }
+    CHECK(!co_junk);
+    smu_fam = AF_PHOENIX; g_plat.ncores = nc; g_plat.hybrid = hy;
+    smu_new = 0;
+    memcpy(smu_v, smu_factory, sizeof smu_v);
+}
+
 static const GUID EPP0 = { 0x36687f9e, 0xe3a5, 0x4dbf, { 0xb1, 0xdc, 0x15, 0xeb, 0x38, 0x1c, 0x68, 0x63 } },
                   EPP1 = { 0x36687f9e, 0xe3a5, 0x4dbf, { 0xb1, 0xdc, 0x15, 0xeb, 0x38, 0x1c, 0x68, 0x64 } },
                   MIN0 = { 0x0cc5b647, 0xc1df, 0x4637, { 0x89, 0x1a, 0xde, 0xc3, 0x5c, 0x31, 0x85, 0x83 } },
@@ -1139,8 +1386,16 @@ static void test_plan(void)
     /* the CPU max clock is still in force after a row on the same setting went back */
     ph_register_ctl(&cpumax);
     set("auto.cpumax", 2000); set("cpu.freqcap_p", 2500); set("cpu.freqcap", 3000);
+    CHECK(pw(&FREQ0)[0] == 2000 && pw(&FREQ1)[0] == 2000);       /* the lower of the two, whichever came last */
+    set("cpu.freqcap", 1500);
+    CHECK(pw(&FREQ0)[0] == 1500 && pw(&FREQ1)[0] == 2000);
+    set("auto.cpumax", 1800);
+    CHECK(pw(&FREQ0)[0] == 1500 && pw(&FREQ1)[0] == 1800);
+    ph_apply_all(0);
+    CHECK(pw(&FREQ0)[0] == 1500 && pw(&FREQ1)[0] == 1800);
+    set("auto.cpumax", 2000); set("cpu.freqcap", 3000);
     reset("cpu.freqcap");
-    CHECK(pw(&FREQ0)[0] == 2000 && pw(&FREQ1)[0] == 2500);
+    CHECK(pw(&FREQ0)[0] == 2000 && pw(&FREQ1)[0] == 2000);
     reset("cpu.freqcap_p");
     CHECK(pw(&FREQ1)[0] == 2000);
     reset("auto.cpumax");
@@ -1285,14 +1540,14 @@ static void test_moves(void)
     CHECK(pws(&plan_b, &EPP0)[0] == 33 && pws(&plan_b, &HIBER)[0] == 0 && pw(&EPP0)[0] == 20 && pw(&HIBER)[1] == 7200);
     reset("cpu.cores_e"); reset("power.hibernate"); reset("power.epp");
     CHECK(pw(&EPP0)[0] == 33 && journal() == 0);
-    /* the CPU max clock goes along too, and as at a start a frequency cap of its own comes after it */
+    /* the CPU max clock goes along too, and the lower of it and a cap of its own counts there too */
     set("auto.cpumax", 2000); set("cpu.freqcap", 3000);
     plan = plan_b;
     ph_watch_plan();
-    CHECK(pw(&FREQ0)[0] == 3000 && pw(&FREQ1)[0] == 2000 && pws(&plan_a, &FREQ0)[0] == 0);
+    CHECK(pw(&FREQ0)[0] == 2000 && pw(&FREQ1)[0] == 2000 && pws(&plan_a, &FREQ0)[0] == 0);
     plan = plan_a;
     ph_watch_plan();
-    CHECK(pw(&FREQ0)[0] == 3000 && pw(&FREQ1)[0] == 2000 && pws(&plan_b, &FREQ0)[0] == 0);
+    CHECK(pw(&FREQ0)[0] == 2000 && pw(&FREQ1)[0] == 2000 && pws(&plan_b, &FREQ0)[0] == 0);
     reset("cpu.freqcap"); reset("auto.cpumax");
     CHECK(pw(&FREQ0)[0] == 0 && journal() == 0);
     /* what AutoTDP holds is its own to put back first (plan_check, at most 2 s later) */
@@ -1549,6 +1804,31 @@ static void test_fans(void)
     CHECK(fan_use(&f, FM_MANUAL, 25) == 0);
     f_temp = 90; secs(1); CHECK(f_duty == 100);
     f_temp = 80; secs(1); CHECK(f_duty == 25);
+    /* a manual speed without a temperature: the firmware sees to it, until it can be read again */
+    f_temp = 0; secs(4); CHECK(f_duty == 25);
+    secs(1); CHECK(f_duty == -1);
+    secs(20); CHECK(f_duty == -1);
+    f_temp = 50; secs(1); CHECK(f_duty == 25);
+    /* sleep: the firmware's, and nothing takes it back before the rows are set again */
+    fans_sleep();
+    CHECK(f_duty == -1);
+    secs(3); CHECK(f_duty == -1);
+    CHECK(fan_use(&f, FM_MANUAL, 25) == 0 && f_duty == 25);
+    fan_use(&f, FM_CURVE, 0); f_temp = 70; secs(1);
+    CHECK(f_duty == 65);
+    fans_sleep();
+    CHECK(f_duty == -1);
+    now_ms += 3600000;
+    CHECK(fan_use(&f, FM_CURVE, 0) == 0);
+    secs(1);
+    CHECK(f_duty == 65);
+    fans_sleep(); secs(59); CHECK(f_duty == -1);        /* it did not sleep after all */
+    secs(2); CHECK(f_duty == 65);
+    fan_use(&f, FM_FULL, 0);
+    f_temp = 0; secs(10); CHECK(f_duty == 100);
+    fans_sleep(); CHECK(f_duty == -1 && timer);
+    fan_use(&f, FM_FULL, 0); CHECK(f_duty == 100);
+    f_temp = 50;
     /* nothing to do: no timer */
     CHECK(fan_use(&f, FM_FULL, 0) == 0 && f_duty == 100 && !timer);
     f_fail = 1;
@@ -1598,6 +1878,10 @@ int main(void)
     test_watch();
     test_tdp_clk();
     test_amd_new();
+    test_amd_old();
+    test_amd_how();
+    test_igpu_free();
+    test_co_cores();
     test_intel();
     test_plan();
     test_mode();

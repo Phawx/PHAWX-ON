@@ -294,17 +294,37 @@ static int msr_writes;
 #define hw_tdp ((int32_t)((msr & 0x7FFF) * 125))
 #define hw_boost ((int32_t)((msr >> 32 & 0x7FFF) * 125))
 
+/* the temperature target: TjMax 110, 5 below it by the firmware, and bits of others around it */
+#define TT0 0x056E1200ull
+static uint64_t tt = TT0, reasons;
+/* the second place for the power limits, in MCHBAR: PL1 and PL2 in 1/4 W here, 0 = not in force */
+static uint32_t second[2];
+int drv_pci_rd(uint32_t bdf, uint32_t off, uint32_t *v) { *v = off == 0x48 ? 0xFEDC0001u : 0; return off != 0x48 && off != 0x4C; }
+int drv_mem_rd32(uint64_t pa, uint32_t *v)
+{
+    if (pa == 0xFEDC5938u) *v = 0xA0E02;
+    else if (pa == 0xFEDC59A0u || pa == 0xFEDC59A4u) *v = second[pa >> 2 & 1];
+    else return -1;
+    return 0;
+}
+static int insist;
+int ph_watch_insist(void) { return insist; }
+void ph_watch_row(void) {}
 int drv_ok(void) { return 1; }
 int drv_rdmsr(uint32_t r, uint64_t *v)
 {
     if (r == 0x610) *v = msr;
     else if (r == 0x606) *v = 0xA0E03;
     else if (r == 0x614) *v = 35ull * 8 << 32 | 3 * 8 << 16 | 15 * 8;
+    else if (r == 0x1A2) *v = tt;
+    else if (r == 0xCE) *v = 1ull << 30;
+    else if (r == 0x64F) *v = reasons;
     else return -1;
     return 0;
 }
 static int msr_fail;                    /* so many writes are refused */
-int drv_wrmsr(uint32_t r, uint64_t v) { if (r != 0x610 || (msr_fail && msr_fail--)) return -1; msr = v; msr_writes++; return 0; }
+static int tt_locked;
+int drv_wrmsr(uint32_t r, uint64_t v) { if (r == 0x1A2) { if (!tt_locked) tt = v; return 0; } if (r != 0x610 || (msr_fail && msr_fail--)) return -1; msr = v; msr_writes++; return 0; }
 int drv_rdmsr_cpu(uint32_t r, int cpu, uint64_t *v) { return -1; }
 void ph_set_cpu_temp_reader(int (*fn)(int *)) {}
 void ph_set_core_reader(int (*fn)(int *, int *, int)) {}
@@ -319,8 +339,9 @@ static int watched, toasts;
 void ph_watch(void (*look)(void), int on) { watched = on; }
 void ui_toast(const wchar_t *m) { toasts++; }
 void fmt_watts_mw(const ph_ctl *c, int32_t v, wchar_t *b, int n) {}
-int jr_get(int boot, const wchar_t *name, void *d, DWORD n) { return 0; }
-void jr_put(int boot, const wchar_t *name, const void *d, DWORD n) {}
+static uint64_t tcc_note[2]; static int tcc_noted;
+int jr_get(int boot, const wchar_t *name, void *d, DWORD n) { if (!tcc_noted || lstrcmpW(name, L"IntelTcc")) return 0; memcpy(d, tcc_note, n); return (int)n; }
+void jr_put(int boot, const wchar_t *name, const void *d, DWORD n) { if (lstrcmpW(name, L"IntelTcc")) return; tcc_noted = n > 0; if (n) memcpy(tcc_note, d, n); }
 static int set_target(ph_ctl *c, int32_t v) { (void)c; hw_target = v; return 0; }
 static int set_ui(ph_ctl *c, int32_t v) { (void)c; hw_ui = v; return 0; }
 static const wchar_t *const tch[] = { L"Refresh", L"Half", L"Custom", NULL };
@@ -562,6 +583,125 @@ static void test_limits(void)
     ctl_fresh();
 }
 
+static const wchar_t *sub_of(const ph_ctl *c) { static wchar_t b[96]; b[0] = 0; c->sub(c, b, 96); return b; }
+
+/* one highest TDP on battery, a boost that follows the TDP, a limit in the other place, and insisting */
+static void test_how(void)
+{
+    ph_ctl *cap = &intel_ctls[C_DCMAX], *plus = &intel_ctls[C_PLUS];
+    printf("what the limits are made of\n");
+    ctl_fresh();
+    g_plat.on_ac = 1;
+    ph_ctl_apply(tdp, 20000); ph_ctl_apply(boost, 12000);
+    CHECK(hw_boost == 20000 && wcsstr(sub_of(boost), L"20 W is used"));
+    ph_ctl_reset(boost);
+    /* the boost goes along, whatever sets the TDP */
+    ph_ctl_apply(plus, 6000);
+    CHECK(hw_tdp == 20000 && hw_boost == 26000);
+    ph_ctl_apply(tdp, 8000);
+    CHECK(hw_tdp == 8000 && hw_boost == 14000);
+    ph_ctl_reset(tdp);
+    CHECK(hw_tdp == FACTORY_W && hw_boost == FACTORY_W + 6000);
+    /* on battery both stay under the cap, in a game that brings 20 W of its own as well */
+    CHECK(ph_ctl_apply(cap, 12000) == 0 && hw_boost == FACTORY_W + 6000 && !cfg_dc_able(cap));
+    ph_ctl_apply(tdp, 20000);
+    power(0);
+    CHECK(hw_tdp == 12000 && hw_boost == 12000 && wcsstr(sub_of(tdp), L"12 W at most") && ph_tdp_clk()->max_mhz == 12000);
+    ph_ctl_apply(tdp, 10000);
+    CHECK(hw_tdp == 10000 && hw_boost == 12000);
+    ph_ctl_reset(tdp);
+    CHECK(hw_tdp == 12000 && hw_boost == 12000 && watched);         /* the firmware's own 15 W too */
+    power(1);
+    CHECK(hw_tdp == FACTORY_W && hw_boost == FACTORY_W + 6000);
+    ph_ctl_reset(plus);
+    CHECK(msr == FACTORY && !watched);
+    power(0);
+    CHECK(hw_tdp == 12000 && hw_boost == 12000 && watched);
+    ph_ctl_reset(cap);
+    CHECK(msr == FACTORY && !watched);
+    power(1);
+    /* a lower limit in the other place, which moves while it runs */
+    ph_ctl_apply(tdp, 25000);
+    CHECK(!wcsstr(sub_of(tdp), L"firmware"));
+    second[0] = 0x8000 | 10 * 4; second[1] = 0x8000 | 60 * 4;
+    now_ms += 5000;
+    bk_intel.tick();
+    CHECK(wcsstr(sub_of(tdp), L"holds it at 10 W") && ph_tdp_clk()->max_mhz == 10000 && hw_tdp == 25000);
+    second[0] = 0x8000 | 17 * 4;
+    now_ms += 5000;
+    bk_intel.tick();
+    CHECK(wcsstr(sub_of(tdp), L"holds it at 17 W") && ph_tdp_clk()->max_mhz == 17000);
+    second[0] = 10 * 4;                     /* there, but not in force */
+    bk_intel.tick();
+    CHECK(!wcsstr(sub_of(tdp), L"firmware") && ph_tdp_clk()->max_mhz == 25000);
+    second[0] = second[1] = 0;
+    /* insisted on: set again each time, and looked at more often */
+    toasts = 0;
+    insist = 1;
+    for (int i = 0; i < 40; i++) { msr = 0x00DD80A000DD8050ull; now_ms += 1000; bk_intel.tick(); CHECK(hw_tdp == 25000 && watched == 2); }
+    CHECK(!toasts);
+    now_ms += 70000;
+    bk_intel.tick(); bk_intel.tick();
+    CHECK(watched == 1);
+    insist = 0;
+    ctl_fresh();
+}
+
+/* the temperature at which an Intel chip slows down, and what slows it */
+static void test_heat(void)
+{
+    ph_ctl *t = &intel_ctls[C_TCC], *w = &intel_ctls[C_WHY];
+    int32_t v;
+    wchar_t b[64];
+    printf("Intel temperature limit\n");
+    CHECK(!(t->flags & CF_HIDDEN) && t->max == 110 && t->min == 47 && t->def == 105 && !t->get(t, &v) && v == 105);
+    CHECK(!ph_ctl_apply(t, 80) && tt == ((TT0 & ~0x3F000000ull) | 30u << 24) && watched && tcc_noted);
+    /* the firmware puts its own back */
+    tt = (tt & ~0x3F000000ull) | 8u << 24;
+    now_ms += 5000;
+    bk_intel.tick();
+    CHECK((tt >> 24 & 0x3F) == 30);
+    ph_ctl_reset(t);
+    CHECK((tt >> 24 & 0x3F) == 8 && !watched && !tcc_noted);
+    tt = TT0;
+    /* taken but not kept: refused, and nothing is left behind */
+    tt_locked = 1;
+    CHECK(ph_ctl_apply(t, 70) != 0 && tt == TT0 && !tcc_noted && !watched);
+    tt_locked = 0;
+    ph_ctl_apply(t, 60);
+    bk_intel.shutdown();
+    CHECK(tt == TT0 && !tcc_noted);
+    /* ended while it was set */
+    t->active = 0;
+    ph_ctl_apply(t, 60);
+    memset(&tcc, 0, sizeof tcc);
+    t->active = 0;
+    tcc_init();
+    CHECK(tt == TT0 && !tcc_noted);
+    /* locked by the firmware, or older than Skylake: no row */
+    tt = TT0 | 1ull << 31;
+    tcc_init();
+    CHECK(t->flags & CF_HIDDEN);
+    tt = TT0;
+    g_plat.model = 0x3C;
+    tcc_init();
+    CHECK(t->flags & CF_HIDDEN);
+    g_plat.model = 0xAA;
+    tcc_init();
+    CHECK(!(t->flags & CF_HIDDEN));
+    static const struct { uint32_t r; const wchar_t *t; } why_is[] = {
+        { 0, L"Nothing" }, { 0x1000, L"Nothing" }, { 0x0400, L"power" }, { 0x0C002, L"--" }, { 0x0402, L"Heat" }, { 0x0100, L"current" }, { 0x04000800, L"power" },
+    };
+    for (int i = 0; i < PH_ARRAY(why_is); i++) {
+        reasons = why_is[i].r;
+        bk_intel.tick();
+        w->fmt(w, 0, b, 64);
+        CHECK(wcsstr(b, why_is[i].t));
+    }
+    reasons = 0;
+    ctl_fresh();
+}
+
 /* the TDP as a clock domain, which AutoTDP lowers where there is no GPU clock */
 static void test_tdp_clk(void)
 {
@@ -709,8 +849,12 @@ static void test_slog(void)
 int main(void)
 {
     g_plat.vendor = VENDOR_INTEL;
+    g_plat.family = 6;
+    g_plat.model = 0xAA;
     test_dc();
     test_limits();
+    test_how();
+    test_heat();
     test_tdp_clk();
     test_step();
     test_slog();

@@ -147,7 +147,7 @@ typedef struct {
     wchar_t name[64];
     int uv_on;              /* the curve is offset: no clock above the chip's own highest */
     int v2;
-    double off_orig;
+    double off_orig, off_now;
     ph_uv uv;
     saved left;             /* what an ended run left */
     tsample ui, at;
@@ -180,7 +180,9 @@ static int apply_range(igpu *g)
     if (g->user_max > 0) mx = g->user_max;
     if (g->clk_max > 0 && (!mx || g->clk_max < mx)) mx = g->clk_max;
     mn = g->clk_min > 0 ? g->clk_min : g->user_min;
-    if (!mx && g->uv_on) mx = g->hw_max;
+    /* as on NVIDIA: the top comes down by what the curve went up, or the card would run faster than by itself */
+    int top = g->hw_max - (g->uv_on && g->off_now > g->off_orig ? (int)(g->off_now - g->off_orig) : 0);
+    if (g->uv_on && (!mx || mx > top)) mx = top;
     ctl_freq_range_t r = { sizeof r, 0, -1.0, -1.0 };
     if (!mx && !mn) {
         if (!g->range_written) return 0;
@@ -390,8 +392,7 @@ static void release_pl(ph_ctl *c)
 }
 
 /* ---------- less voltage (Arc cards) ----------
-   As on NVIDIA: the curve is moved to a higher clock at each voltage and the clock held at the
-   card's own highest. Intel wants its overclocking waiver first, which the row's question asks
+   As on NVIDIA: the curve is moved to a higher clock at each voltage and the clock is held. Intel wants its overclocking waiver first, which the row's question asks
    the user for. */
 
 /* The first calls, or those that newer cards want in their place. Setting fails before the waiver,
@@ -412,13 +413,14 @@ static int off_set(igpu *g, double v)
     return 0;
 }
 
-/* Intel: the offset does not live through a reset of the driver, and is not to be set again by itself */
+/* Intel: the offset does not live through a reset of the driver, and is not to be set again by itself.
+   Another program may have changed it as well */
 static int uv_gone(ph_uv *u)
 {
     igpu *g = gpus[u->arg];
     double v;
     lk();
-    int r = !g->uv_on || off_get(g, &v) ? -1 : v > g->off_orig - 1 && v < g->off_orig + 1;
+    int r = !g->uv_on || off_get(g, &v) ? -1 : v > g->off_orig - 1 && v < g->off_orig + 1 ? 2 : 0;
     ulk();
     return r;
 }
@@ -428,17 +430,20 @@ static int uv_apply(ph_uv *u, int v)
     igpu *g = gpus[u->arg];
     int on = v != u->orig, was = g->uv_on, r = 0;
     lk();
+    double old = was ? g->off_now : g->off_orig, to = on ? (double)v : g->off_orig;
     if (on) {
         g->uv_on = 1;
         if (!was) journal(g);
+        g->off_now = to > old ? to : old;
         r = igcl.waiver(g->dev) != CTL_OK || apply_range(g) ? -1 : 0;
     }
-    if (!r) r = off_set(g, on ? (double)v : g->off_orig);
+    if (!r) r = off_set(g, to);
+    g->off_now = r ? old : to;
     if (r ? on && !was : !on) {
         g->uv_on = 0;
         apply_range(g);
         journal(g);
-    }
+    } else if (on) apply_range(g);
     ulk();
     return r;
 }
@@ -458,7 +463,8 @@ static void uv_find(igpu *g, int idx)
     g->uv = (ph_uv){ .key = "arc.uv", .label = L"GPU undervolt", .unit = L"MHz", .step = 15, .stage = 30, .put = uv_apply, .gone = uv_gone,
                      .arg = idx, .page = PG_GPU, .load = UL_GPU, .vendor = 0x8086,
                      .order = 330, .orig = (int)g->off_orig, .deepest = (hi < 210 ? hi : 210) / 15 * 15,
-                     .desc = L"This uses Intel's overclocking control, and turning it on accepts Intel's waiver: Intel says such settings "
+                     .desc = L"Every clock then takes less voltage, and the highest clock is held lower by the same amount. "
+                             L"This uses Intel's overclocking control, and turning it on accepts Intel's waiver: Intel says such settings "
                              L"can shorten the card's life and end its warranty. Too much can freeze or restart the PC, and work that is "
                              L"not saved is lost. After that Phawx ON leaves undervolts off until you turn them on again." };
     uv_register(&g->uv);

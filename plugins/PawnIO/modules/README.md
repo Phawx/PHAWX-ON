@@ -6,8 +6,8 @@ program brings the modules it uses. These are the ones Phawx ON uses:
 
 | File | Used for |
 |---|---|
-| `IntelMSR.bin` | Intel CPU power limits, turbo and uncore limits, voltage offsets and energy counters |
-| `IntelMCHBAR.bin` | Intel power limit mirror (read only) |
+| `IntelMSR.bin` | Intel CPU power and temperature limits, what slows the chip down, turbo and uncore limits, voltage offsets and energy counters |
+| `IntelMCHBAR.bin` | The firmware's own Intel power limits (read only) |
 | `AMDFamily17.bin` | AMD Ryzen CPU registers (CPU clock, boost) |
 | `RyzenSMU.bin` | AMD power limits, iGPU clock, Curve Optimizer and the power table |
 | `LpcACPIEC.bin` | Embedded controller (fan control) |

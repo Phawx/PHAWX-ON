@@ -13,3 +13,9 @@ ini "[global]" "app.migrated=1" "dev.fanok=1" "dev.fanmode=1" "dev.fanspeed=20";
 echo "the byte is not the fan's"
 factory; set_hw fan_dead 1; set_hw ec_7a 37; ini "[global]" "app.migrated=1" "dev.fanmode=1" "dev.fanspeed=20"
 start; is "tried" "$(fan)" 244; sleep 9; is "what was in it is back" "$(fan)" 55; is "not tried again" "$(cfg global dev.fanmode)" d; quit; is "after exit" "$(fan)" 55; factory
+echo "Windows restarts in the middle: the controller keeps the slow speed, the next start hands it back"
+ini "[global]" "app.migrated=1" "dev.fanok=1" "dev.fanmode=1" "dev.fanspeed=20"; start; is "slow" "$(fan)" 49
+reboot; gpd; ini "[global]" "app.migrated=1" "dev.fanok=1"; start; is "handed back" "$(fan)" 0; quit
+echo "nobody sees how hot it gets"
+ini "[global]" "app.migrated=1" "dev.fanok=1" "dev.fanmode=1" "dev.fanspeed=20"; start; is "slow" "$(fan)" 49
+set_hw fail_temp 1; set_hw fail_msr 0; sed -i '/^cputemp /d' "$HW/state.txt"; sleep 12; is "the firmware has it" "$(fan)" 0; set_hw fail_temp 0; sleep 4; is "and gives it back" "$(fan)" 49; quit; factory

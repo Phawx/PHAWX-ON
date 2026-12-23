@@ -930,12 +930,12 @@ static int uv_apply(ph_uv *u, int v)
     return r;
 }
 
-/* after a crash of its own the driver goes back to the card's voltage */
+/* after a crash of its own the driver goes back to the card's voltage, and so does a reset in Adrenalin */
 static int uv_gone(ph_uv *u)
 {
     adlx_int v = 0;
     lk();
-    int r = !volt_written || volt_now == volt_orig || !have_volt || !x.mgt || x.mgt->pVtbl->GetGPUVoltage(x.mgt, &v) != ADLX_OK ? -1 : v == volt_orig;
+    int r = !volt_written || volt_now == volt_orig || !have_volt || !x.mgt || x.mgt->pVtbl->GetGPUVoltage(x.mgt, &v) != ADLX_OK ? -1 : v == volt_orig ? 2 : 0;
     ulk();
     return r;
 }
@@ -1189,6 +1189,7 @@ static int act_restart(ph_ctl *c, int32_t v)
 {
     HDEVINFO h = SetupDiGetClassDevsW(&guid_display, NULL, NULL, DIGCF_PRESENT);
     if (h == INVALID_HANDLE_VALUE) return -1;
+    ph_igpu_restart(0);
     lk();
     vendor_close();
     reopen_at = 0;
@@ -1221,6 +1222,7 @@ static int act_restart(ph_ctl *c, int32_t v)
     reopen_at = ph_ms() + 4000;
     ulk();
     if (n) restart_pending = 0;
+    ph_igpu_restart(1);
     return n ? 0 : -1;
 }
 

@@ -58,7 +58,7 @@ static int waits(const ph_uv *u) { return !u->ok && (waiting || u->down); }
 static int side(const ph_uv *u) { return u->deepest < 0 ? -1 : 1; }
 
 /* the value a failure is blamed on, 0 = none */
-static int blamed(const ph_uv *u) { return u->bad ? u->bad : u->ok ? 0 : u->down; }
+static int blamed(const ph_uv *u) { return u->bad ? u->why == UB_OTHER ? 0 : u->bad : u->ok ? 0 : u->down; }
 
 int uv_any(void)
 {
@@ -126,10 +126,10 @@ static void offer_show(void);
 
 static void wait_show(void)
 {
-    int any = waiting, down = waiting, driver = 0, test = 0;
+    int any = waiting, down = waiting, driver = 0, test = 0, other = 0;
     for (int i = 0; i < n_uv; i++) {
         const ph_uv *u = list[i];
-        if (u->bad) { any = 1; driver |= u->why == UB_DRIVER; test |= u->why == UB_DOWN; }
+        if (u->bad) { any = 1; driver |= u->why == UB_DRIVER; test |= u->why == UB_DOWN; other |= u->why == UB_OTHER; }
         else if (u->down) any = down = 1;
     }
     if (any) wait_row.flags &= (uint16_t)~CF_HIDDEN;
@@ -141,6 +141,8 @@ static void wait_show(void)
                  L"the GPU page first. Use the one that is set there now?" :
         test ? L"Windows went down in the undervolt test, and yours is deeper than what held there, so it is off now. Set a smaller "
                L"one first. Use the one that is set there now?" :
+        other ? L"The GPU undervolt was taken away, by another tuning program or because the graphics driver was reset. If the screen went "
+                L"black for a moment, set a smaller one on the GPU page first. Use the one that is set there now?" :
         L"An undervolt failed its test, so it is off now. Set a smaller one first. Use the one that is set there now?";
 }
 
@@ -176,7 +178,7 @@ void uv_fail(ph_uv *u, int why)
 {
     int v = u->now;
     if (v == u->orig) return;
-    ph_log("undervolt: %s failed at %d: %s", u->key, v, why == UB_DRIVER ? "the graphics driver was reset" : "a wrong result in the test");
+    ph_log("undervolt: %s failed at %d: %s", u->key, v, why == UB_OTHER ? "something has taken it away" : why == UB_DRIVER ? "the graphics driver was reset" : "a wrong result in the test");
     uv_put(u, u->orig);
     if (u->row.active) bad_set(u, why, v);
 }
@@ -188,11 +190,12 @@ void uv_check(void)
     if (testclk_running()) return;                  /* it looks for itself */
     for (int i = 0; i < n_uv; i++) {
         ph_uv *u = list[i];
-        if (!u->gone || u->now == u->orig || u->slept || u->gone(u) != 1) continue;
-        uv_fail(u, UB_DRIVER);
+        int how = !u->gone || u->now == u->orig || u->slept ? 0 : u->gone(u);
+        if (how < 1) continue;
+        uv_fail(u, how == 1 ? UB_DRIVER : UB_OTHER);
         /* the value from before a trial comes back to its row, not to the hardware */
         if (ui_mode_trial()) { reset_now = 1; ui_mode_revert(); reset_now = 0; }
-        ui_toast(L"Graphics driver reset. The GPU undervolt is off");
+        ui_toast(how == 1 ? L"Graphics driver reset. The GPU undervolt is off" : L"Another program or a driver reset ended the undervolt");
         ui_refresh();
     }
 }
@@ -263,7 +266,8 @@ static int row_sub(const ph_ctl *c, wchar_t *b, int n)
     wchar_t t[24];
     uv_text(u, u->bad ? u->bad : u->down, t, PH_ARRAY(t));
     if (c->active && (waits(u) || u->bad)) {
-        if (u->bad) ph_swprintf(b, n, u->why == UB_DRIVER ? L"Off: the graphics driver was reset at %s" : u->why == UB_DOWN ?
+        if (u->bad) ph_swprintf(b, n, u->why == UB_DRIVER ? L"Off: the graphics driver was reset at %s" : u->why == UB_OTHER ?
+                                L"Off: driver reset or another program (%s)" : u->why == UB_DOWN ?
                                 L"Off: Windows went down at %s" : L"Off: %s failed the test", t);
         else if (u->down) ph_swprintf(b, n, L"Not in use: Windows went down at %s", t);
         else lstrcpynW(b, L"Not in use until you allow it on Quick", n);

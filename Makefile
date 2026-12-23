@@ -164,6 +164,12 @@ $(SETTEST): tests/settings_test.c tests/logic_test.c tests/native/windows.h src/
 	$(HOSTCC) -O1 -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-unused-function \
 		-Itests/native -Isrc -o $@ $<
 
+# the SMU's messages for each Ryzen (tests/smu_test.c)
+SMUTEST = build/test/smu_test
+$(SMUTEST): tests/smu_test.c src/cpu/smu.c src/cpu/smu.h src/phawx.h tests/native/windows.h
+	@mkdir -p build/test
+	$(HOSTCC) -O1 -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Itests/native -Isrc -o $@ $<
+
 HIDTEST = build/test/hidpad_test
 $(HIDTEST): tests/hidpad_test.c src/hidpad.h
 	@mkdir -p build/test
@@ -181,10 +187,11 @@ $(WINTEST): tests/win_test.c src/util.c src/shell.c src/phawx.h
 wintest: $(WINTEST)
 	$(if $(filter Windows_NT,$(OS)),,WINEPREFIX=$(WINTEST_PREFIX) WINEDLLOVERRIDES='mscoree,mshtml=' WINEDEBUG=-all wine )$(WINTEST)
 
-test: $(TEST) $(SETTEST) $(HWTEST) $(HIDTEST) wintest uitest
+test: $(TEST) $(SETTEST) $(HWTEST) $(SMUTEST) $(HIDTEST) wintest uitest
 	$(TEST)
 	$(SETTEST)
 	$(HWTEST)
+	$(SMUTEST)
 	$(HIDTEST)
 
 # the built exe under wine on made-up hardware (tests/exe/README.md)

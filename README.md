@@ -27,8 +27,9 @@ See [docs/FEATURES.md](docs/FEATURES.md) in the repository for the full feature 
 - **TDP.**
   - Intel: PL1/PL2 and their time windows, through MSR 0x610 with the real power units.
   - AMD Ryzen APUs (Raven through Strix Halo): sustained, boost, slow and APU slow limits, time constants and temperature limit, through the SMU.
-  - The TDP is a cap: while **Boost TDP** is at Default it is the same, so an 8 W preset means 8 W. For the short bursts the firmware allows, set Boost TDP higher. The TDP at Default gives the firmware's own limits back.
-  - When the maker's software or the firmware sets other limits, Phawx ON puts yours back within seconds, also with the menu closed. If something insists, it stops after three tries and says so.
+  - Intel: a temperature limit where the chip takes one, and what slows it down (heat, power or current).
+  - The TDP is a cap: while **Boost TDP** is at Default it is the same, so an 8 W preset means 8 W. For the short bursts the firmware allows, set Boost TDP higher, or *Boost above the TDP*, which follows the TDP. *Highest TDP on battery* caps every game. The TDP at Default gives the firmware's own limits back.
+  - When the maker's software or the firmware sets other limits, Phawx ON puts yours back within seconds, also with the menu closed. If something insists, it stops after three tries and says so; *Keep my limits in games* goes on while a game runs.
   - Three presets of your own on the CPU page, picked on the Quick page or with a hotkey. Picking one sets the TDP once, like moving its slider; the row shows the preset that the TDP matches now, or *Other*.
 - **Undervolting**, where the hardware allows it: Intel chips with an open voltage control, AMD Ryzen APUs with Curve Optimizer, Radeon, NVIDIA and Arc cards. Many newer Intel chips lock it, and Phawx ON then shows no such row. It goes down one small step at a time, and each has to be kept within ten seconds. *Find an undervolt* looks for one by itself, and *Test my undervolts* checks the ones in use.
 - **EPP.** Windows energy performance preference, set separately for P-cores and E-cores on hybrid CPUs. There a P-core or E-core value counts for its cores, whatever the general one says. EPP, core and Windows clock settings also go into Windows' power mode, whose own values would win otherwise, and they move along when something switches the power plan. Windows' Game Mode may still bring its own on some PCs.
@@ -40,7 +41,7 @@ See [docs/FEATURES.md](docs/FEATURES.md) in the repository for the full feature 
   - Both vendors: the Windows maximum-frequency cap.
 - **GPU clocks.**
   - AMD dGPU: ADLX / ADL.
-  - AMD iGPU: a maximum clock on Raven, Picasso, Dali and Lucienne (Ryzen 2000 to 5000U). Newer chips, the ones in handhelds among them, take only one fixed clock: turn on *iGPU clock control*, or let *Test clocks* check whether yours follows it. That clock lasts until the PC sleeps or restarts.
+  - AMD iGPU: a maximum clock on Raven, Picasso, Dali and Lucienne (Ryzen 2000 to 5000U). Newer chips, the ones in handhelds among them, take only one fixed clock: turn on *iGPU clock control*, or let *Test clocks* check whether yours follows it. That clock lasts until the PC sleeps or restarts, on some chips until the graphics driver restarts.
   - NVIDIA: NVML locked clocks and power limit, and on cards from Ampere on the highest memory clock.
   - Intel iGPU / Arc: IGCL frequency and power limits.
   - Radeon Chill, frame rate target, Anti-Lag, Boost, RSR and sharpening, and (advanced) V-Sync, tessellation and texture filtering.
@@ -56,9 +57,9 @@ See [docs/FEATURES.md](docs/FEATURES.md) in the repository for the full feature 
 - **Plugged in and on battery.** A setting can have its own value on battery. The switch at the top of the Quick page picks which set you are editing, and Phawx ON swaps them when you plug in or unplug.
 - **Hotkeys.** Ctrl+Alt+Up/Down step the TDP and Ctrl+Alt+Shift+Up/Down the GPU max clock, with a toast showing the new value. Every action, these too, can get keys of your own or a gamepad combination in Settings. Two of them start a program or batch file of yours. See [Hotkeys](#hotkeys).
 - **Session log** for testers (off by default): one CSV line per second while AutoTDP runs a game.
-- **Display.** Resolution (the refresh rate is on the Quick page, and *Screen follows the FPS target* there picks the lowest one that shows every frame equally long), how lower resolutions fill the screen (Radeon and Intel), integer scaling, Virtual Super Resolution, the Vari-Bright level, and the range of the variable refresh rate (Intel). *More modes* adds resolutions that the screen does not list (Radeon and Intel) and refresh rates (Radeon only: Intel's driver has no call for them). A slower screen and a smaller picture save power before any clock goes down.
+- **Display.** Resolution (the refresh rate is on the Quick page, and *Screen follows the FPS target* there picks the lowest one that shows every frame equally long), how lower resolutions fill the screen (Radeon and Intel), integer scaling, Virtual Super Resolution, the Vari-Bright level, the color depth (Radeon, advanced), and the range of the variable refresh rate (Intel). *More modes* adds resolutions that the screen does not list (Radeon and Intel) and refresh rates (Radeon only: Intel's driver has no call for them). A slower screen and a smaller picture save power before any clock goes down.
 - **Sleep.** When a sleeping PC hibernates, whether the network, timers and devices may wake it, how soon it sleeps again after waking by itself, and hibernating when it woke in a bag, also on handhelds without a lid. Each can have a value of its own on battery (hibernate on battery, sleep on the charger) and is the same in every game, except the two switches *No device may wake the PC* and *Hibernate if it wakes by itself*, which are the same for both.
-- **System.** The power plan, where Windows has more than one, *Calm CPU* (clocks go up late and come down early), Game Mode, Windows' own controller input (which can double button presses), Game Bar capture, GPU hardware scheduling, touch keyboard, Modern Standby override, and GPD Win Mini fan control. Game Mode, Game Bar capture and the touch keyboard go back when Phawx ON exits. GPU hardware scheduling and Disable Modern Standby need a Windows restart, so they stay; Default puts the old value back, also later.
+- **System.** The power plan, where Windows has more than one, *Calm CPU* (clocks go up late and come down early), Game Mode, Windows' own controller input (which can double button presses), Game Bar capture, GPU hardware scheduling, touch keyboard, Modern Standby override, and fan control on the GPD Win Mini and (advanced) Pocket 4, Win 5, Duo and Micro PC 2. Game Mode, Game Bar capture and the touch keyboard go back when Phawx ON exits. GPU hardware scheduling and Disable Modern Standby need a Windows restart, so they stay; Default puts the old value back, also later.
 
 ## Requirements
 
@@ -221,7 +222,7 @@ See the RyzenAdj section of the plugin guide for setup, the risks and how to rem
 The **Intel extras** plugin (`plugins\intelextra\`), off by default, adds what PawnIO's signed modules do not allow on Intel: raising the second power limit that some firmware holds below the TDP, whether the CPU or the GPU gets the power first, race to halt and the energy efficient turbo. It needs `inpoutx64.dll` or `WinRing0x64.dll` with its `.sys` copied next to it, and brings the same risks as above.
 
 The zip also has two device plugins, both off by default and both new and not yet tried on the devices themselves:
-- **ROG Ally** (`plugins\rogally\`): the operating mode (Silent, Performance, Turbo) and the fan speeds, through ASUS's own driver that Armoury Crate installs.
+- **ROG Ally**, Ally X and ROG Xbox Ally (`plugins\rogally\`): the operating mode (Silent, Performance, Turbo) and the fan speeds, through ASUS's own driver that Armoury Crate installs.
 - **Legion Go** (`plugins\legiongo\`): the performance mode (Quiet, Balanced, Performance) and fan full speed, through Lenovo's WMI interface.
 
 Each one checks the maker and model and does nothing on any other machine.

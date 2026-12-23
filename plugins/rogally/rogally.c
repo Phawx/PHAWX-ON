@@ -1,8 +1,9 @@
-/* ROG Ally / Ally X plugin for Phawx ON: the firmware's operating mode and the
+/* ROG Ally, Ally X and ROG Xbox Ally plugin for Phawx ON: the firmware's operating mode and the
  * fan speeds, through ASUS's ATKACPI device.
  *
- * Runs only on ASUS machines whose SMBIOS product or board names RC71L (ROG Ally)
- * or RC72L (ROG Ally X), and needs the ASUS System Control Interface driver that
+ * Runs only on ASUS machines whose SMBIOS product or board names RC71L (ROG Ally),
+ * RC72L (ROG Ally X), RC73 or RC74 (ROG Xbox Ally: RC73XA, RC73YA and RC74XA, by
+ * ASUS's own pages and Linux asus-armoury), and needs the ASUS System Control Interface driver that
  * Armoury Crate installs (it creates \\.\ATKACPI). No driver of its own.
  *
  * The exact calls, for testers (the same as G-Helper's AsusACPI.cs and Linux
@@ -168,10 +169,11 @@ PHX_EXPORT int PHX_CALL phx_plugin_init(const phx_host *host, phx_plugin *self, 
     SELF = self;
     if (host->version < 1) return PHX_E_VERSION;
     const phx_platform *pf = host->platform;
-    int ally = has(pf->product, L"RC71L") || has(pf->board, L"RC71L");
-    int allyx = has(pf->product, L"RC72L") || has(pf->board, L"RC72L");
-    if (!(has(pf->maker, L"ASUS") || has(pf->maker, L"Asus")) || !(ally || allyx)) {
-        host->set_status(self, L"only for the ROG Ally and Ally X");
+    static const wchar_t *const models[] = { L"RC71L", L"RC72L", L"RC73", L"RC74" };
+    int at = 0;
+    while (at < 4 && !has(pf->product, models[at]) && !has(pf->board, models[at])) at++;
+    if (!(has(pf->maker, L"ASUS") || has(pf->maker, L"Asus")) || at == 4) {
+        host->set_status(self, L"only for the ROG Ally, Ally X and Xbox Ally");
         return PHX_UNSUPPORTED;
     }
     atk = CreateFileW(L"\\\\.\\ATKACPI", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -195,7 +197,7 @@ PHX_EXPORT int PHX_CALL phx_plugin_init(const phx_host *host, phx_plugin *self, 
     }
     for (int i = 0; i < C_N; i++)
         if (host->add_control(self, &ctl[i])) { on_shutdown(); host->set_status(self, L"could not register its controls"); return PHX_ERROR; }
-    phx_logf(host, self, "%s, operating mode %d", allyx ? "ROG Ally X" : "ROG Ally", mode_orig);
+    phx_logf(host, self, "%s, operating mode %d", at > 1 ? "ROG Xbox Ally" : at ? "ROG Ally X" : "ROG Ally", mode_orig);
     if (mode_orig < 0) host->set_status(self, L"operating mode not reported by this firmware");
     *out = &info;
     return PHX_OK;

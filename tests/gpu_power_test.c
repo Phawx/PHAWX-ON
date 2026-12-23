@@ -216,6 +216,7 @@ void jr_flush(void) {}
 int rv_set(const ph_rv *r, DWORD v) { (void)r; (void)v; return -1; }
 int rv_back(const ph_rv *r, DWORD *was) { (void)r; (void)was; return 0; }
 int ph_restoring(void) { return 0; }
+void ph_igpu_restart(int done) { (void)done; }
 void ph_set_igpu_reader(int (*fn)(int *mhz, int *pct)) { (void)fn; }
 void uv_register(ph_uv *u) { u->now = u->orig; if (!strcmp(u->key, "arc.uv")) arc = u; }
 void uv_check(void) {}
@@ -260,19 +261,19 @@ static int check(const char *name, ph_backend *b)
     return bad;
 }
 
-/* the Arc undervolt: the first calls where the card takes them, else the second ones; no more than its own
-   highest clock meanwhile; and a reset of the driver is seen */
+/* the Arc undervolt: the first calls where the card takes them, else the second ones; the highest
+   clock held lower by as much meanwhile; and a reset of the driver is seen */
 static int arc_uv(int old)
 {
     int bad = 0;
     arc_old = old; arc_mhz = arc_waived = 0; arc_max = 2400; arc = NULL;
     if (bk_intelgpu.probe()) bk_intelgpu.init();
     if (!arc || arc_waived) { printf("  Arc undervolt, %s calls: no row\n", old ? "first" : "second"); return 1; }
-    bad |= uv_put(arc, 60) || arc_mhz != 60 || !arc_waived || arc->gone(arc);
-    arc_mhz = 0; bad |= arc->gone(arc) != 1;
-    bad |= uv_put(arc, 90) || arc_mhz != 90;
+    bad |= uv_put(arc, 60) || arc_mhz != 60 || !arc_waived || arc->gone(arc) || arc_max != 2340;     /* the top is held lower by the same */
+    arc_mhz = 0; bad |= arc->gone(arc) != 2;           /* reset or another program: not told apart */
+    bad |= uv_put(arc, 90) || arc_mhz != 90 || arc_max != 2310 || uv_put(arc, 30) || arc_max != 2370;
     bk_intelgpu.shutdown();
-    bad |= arc_mhz != 0;
+    bad |= arc_mhz != 0 || arc_max != 2400;
     printf("  Arc undervolt, %s calls: %s\n", old ? "first" : "second", bad ? "FAILED" : "ok");
     return bad;
 }

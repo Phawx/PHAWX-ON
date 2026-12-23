@@ -7,6 +7,8 @@
 #define MSR_CPPC_CAP1 0xC00102B0
 #define MSR_CPPC_EN   0xC00102B1
 #define MSR_CPPC_REQ  0xC00102B3
+#define MSR_PWR_UNIT  0xC0010299    /* 12:8 what one step of the energy counters is, as with Intel's */
+#define MSR_PKG_ENERGY 0xC001029B
 #define MSR_CSTATE    0xC0010296    /* CSTATE_CONFIG: CCR0..2_CC6EN, as ZenStates sets and clears them */
 #define CC6_BITS      ((1ull << 22) | (1ull << 14) | (1ull << 6))
 
@@ -19,6 +21,7 @@ static int32_t orig[S_COUNT], now[S_COUNT];    /* from before the first write, -
 static int32_t other[S_COUNT];                 /* what the last check found in place of ours, 0 = ours */
 static int32_t was[S_COUNT];                   /* the last answer never came: the chip may still hold this one of ours. 0 = it did */
 static uint32_t wrote;                         /* the chip may not hold the original of these */
+static uint32_t on_dc;                         /* these were sent on battery */
 static uint64_t sent_ms;
 #define KEEP_MS 60000                          /* a limit set again that holds this long is settled */
 #define REST_MS 600000                         /* somebody insists on another one: this long before the next try */
@@ -45,13 +48,34 @@ static CRITICAL_SECTION ccs;
 static int ccs_ready;
 
 enum {
-    C_TDP, C_BOOST, C_HDR, C_PWR, C_TEMP, C_TCTL, C_SLOW, C_APUSLOW, C_STAPMT, C_SLOWT,
+    C_TDP, C_BOOST, C_HDR, C_PWR, C_TEMP, C_TCTL, C_PLUS, C_DCMAX, C_SLOW, C_APUSLOW, C_STAPMT, C_SLOWT,
     C_SMUMODE, C_CLKHDR, C_CPB, C_CC6, C_FCLK, C_GHDR, C_GMIN, C_GMAX, C_GFIX, C_GCLK, C_GCUR, C_N
 };
 static ph_ctl ctls[C_N];
 
 /* what a run that is ended leaves behind, for the next one */
 typedef struct { uint64_t cc6; uint32_t wrote; int32_t cpb, orig[S_COUNT], now[S_COUNT]; } saved;
+
+/* 1.6 and 1.7 had fewer settings, and one of them in another place */
+static int left_read(saved *j)
+{
+    static const uint8_t v17[] = { S_STAPM_LIMIT, S_FAST_LIMIT, S_SLOW_LIMIT, S_APU_SLOW_LIMIT, S_STAPM_TIME, S_SLOW_TIME, S_TCTL_TEMP,
+                                   S_MAX_GFXCLK, S_MIN_GFXCLK, S_POWER_SAVING, S_MAX_PERF, S_GFX_CLK, S_CO_ALL, S_CO_GFX, S_VRMGFX_CUR };
+    const int head = (int)offsetof(saved, orig);
+    saved o;
+    int len = jr_get(JR_BOOT, L"Smu", &o, sizeof o), n = (len - head) / 8;
+    if (len == sizeof o) { *j = o; return 1; }
+    if (len != head + 8 * n || (n != 11 && n != 15)) return 0;
+    *j = (saved){ .cc6 = o.cc6, .cpb = o.cpb };
+    for (int s = 0; s < S_COUNT; s++) j->orig[s] = -1;
+    for (int i = 0; i < n; i++) {
+        const int32_t *v = o.orig + i;              /* the old arrays, one after the other */
+        j->wrote |= (o.wrote >> i & 1) << v17[i];
+        j->orig[v17[i]] = v[0];
+        j->now[v17[i]] = v[n];
+    }
+    return 1;
+}
 
 static void journal(void)
 {
@@ -79,6 +103,7 @@ static int smu_apply(int s, int32_t v)
         if (v != o) other[s] = 0;
         now[s] = v;
         sent_ms = ph_ms();
+        on_dc = (on_dc & ~bit) | (g_plat.on_ac ? 0 : bit);
     }
     int32_t old = was[s] ? was[s] : o > 0 ? o : orig[s];
     if (wrote != w || now[s] != o) journal();
@@ -191,22 +216,28 @@ static const ph_ctl *own_row(int s)
     }
 }
 
+/* the row for the most there may be on battery, in every game */
+static int capped(void) { return !g_plat.on_ac && ctls[C_DCMAX].active; }
+static int32_t dc_cap(int32_t mw) { return capped() && mw > ctls[C_DCMAX].val ? ctls[C_DCMAX].val : mw; }
+
 /* the TDP as the user or the firmware has it, whatever AutoTDP holds; 0 = not known */
-static int32_t tdp_now(void)
-{
-    return ctls[C_TDP].active ? ctls[C_TDP].val : orig[S_STAPM_LIMIT] > 0 ? orig[S_STAPM_LIMIT] : 0;
-}
+static int32_t tdp_set_to(void) { return ctls[C_TDP].active ? ctls[C_TDP].val : orig[S_STAPM_LIMIT] > 0 ? orig[S_STAPM_LIMIT] : 0; }
+static int32_t tdp_now(void) { return dc_cap(tdp_set_to()); }
 
 /* A setting as the rows want it: its own row, else, for a power limit, the TDP, else the original.
    A TDP is a cap: the chip goes past it for a moment only where the boost (or slow) row says so,
    and never boosts to less than it. */
 static int32_t rows_want(int s)
 {
-    const ph_ctl *own = own_row(s);
+    const ph_ctl *own = own_row(s), *plus = &ctls[C_PLUS];
     int32_t tdp = is_tdp(s) && ctls[C_TDP].active ? ctls[C_TDP].val : 0, v = own->active ? own->val : tdp ? tdp : orig[s];
-    if (s != S_FAST_LIMIT || !tdp) return v;
-    if (!own->active && ctls[C_SLOW].active && ctls[C_SLOW].val > v) v = ctls[C_SLOW].val;
-    return v < tdp ? tdp : v;
+    if (!is_tdp(s)) return v;
+    if (s == S_FAST_LIMIT && plus->active && tdp_set_to()) v = PH_CLAMP(tdp_set_to() + plus->val, 0, ctls[C_BOOST].max);
+    else if (s == S_FAST_LIMIT && tdp) {
+        if (!own->active && ctls[C_SLOW].active && ctls[C_SLOW].val > v) v = ctls[C_SLOW].val;
+        if (v < tdp) v = tdp;
+    }
+    return dc_cap(v);
 }
 
 /* what AutoTDP holds goes for all power limits, up to the user's TDP */
@@ -223,7 +254,7 @@ static int asked(int s)
     if (!is_tdp(s)) return 0;
     /* one that alone cannot be read could never go back */
     if (s == S_APU_SLOW_LIMIT && orig[s] <= 0 && orig[S_STAPM_LIMIT] > 0) return 0;
-    return held_mw || ctls[C_TDP].active;
+    return held_mw || ctls[C_TDP].active || (rows_want(s) > 0 && (capped() || (s == S_FAST_LIMIT && ctls[C_PLUS].active && tdp_set_to())));
 }
 
 /* The chip does not hold what is wanted, because it refused that, or the answer never came. While
@@ -236,6 +267,7 @@ static int behind(int s)
 
 static void look(void);
 static int cap_perf;
+static uint64_t free_ms;                       /* a driver restart may have ended the fixed iGPU clock: being looked at since */
 
 /* the TDP that AutoTDP may lower, and whether anything has to be watched */
 static void limits_changed(void)
@@ -249,7 +281,9 @@ static void limits_changed(void)
     }
     owed &= late;
     tdp_clk.max_mhz = PH_CLAMP(tdp_now(), 0, ctls[C_TDP].max);
-    ph_watch(look, on);
+    /* every second while somebody has to be kept off, or while the iGPU's clock is looked at */
+    int quick = free_ms || (ph_watch_insist() && ((fight[0].redo && ph_ms() - fight[0].ms < KEEP_MS) || (fight[1].redo && ph_ms() - fight[1].ms < KEEP_MS)));
+    ph_watch(look, quick ? 2 : on);
 }
 
 static int send(int s)
@@ -258,6 +292,16 @@ static int send(int s)
     if (v <= 0) return -1;
     if (s == S_APU_SLOW_LIMIT && !asked(s) && !(wrote & (1u << s))) return 0;
     if (!smu_has(s) || (!asked(s) && !(wrote & (1u << s)) && v == orig[s])) return 0;
+    /* Let go after the charger came or went: what stands there in place of ours is what the
+       firmware wants for this power source, and the original is from the other one. */
+    int32_t cur;
+    if (!asked(s) && (wrote & (1u << s)) && !was[s] && (on_dc >> s & 1) == (uint32_t)(g_plat.on_ac != 0) && !smu_pm_refresh() && !pm_limit(s, &cur) &&
+        !same(s, cur, now[s])) {
+        orig[s] = now[s] = cur;
+        other[s] = 0;
+        smu_done(s);
+        return 0;
+    }
     int r = smu_apply(s, v);
     if (!r && !asked(s) && v == orig[s]) smu_done(s);
     return r;
@@ -282,6 +326,15 @@ static int set_limit(ph_ctl *c, int32_t mw)
     limits_changed();
     wulk();
     return fail(c, r);
+}
+
+/* These two only say how the limits are made up. Where the chip does not tell its TDP they wait for the user's. */
+static int set_how(ph_ctl *c, int32_t v)
+{
+    if (tdp_set_to()) return set_limit(c, v);
+    c->val = v;
+    c->active = 1;
+    return 0;
 }
 
 static int set_smu(ph_ctl *c, int32_t v)
@@ -323,8 +376,40 @@ static int sub_kept(const ph_ctl *c, wchar_t *b, int n)
     return TONE_DIM;
 }
 
+static int sub_tdp(const ph_ctl *c, wchar_t *b, int n)
+{
+    int32_t t = tdp_set_to();
+    if (capped() && t > dc_cap(t)) ph_swprintf(b, n, L"On battery %d W at most, see the CPU page", (int)(dc_cap(t) / 1000));
+    else if (orig[S_STAPM_LIMIT] <= 0) return sub_kept(c, b, n);
+    else lstrcpynW(b, L"What the chip may draw over time", n);
+    return TONE_DIM;
+}
+
+static int sub_tctl(const ph_ctl *c, wchar_t *b, int n)
+{
+    if (c->active && c->val < 60) lstrcpynW(b, L"Below 60 \x00B0" L"C games run much slower", n);
+    else if (orig[S_TCTL_TEMP] <= 0) return sub_kept(c, b, n);
+    else lstrcpynW(b, L"Slows down before it gets hotter than this", n);
+    return TONE_DIM;
+}
+
+static int sub_plus(const ph_ctl *c, wchar_t *b, int n)
+{
+    lstrcpynW(b, tdp_set_to() ? L"Moves with the TDP, the presets and the keys" : L"Counts once a TDP is set", n);
+    return TONE_DIM;
+}
+
+static int sub_dcmax(const ph_ctl *c, wchar_t *b, int n)
+{
+    lstrcpynW(b, tdp_set_to() ? L"For every game, whatever its profile says" : L"Counts once a TDP is set", n);
+    return TONE_DIM;
+}
+
 static int sub_boost(const ph_ctl *c, wchar_t *b, int n)
 {
+    int32_t t = tdp_set_to();
+    if (ctls[C_PLUS].active && t) { ph_swprintf(b, n, L"The TDP and %d W more, see the CPU page", (int)(ctls[C_PLUS].val / 1000)); return TONE_DIM; }
+    if (c->active && ctls[C_TDP].active && c->val < t) { ph_swprintf(b, n, L"Below the TDP: %d W is used", (int)(rows_want(S_FAST_LIMIT) / 1000)); return TONE_DIM; }
     if (orig[S_FAST_LIMIT] <= 0 && !ctls[C_TDP].active) return sub_kept(c, b, n);
     lstrcpynW(b, c->active ? L"For short bursts above the TDP" : ctls[C_TDP].active ? L"Same as the TDP. Set higher for short bursts" :
               L"Follows the TDP once that is set", n);
@@ -361,7 +446,8 @@ static void check_limits(void)
     int32_t v;
     uint64_t t = ph_ms();
     if (t - sent_ms < LAG_MS) return;
-    for (int k = 0; k < 2; k++) if (fight[k].redo >= 3 && t - fight[k].ms >= REST_MS) fight[k].redo = 0;
+    int keep = ph_watch_insist();
+    for (int k = 0; k < 2; k++) if (fight[k].redo >= 3 && (keep || t - fight[k].ms >= REST_MS)) fight[k].redo = keep;
     if (catch_up(t) || !wrote) return;
     if (!smu_pm_ok()) {
         if (t - sent_ms >= BLIND_MS)
@@ -378,7 +464,7 @@ static void check_limits(void)
             int s = watched[i];
             if (is_tdp(s) == k || !(wrote & (1u << s)) || orig[s] <= 0 || pm_limit(s, &v) || same(s, v, now[s])) continue;
             off = 1;
-            if (fight[k].redo == 2) {
+            if (fight[k].redo == 2 && !keep) {
                 now[s] = v;
                 other[s] = 0;
                 journal();
@@ -390,9 +476,9 @@ static void check_limits(void)
         }
         if (!off) { if (t - fight[k].ms >= KEEP_MS) fight[k].redo = 0; continue; }
         fight[k].ms = t;
-        if (++fight[k].redo == 3 && !fight[k].told) {
+        if (++fight[k].redo == 3 && !fight[k].told && !keep) {
             fight[k].told = 1;
-            ui_toast(k ? L"The temperature limit does not stay at the set value" : L"TDP does not stay at the set value");
+            ui_toast(k ? L"The temperature limit does not stay at the set value" : L"TDP does not stay. See Keep my limits, CPU page");
         }
     }
 }
@@ -465,7 +551,9 @@ static void release_gfx(ph_ctl *c)
 
 static int gfix_top;
 
-static int gfix_max(ph_clk *d, int mhz) { return smu_apply(S_GFX_CLK, PH_CLAMP(mhz, d->min_mhz, d->max_mhz)) ? -1 : 0; }
+static int gfix_max(ph_clk *d, int mhz) { free_ms = 0; return smu_apply(S_GFX_CLK, PH_CLAMP(mhz, d->min_mhz, d->max_mhz)) ? -1 : 0; }
+
+static ph_clk gfix_clk;
 
 static int gfix_reset(ph_clk *d)
 {
@@ -484,6 +572,54 @@ static int gfix_util(ph_clk *d, int *pct)
 {
     int mhz;
     return ph_igpu_read(&mhz, pct) || *pct < 0 ? -1 : 0;
+}
+
+/* Restarting the graphics driver is said to end the fixed clock on some chips (Ryzen 6000), and
+   nothing documents on which. So it is looked at: the iGPU is held low, and only if that is seen to
+   count before the restart, and a load runs clearly faster after it, is it free. Else it goes back
+   to its highest clock, as without this. */
+#define FREE_MHZ 800
+#define FREE_AT  5000                           /* the driver's library is open again by then */
+#define FREE_END 12000
+
+static int gfix_loaded(int ms)                  /* the most it reaches under a load, -1 = cannot be told */
+{
+    int mhz, best = -1;
+    if (ld_begin(LD_GPU, 0x1002, 1)) return -1;
+    for (int i = 0; i < ms; i += 250) {
+        Sleep(250);
+        if (i >= 500 && !gfix_cur(&gfix_clk, &mhz) && mhz > best) best = mhz;
+    }
+    ld_end();
+    return best;
+}
+
+void ph_igpu_restart(int done)
+{
+    int m;
+    if (!(wrote & (1u << S_GFX_CLK)) || autotdp_running() || testclk_running() || ctls[C_GCLK].active || gfix_top < 2 * FREE_MHZ) return;
+    if (!done && (gfix_max(&gfix_clk, FREE_MHZ) || (m = gfix_loaded(1500)) < 0 || m > FREE_MHZ * 11 / 10)) gfix_reset(&gfix_clk);
+    else if (!done) free_ms = ph_ms();
+    else if (free_ms) { free_ms = ph_ms(); limits_changed(); }
+}
+
+static void check_free(void)
+{
+    int m;
+    if (!free_ms || ph_ms() - free_ms < FREE_AT) return;
+    if (testclk_running()) m = 0;
+    else if ((m = gfix_loaded(1500)) < 0 && ph_ms() - free_ms < FREE_END) return;
+    if (!free_ms) return;                       /* AutoTDP or the row has set a clock meanwhile */
+    free_ms = 0;
+    ph_log("amd: %d MHz under load after the driver restart", m);
+    if (m > FREE_MHZ * 5 / 4) {
+        smu_done(S_GFX_CLK);
+        ui_toast(L"The iGPU sets its own clock again");
+    } else {
+        gfix_reset(&gfix_clk);
+        ui_toast(L"The iGPU stays at its top clock until sleep");
+    }
+    ui_refresh();
 }
 
 static void gfix_refused(ph_clk *d)
@@ -516,7 +652,7 @@ static int set_gfix(ph_ctl *c, int32_t on)
 static int sub_gfix(const ph_ctl *c, wchar_t *b, int n)
 {
     lstrcpynW(b, wrote & (1u << S_GFX_CLK) ? autotdp_running() ? L"Stays at a fixed clock until sleep or a restart" :
-               L"At its top clock until sleep or a restart" : L"For AutoTDP. Test clocks can check it", n);
+               L"At its top clock. Restart GPU driver may end it" : L"For AutoTDP. Test clocks can check it", n);
     return TONE_DIM;
 }
 
@@ -542,11 +678,16 @@ static int co_put(ph_uv *u, int v)
 /* One core's own count. While a core has one, the others are set core by core: the message for all
    would give that core theirs, and if its own then did not get through, the chip would run at a
    count that nobody chose. */
-#define NCO 8
+#define NCO 16
 static ph_uv co_core[NCO];
 static int nco;
 
-static int co_send(int core, int v) { return smu_set(S_CO_PER, (uint32_t)core << 20 | smu_co(v)); }
+/* Strix Point counts its 12 cores through; the others have 8 to a block */
+static int co_send(int core, int v)
+{
+    int per = fam == AF_STRIX ? 12 : 8;
+    return smu_set(S_CO_PER, smu_co_one(core / per, core % per, v));
+}
 
 /* every core as the rows have it, with `all` for those without a count of their own */
 static int co_cores(int all)
@@ -595,19 +736,24 @@ static int co_one(ph_uv *u, int v)
     return r;
 }
 
-/* Which number a core has is only sure where the chip has all of its cores, and of one kind */
+/* Which number a core has is only sure where the chip has all of its cores. With two kinds of
+   cores the public tools count them through as well, but nothing says that Windows does it in the
+   same order: there a test loads every core, so that it is the right one in any case. */
 static void co_cores_init(void)
 {
-    static const wchar_t *const nm[NCO] = { L"Core 1 undervolt", L"Core 2 undervolt", L"Core 3 undervolt", L"Core 4 undervolt",
-                                            L"Core 5 undervolt", L"Core 6 undervolt", L"Core 7 undervolt", L"Core 8 undervolt" };
-    static const char *const key[NCO] = { "cpu.co1", "cpu.co2", "cpu.co3", "cpu.co4", "cpu.co5", "cpu.co6", "cpu.co7", "cpu.co8" };
-    int n = fam == AF_VANGOGH ? 4 : 8;
-    if (!smu_has(S_CO_PER) || g_plat.ncores != n || g_plat.hybrid) return;
+    static wchar_t nm[NCO][20];
+    static char key[NCO][12];
+    int two = fam == AF_DRAGON || fam == AF_FIRE, mixed = fam == AF_STRIX || fam == AF_KRACKAN;
+    int n = fam == AF_VANGOGH ? 4 : fam == AF_STRIX ? 12 : fam == AF_STRIXHALO || (two && g_plat.ncores > 8) ? 16 : 8;
+    if (!smu_has(S_CO_PER) || g_plat.ncores != n || (g_plat.hybrid && !mixed)) return;
     nco = n;
     for (int i = 0; i < n; i++) {
+        ph_swprintf(nm[i], PH_ARRAY(nm[0]), L"Core %d undervolt", i + 1);
+        ph_snprintf(key[i], sizeof key[0], "cpu.co%d", i + 1);
         co_core[i] = (ph_uv){ .key = key[i], .label = nm[i], .deepest = -40, .step = 1, .stage = 5, .put = co_one, .arg = i, .page = PG_CPU,
-                              .order = 122, .flags = CF_ADVANCED, .zero = L"As the others", .sub = L"In place of the value for all cores",
-                              .core = (uint8_t)(i + 1) };
+                              .order = 122, .flags = CF_ADVANCED, .zero = L"As the others",
+                              .sub = mixed ? L"As the chip counts, perhaps not as Windows" : L"In place of the value for all cores",
+                              .core = (uint8_t)(mixed ? 0 : i + 1) };
         uv_register(&co_core[i]);
     }
 }
@@ -803,6 +949,7 @@ static void check_cap(void)
 static void look(void)
 {
     check_cap();
+    check_free();
     wlk();
     check_limits();
     limits_changed();
@@ -879,6 +1026,38 @@ static void cppc_init(void)
            cpu_clk.min_mhz, cpu_clk.max_mhz);
 }
 
+/* ---------- power without a table (Van Gogh, Mendocino, Dragon Range, Fire Range) ----------
+   The energy counter of the package, as Linux reads it on every Zen. AMD does not say whether it
+   has the iGPU in it on the Steam Deck's chip: enough to compare one core count or EPP with
+   another, which is what AutoTDP does with it. */
+static int e_unit;                              /* a joule is 2^this steps, 0 = there is no counter */
+typedef struct { uint32_t e; double t; int have; } estate;
+
+/* since the previous call with this state; -1 = the first one, or too long ago */
+static int energy_mw(estate *s, int *mw)
+{
+    uint64_t v;
+    if (!e_unit || drv_rdmsr(MSR_PKG_ENERGY, &v)) return -1;
+    double now = ph_qpc_ms(), dt = now - s->t, w = (double)((uint32_t)v - s->e) / (double)(1u << e_unit) / (dt / 1000.0);
+    if (s->have && dt < 50.0) return -1;
+    int ok = s->have && dt < 5000.0 && w > 0.0 && w < 400.0;
+    s->e = (uint32_t)v;
+    s->t = now;
+    s->have = 1;
+    if (ok) *mw = (int)(w * 1000.0);
+    return ok ? 0 : -1;
+}
+
+static void energy_init(void)
+{
+    uint64_t u, a, b;
+    e_unit = 0;
+    if (smu_pm_ok() || g_plat.family < 0x17 || drv_rdmsr(MSR_PWR_UNIT, &u) || drv_rdmsr(MSR_PKG_ENERGY, &a)) return;
+    Sleep(20);                                  /* one that stands still is none */
+    if (drv_rdmsr(MSR_PKG_ENERGY, &b) || (uint32_t)a == (uint32_t)b) return;
+    e_unit = (int)(u >> 8 & 0x1F);
+}
+
 /* also for fan curves, which read it while the overlay is closed */
 static int read_temp(int *c)
 {
@@ -895,7 +1074,8 @@ static void sample(void)
     float f;
     int t;
     temp_c = read_temp(&t) == 0 ? t : -1;
-    if (!smu_pm_ok()) return;
+    static estate menu;
+    if (!smu_pm_ok()) { if (!energy_mw(&menu, &t)) pwr_mw = t; return; }
     smu_pm_refresh();
     pwr_mw = smu_pm_get(PM_FAST_VAL, &f) == 0 && f >= 0.0f && f < 400.0f ? (int32_t)(f * 1000.0f) : -1;
 }
@@ -928,7 +1108,9 @@ static void fmt_s(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 static int read_power(int *mw)
 {
     float f;
-    if (!smu_pm_ok() || smu_pm_refresh() || smu_pm_get(PM_FAST_VAL, &f) || f < 0.0f || f >= 400.0f) return -1;
+    static estate own;
+    if (!smu_pm_ok()) return energy_mw(&own, mw);
+    if (smu_pm_refresh() || smu_pm_get(PM_FAST_VAL, &f) || f < 0.0f || f >= 400.0f) return -1;
     *mw = (int)(f * 1000.0f);
     return 0;
 }
@@ -963,7 +1145,7 @@ static int get_temp(ph_ctl *c, int32_t *out)  { *out = temp_c; return temp_c < 0
 static ph_ctl ctls[C_N] = {
     [C_TDP] = { .key = "cpu.tdp", .label = L"TDP (sustained)", .type = CT_SLIDER, .page = PG_QUICK,
       .flags = HWF | CF_PROFILE, .step = 1000, .unit = L"W", .get = get_limit, .set = set_limit,
-      .release = release_smu, .fmt = fmt_watts_mw, .arg = S_STAPM_LIMIT, .order = 20 },
+      .release = release_smu, .sub = sub_tdp, .fmt = fmt_watts_mw, .arg = S_STAPM_LIMIT, .order = 20 },
     [C_BOOST] = { .key = "cpu.tdpboost", .label = L"Boost TDP (fast)", .type = CT_SLIDER, .page = PG_QUICK,
       .flags = HWF | CF_PROFILE, .step = 1000, .unit = L"W", .get = get_limit, .set = set_limit,
       .release = release_smu, .sub = sub_boost, .fmt = fmt_watts_mw, .arg = S_FAST_LIMIT, .order = 21 },
@@ -973,8 +1155,14 @@ static ph_ctl ctls[C_N] = {
     [C_TEMP] = { .label = L"Temperature", .type = CT_INFO, .page = PG_CPU,
       .get = get_temp, .fmt = fmt_temp, .order = 102 },
     [C_TCTL] = { .key = "cpu.tctl", .label = L"Temperature limit", .type = CT_SLIDER, .page = PG_CPU,
-      .flags = HWF | CF_PROFILE, .min = 60, .max = 105, .step = 1, .def = 95, .ask = 95, .unit = L"\x00B0" L"C",
-      .get = get_limit, .set = set_smu, .release = release_smu, .fmt = fmt_c, .arg = S_TCTL_TEMP, .order = 103 },
+      .flags = HWF | CF_PROFILE, .min = 45, .max = 105, .step = 1, .def = 95, .ask = 95, .unit = L"\x00B0" L"C",
+      .get = get_limit, .set = set_smu, .release = release_smu, .sub = sub_tctl, .fmt = fmt_c, .arg = S_TCTL_TEMP, .order = 103 },
+    [C_PLUS] = { .key = "cpu.boostplus", .label = L"Boost above the TDP", .type = CT_SLIDER, .page = PG_CPU,
+      .flags = HWF | CF_PROFILE, .max = 25000, .step = 1000, .unit = L"W", .set = set_how, .release = release_smu, .sub = sub_plus,
+      .fmt = fmt_watts_mw, .arg = S_STAPM_LIMIT, .order = 104 },
+    [C_DCMAX] = { .key = "cpu.dcmax", .label = L"Highest TDP on battery", .type = CT_SLIDER, .page = PG_CPU,
+      .flags = HWF, .step = 1000, .unit = L"W", .set = set_how, .release = release_smu, .sub = sub_dcmax,
+      .fmt = fmt_watts_mw, .arg = S_STAPM_LIMIT, .order = 104 },
     [C_SLOW] = { .key = "cpu.slow", .label = L"Slow limit", .type = CT_SLIDER, .page = PG_CPU,
       .flags = HWF | CF_ADVANCED | CF_PROFILE, .step = 1000, .unit = L"W", .get = get_limit,
       .set = set_limit, .release = release_smu, .fmt = fmt_watts_mw, .arg = S_SLOW_LIMIT, .order = 104 },
@@ -1008,9 +1196,9 @@ static ph_ctl ctls[C_N] = {
       .set = set_gmax, .release = release_gfx, .fmt = fmt_mhz, .order = 302 },
     [C_GFIX] = { .key = "gpu.igpufix", .label = L"iGPU clock control", .type = CT_TOGGLE, .page = PG_GPU,
       .flags = CF_CONFIRM, .set = set_gfix, .sub = sub_gfix, .fmt = fmt_onoff, .order = 303,
-      .desc = L"This chip has no GPU clock limit, only a fixed clock, and Windows has no way to end it: once used, the iGPU "
-              L"runs at a fixed clock until the PC sleeps or restarts. AMD does not document it. AutoTDP can then slow the "
-              L"iGPU too, which saves the most power in most games." },
+      .desc = L"This chip has no GPU clock limit, only a fixed clock: once used, the iGPU runs at a fixed clock until the PC "
+              L"sleeps or restarts. On some chips a restart of the graphics driver (GPU page) ends it too. AMD does not document "
+              L"it. AutoTDP can then slow the iGPU too, which saves the most power in most games." },
     [C_GCLK] = { .key = "gpu.igpuclk", .label = L"iGPU fixed clock", .type = CT_SLIDER, .page = PG_GPU,
       .flags = HWF | CF_PROFILE | CF_AUTOTDP | CF_HIDDEN, .min = 400, .step = 50, .unit = L"MHz",
       .set = set_gclk, .release = release_gclk, .fmt = fmt_mhz, .order = 304 },
@@ -1061,19 +1249,22 @@ static void limits_init(const saved *j)
         c->min = lo;
         c->max = hi;
         c->def = PH_CLAMP((d + 500) / 1000 * 1000, lo, hi);
+        if (!i) { ctls[C_DCMAX].min = lo; ctls[C_DCMAX].max = ctls[C_DCMAX].def = hi; }
         /* without a reading: half the range, about where each family is rated */
         c->ask = orig[lim[i].s] >= 0 ? ph_ask_above(d, 0) : hi / 2;
         if (!smu_has(lim[i].s)) hide(lim[i].c);
     }
     if (limit_init(S_TCTL_TEMP, j, &v) == 0) ctls[C_TCTL].ask = ctls[C_TCTL].def = PH_CLAMP(v, ctls[C_TCTL].min, ctls[C_TCTL].max);
-    else ctls[C_TCTL].sub = sub_kept;
+    if (!smu_has(S_STAPM_LIMIT)) hide(C_DCMAX);
+    if (!smu_has(S_STAPM_LIMIT) || !smu_has(S_FAST_LIMIT)) hide(C_PLUS);
     if (!smu_has(S_TCTL_TEMP)) hide(C_TCTL);
     if (!smu_has(S_STAPM_TIME)) hide(C_STAPMT);
     if (!smu_has(S_SLOW_TIME)) hide(C_SLOWT);
     if (!smu_has(S_MAX_PERF) || !smu_has(S_POWER_SAVING)) hide(C_SMUMODE);
     else ctls[C_SMUMODE].def = platform_on_ac() ? 1 : 0;
     int t;
-    if (!smu_pm_ok()) hide(C_PWR);
+    if (!smu_pm_ok() && !e_unit) hide(C_PWR);
+    if (e_unit) ctls[C_PWR].label = L"Processor power";
     if (read_temp(&t)) hide(C_TEMP);
     if (!smu_has(S_STAPM_LIMIT) && !smu_has(S_TCTL_TEMP) && !smu_pm_ok() && (ctls[C_TEMP].flags & CF_HIDDEN)) hide(C_HDR);
 
@@ -1145,13 +1336,14 @@ static int amd_init(void)
     memset(fight, 0, sizeof fight);
     held_mw = owed = miss = 0;
     saved j;
-    if (jr_get(JR_BOOT, L"Smu", &j, sizeof j) != sizeof j) j = (saved){ .cc6 = ~0ull, .cpb = -1 };
+    if (!left_read(&j)) j = (saved){ .cc6 = ~0ull, .cpb = -1 };
     wrote = 0;
     cpb_wrote = 0;
     cc6_wrote = 0;
     fam = smu_detect();
     if (!drv_ok()) return 0;
     if (fam != AF_UNKNOWN) smu_init();
+    energy_init();
     limits_init(&j);
     cpb_init(&j);
     cc6_init(&j);
@@ -1168,11 +1360,12 @@ static int amd_init(void)
     sample();
     int t;
     if (read_temp(&t) == 0) ph_set_cpu_temp_reader(read_temp);
-    if (smu_pm_ok()) ph_set_power_reader(PWR_PKG, read_power);
+    if (smu_pm_ok() || e_unit) ph_set_power_reader(PWR_PKG, read_power);
     limits_changed();
     pm_cores = 0;
     ph_set_core_reader(core_read);
     ph_register_ctls(ctls, C_N);
+    if (!(ctls[C_TDP].flags & CF_HIDDEN)) ph_watch_row();
     for (int i = 0; i < PH_ARRAY(uvs); i++) if (smu_has(uvs[i].arg)) uv_register(&uvs[i]);
     co_cores_init();
     if (smu_has(S_CO_ALL)) ph_register_ctl(&uv_hdr);
@@ -1182,6 +1375,7 @@ static int amd_init(void)
 static void amd_shutdown(void)
 {
     ph_watch(look, 0);
+    free_ms = 0;
     cap_perf = -1;
     held_mw = owed = 0;
     learn();
@@ -1198,6 +1392,7 @@ static void amd_resume(void)
     pwr_mw = temp_c = -1;
     memset(fight, 0, sizeof fight);
     miss = 0;
+    free_ms = 0;
     smu_done(S_GFX_CLK);        /* sleep has ended the fixed clock; what still asks for one sets it again */
 }
 

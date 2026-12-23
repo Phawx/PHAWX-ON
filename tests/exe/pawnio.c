@@ -1,6 +1,8 @@
 /* fake PawnIOLib.dll: Intel MSRs + ACPI EC, state in C:\hw. "fail_msr 1" / "fail_ec 1" in state.txt make writes fail.
    "tune 1" adds the turbo ratios, the uncore limits and the overclocking mailbox ("uv_0" .. "uv_4", raw 11-bit offsets);
    with "uv_lock 1" the mailbox answers but keeps its offsets.
+   "mch_pl1" and "mch_pl2" (raw, 1/8 W with bit 15 = in force) are the second limits, in MCHBAR; without them it is not there.
+   "ec_rpm 76": the register of the fan's RPM, 78 without it.
  */
 #include "hw.h"
 #define X __declspec(dllexport)
@@ -69,10 +71,12 @@ static unsigned char ecr(unsigned a)
     unsigned long long v;
     sprintf(k, "ec_%02x", a);
     if (st_get(k, &v)) return (unsigned char)v;
-    if (a == 0x78 || a == 0x79) { /* the fan's RPM: 3000 on automatic, else it follows byte 7a unless "fan_dead 1" */
+    unsigned long long at = 0x78;
+    st_get("ec_rpm", &at);
+    if (a == at || a == at + 1) { /* the fan's RPM: 3000 on automatic, else it follows byte 7a unless "fan_dead 1" */
         unsigned rpm = 3000, d = ecr(0x7A);
         if (d && !st1("fan_dead")) rpm = d * 5500 / 244;
-        return (unsigned char)(a == 0x78 ? rpm >> 8 : rpm);
+        return (unsigned char)(a == at ? rpm >> 8 : rpm);
     }
     return 0;
 }
@@ -121,6 +125,16 @@ X HRESULT WINAPI pawnio_execute(HANDLE h, PCSTR fn, const ULONG64 *in, SIZE_T ni
                  ((in[1] >> 32) & 0x7FFF) / 8.0);
         else
             hlog("MSR %llx = %llx", in[0], in[1]);
+        return 0;
+    }
+    if (!strcmp(fn, "ioctl_get_mchbar_addr")) {
+        if (!st_get("mch_pl1", &f)) return E_FAIL;
+        out[0] = 0xFEDC0000;
+        return 0;
+    }
+    if (!strcmp(fn, "ioctl_read_dword")) {
+        if (!st_get(in[0] == 0x59A4 ? "mch_pl2" : "mch_pl1", &f)) f = 0;
+        out[0] = in[0] == 0x5938 ? 0xA0E03 : f;
         return 0;
     }
     if (!strcmp(fn, "ioctl_pio_read")) {
