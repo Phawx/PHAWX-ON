@@ -17,14 +17,14 @@ start; is "clock limit after the next start" "$(freqcap)" 0; is "TDP" "$(pl1)" 9
 echo "looking for an undervolt: a mailbox that takes anything, and a CPU that computes right with all of it"
 uv() { local v; v=$(get_hw uv_0 0); [ "$v" -ge 1024 ] && v=$((v - 2048)); echo "$v"; }
 factory; set_hw tune 1; ini "[global]" "app.migrated=1" "cpu.tdp=9000" "cpu.uv=-5" "ask.cpu.uv=1"
-start; is "its own undervolt" "$(uv)" -5; testclk 7; shot uvask; ctl nav 3; ctl nav 4; sleep 7; shot uvrun
+start; is "its own undervolt" "$(uv)" -5; testclk 10; shot uvask; ctl nav 3; ctl nav 4; sleep 7; shot uvrun
 ok "one step down" [ "$(uv)" = -10 ]; ok "what it tries is on disk" [ -n "$(wine reg query 'HKLM\Software\PhawxON' /v UndervoltTest 2>/dev/null | grep BINARY)" ]
 echo "Windows goes down in the middle"
 kill_app; wineserver -k; sleep 1; for p in 0 1 2 3 4 5; do set_hw uv_$p 0; done; set_hw msr_610 "$(printf %x $(( (0xc8 << 32) | 0x78 | 0x8000 | (1 << 47) )))"; wineserver -p
 start; is "its own undervolt is off: nothing as deep has held" "$(uv)" 0; is "and marked" "$(cfg global uv.bad.cpu.uv)" -10; ok "said in the log" [ "$(log 'Windows went down during the test of cpu.uv at -10')" -gt 0 ]; quit
 echo "stopped"
-ini "[global]" "app.migrated=1" "cpu.tdp=9000" "cpu.uv=-5" "ask.cpu.uv=1"; start; testclk 7; ctl nav 3; ctl nav 4; sleep 6; ctl nav 5; sleep 3; shot uvstop; is "its own undervolt" "$(uv)" -5; is "TDP" "$(pl1)" 9; ctl nav 5; sleep 0.5; quit; is "after exit" "$(uv)" 0; is "journal keys left" "$(journal)" 0
+ini "[global]" "app.migrated=1" "cpu.tdp=9000" "cpu.uv=-5" "ask.cpu.uv=1"; start; testclk 10; ctl nav 3; ctl nav 4; sleep 6; ctl nav 5; sleep 3; shot uvstop; is "its own undervolt" "$(uv)" -5; is "TDP" "$(pl1)" 9; ctl nav 5; sleep 0.5; quit; is "after exit" "$(uv)" 0; is "journal keys left" "$(journal)" 0
 echo "what the test of 1.7.0 left"
 factory; ini "[global]" "app.migrated=1" "auto.cpuceil=2000" "auto.cpufloor=1400" "auto.uncfloor=900" "tc.result=2000 0 0 6400"
-start; ctl toggle; sleep 1; ctl nav 7; sleep 0.5; for i in $(seq 13); do ctl nav 1; done; sleep 0.3; shot old; is "dropped" "$(log 'from 1.7.0 dropped')" 2; quit
+start; ctl toggle; sleep 1; ctl nav 7; sleep 0.5; for i in $(seq 16); do ctl nav 1; done; sleep 0.3; shot old; is "dropped" "$(log 'from 1.7.0 dropped')" 2; quit
 is "ceiling and floor" "$(cfg global auto.cpuceil)$(cfg global auto.cpufloor)" ""; is "the user's own floor stays" "$(cfg global auto.uncfloor)" 900; is "it goes on saying so" "$(cfg global tc.result)" 1
