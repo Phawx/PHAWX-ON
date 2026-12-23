@@ -627,6 +627,30 @@ static void test_random(void)
     ini_reset();
 }
 
+/* one start in which the chip or the driver offers a row no range: 0 there would be the lowest limit in the next one */
+static void test_no_range(void)
+{
+    static const wchar_t *const sec[] = { L"global", L"dc", L"game:g.exe", L"dc:game:g.exe" }, *const was[] = { L"12000", L"8000", L"11000", L"7000" };
+    int top = tdp->max;
+    printf("a row without a range keeps what is saved\n");
+    ini_reset(); fresh();
+    for (int i = 0; i < 4; i++) ini_put(sec[i], L"cpu.tdp", was[i]);
+    tdp->max = 0;
+    cfg_load();
+    CHECK(!tdp->active && !tdp->dc);
+    ph_ctl_apply(uis, 125);
+    cfg_save();
+    cfg_load_profile(L"g.exe"); cfg_save_profile(L"g.exe"); cfg_load_profile(NULL);
+    for (int i = 0; i < 4; i++) CHECK(!wcscmp(ini_get(sec[i], L"cpu.tdp"), was[i]));
+    tdp->max = top;
+    cfg_load();
+    CHECK(tdp->active && tdp->val == 12000 && tdp->dc && tdp->dc_val == 8000);
+    /* Revert everything takes it out all the same */
+    tdp->max = 0; cfg_load(); ph_ctl_reset(tdp); cfg_save_fresh();
+    tdp->max = top; cfg_load();
+    CHECK(!tdp->active);
+}
+
 int main(void)
 {
     ph_register_ctls(t_ctls, PH_ARRAY(t_ctls));
@@ -641,6 +665,7 @@ int main(void)
     test_one_set();
     test_all_games();
     test_no_line();
+    test_no_range();
     test_two_values();
     test_numbers();
     test_paths();
