@@ -706,6 +706,7 @@ static int slot(const rq_ask *a)
     return i;
 }
 
+static int begun;       /* the settings are in force: before that the network is not off yet */
 static void fill(void)
 {
     int hib = (caps & PC_HIBER) != 0, k;
@@ -741,7 +742,7 @@ static void fill(void)
     /* the network did not go off although it was told to before that sleep */
     ph_ctl *force = ph_ctl_find("sleep.netforce");
     int off = net_off(), since = cfg_get_int("sleep", "netoff", 0);
-    if (off != (since != 0)) { since = off ? (int)(clock_now() / 60) : 0; cfg_set_int("sleep", "netoff", since); }
+    if (begun && off != (since != 0)) { since = off ? (int)(clock_now() / 60) : 0; cfg_set_int("sleep", "netoff", since); }
     show(force, force && (force->active || (since && l->end && l->net == 0 && l->secs >= SF_SHORT && (l->end - l->secs) / 60 > since)));
 
     /* devices: the ones shown keep their places, the others follow */
@@ -933,6 +934,7 @@ void sleep_init(void)
 /* the settings are read and in force; the window is there */
 void sleep_start(void)
 {
+    begun = 1;
     fill();
     choice left = { 0 };
     rq_each(stray, &left);
@@ -942,6 +944,7 @@ void sleep_start(void)
 void sleep_stop(void)
 {
     InterlockedExchange(&stopping, 1);
+    begun = 0;
     if (worker && !ph_restoring()) {
         rq_quit = 1;
         SetEvent(wake_up);

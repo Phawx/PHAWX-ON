@@ -18,4 +18,4 @@ set_hw deaf 1; start; sleep 1; page 5; down 13; sleep 0.5; shot deaf; quit; set_
 echo "blocked by somebody else: allowed while Phawx ON runs, then as it was"
 reg_set "$OVR\\Process" steamwebhelper.exe 3; ini "[global]" "app.migrated=1"; start; page; down 13; shot others; ctl nav 3; sleep 1.5; is "allowed" "$(ov Process steamwebhelper.exe)" ""; quit; is "as it was" "$(ov Process steamwebhelper.exe)" 0x3; is "journal keys left" "$(journal)" 0
 echo "the kernel's list is not one we know: powercfg is asked"
-set_hw noreq 1; ini "[global]" "app.migrated=1"; start; page 2.5; down 14; shot words; is "asked" "$(logged 'POWERCFG /requests$')" 1; ctl toggle; sleep 12; is "not while the page is closed" "$(logged 'POWERCFG /requests$')" 1; quit
+set_hw noreq 1; ini "[global]" "app.migrated=1"; start; page 2.5; down 14; shot words; ctl toggle; sleep 1; n=$(logged 'POWERCFG /requests$'); ok "asked, every ten seconds" [ $n = 1 -o $n = 2 ]; sleep 12; is "not while the page is closed" "$(logged 'POWERCFG /requests$')" $n; quit
