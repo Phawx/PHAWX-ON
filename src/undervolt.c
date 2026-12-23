@@ -13,6 +13,9 @@
    Too little voltage for a GPU mostly ends in a restart of the graphics driver alone, which
    drops the value. Where the hardware tells, that counts the same, for that one row.
 
+   A row that is off after such a failure tests nothing, whatever it is set to. So until it is
+   allowed again it only goes back, never deeper and never as deep as what is blamed.
+
    How much a chip takes belongs to the chip, so the rows are the same for every game. */
 
 #define MAX_UV 32
@@ -47,6 +50,15 @@ static const wchar_t ask_text[] =
 int uv_count(void) { return n_uv; }
 ph_uv *uv_at(int i) { return i >= 0 && i < n_uv ? list[i] : NULL; }
 int uv_waiting(void) { return waiting; }
+
+/* off since Windows went down with it. One that the user has set anew since then is not (ok). A row
+   whose hardware was not there when the others were allowed again still has its own mark (down). */
+static int waits(const ph_uv *u) { return !u->ok && (waiting || u->down); }
+
+static int side(const ph_uv *u) { return u->deepest < 0 ? -1 : 1; }
+
+/* the value a failure is blamed on, 0 = none */
+static int blamed(const ph_uv *u) { return u->bad ? u->bad : u->ok ? 0 : u->down; }
 
 int uv_any(void)
 {
@@ -110,18 +122,25 @@ int uv_put(ph_uv *u, int v)
 /* ---------- one that failed ---------- */
 
 static ph_ctl wait_row;
+static void offer_show(void);
 
 static void wait_show(void)
 {
-    int any = waiting, driver = 0;
-    for (int i = 0; i < n_uv; i++) if (list[i]->bad) { any = 1; driver |= list[i]->why == UB_DRIVER; }
+    int any = waiting, down = waiting, driver = 0, test = 0;
+    for (int i = 0; i < n_uv; i++) {
+        const ph_uv *u = list[i];
+        if (u->bad) { any = 1; driver |= u->why == UB_DRIVER; test |= u->why == UB_DOWN; }
+        else if (u->down) any = down = 1;
+    }
     if (any) wait_row.flags &= (uint16_t)~CF_HIDDEN;
     else wait_row.flags |= CF_HIDDEN;
     wait_row.desc =
-        waiting ? L"Windows went down while an undervolt was in use, so none is in use now. If that was not a flat battery, "
-                  L"set a smaller undervolt on the CPU and GPU pages first. Use the ones that are set there now?" :
+        down ? L"Windows went down while an undervolt was in use, so the ones set then are off now. If that was not a flat battery, "
+               L"set a smaller undervolt on the CPU and GPU pages first. Use the ones that are set there now?" :
         driver ? L"The graphics driver was reset while the GPU was undervolted, so that undervolt is off now. Set a smaller one on "
                  L"the GPU page first. Use the one that is set there now?" :
+        test ? L"Windows went down in the undervolt test, and yours is deeper than what held there, so it is off now. Set a smaller "
+               L"one first. Use the one that is set there now?" :
         L"An undervolt failed its test, so it is off now. Set a smaller one first. Use the one that is set there now?";
 }
 
@@ -133,6 +152,24 @@ static void bad_set(ph_uv *u, int why, int v)
     set("uv.why.", u->key, why);
     cfg_mark_dirty();
     wait_show();
+    offer_show();
+}
+
+/* The marks are written at once and the rows a little later. Should the program end in between, the next
+   start must not find the old value without its mark. */
+static void settle(const ph_uv *u, int v)
+{
+    if ((cfg_get_int("global", u->key, u->orig) - v) * side(u) > 0) cfg_set_int("global", u->key, v);
+}
+
+/* A search saw bad fail after good had held: a value of the user's own that is deeper than good
+   goes no further, whether or not it ever failed by itself. */
+int uv_proved(ph_uv *u, int good, int bad)
+{
+    if (!bad || !u->row.active || (u->row.val - good) * side(u) <= 0) return 0;
+    ph_log("undervolt: %s at %d is deeper than %d, the last that held", u->key, (int)u->row.val, good);
+    bad_set(u, UB_TEST, bad);
+    return 1;
 }
 
 void uv_fail(ph_uv *u, int why)
@@ -144,6 +181,8 @@ void uv_fail(ph_uv *u, int why)
     if (u->row.active) bad_set(u, why, v);
 }
 
+static int reset_now;           /* a driver reset ends what is on trial */
+
 void uv_check(void)
 {
     if (testclk_running()) return;                  /* it looks for itself */
@@ -151,6 +190,8 @@ void uv_check(void)
         ph_uv *u = list[i];
         if (!u->gone || u->now == u->orig || u->slept || u->gone(u) != 1) continue;
         uv_fail(u, UB_DRIVER);
+        /* the value from before a trial comes back to its row, not to the hardware */
+        if (ui_mode_trial()) { reset_now = 1; ui_mode_revert(); reset_now = 0; }
         ui_toast(L"Graphics driver reset. The GPU undervolt is off");
         ui_refresh();
     }
@@ -167,22 +208,44 @@ static ph_uv *of(const ph_ctl *c)
 }
 int uv_is(const ph_ctl *c) { return of(c) != NULL; }
 
+/* not while the row is off: v is as deep as what is blamed, or a step deeper that nothing would test */
+static int refused(const ph_uv *u, int v)
+{
+    const ph_ctl *c = &u->row;
+    int s = side(u), b = blamed(u);
+    if (b && (v - b) * s >= 0) return 1;
+    return waits(u) && (v - (c->active ? c->val : u->orig)) * s > 0;
+}
+
 static int row_set(ph_ctl *c, int32_t v)
 {
     ph_uv *u = c->ctx;
-    if (waiting) return 0;
+    int had = u->bad, same = c->active && c->val == v;
+    if (reset_now && u->bad) return 0;
     uv_check();
-    if (u->bad) {
-        if (c->active && c->val == v) return 0;     /* only the user brings it back */
-        bad_set(u, 0, 0);
+    if (!same) u->merged = 0;
+    if (!u->bad && !waits(u)) return uv_put(u, v);
+    if (same) return 0;                             /* only the user brings it back */
+    if (refused(u, v)) {
+        wchar_t t[24], m[96];
+        if (u->bad && !had) return -1;              /* uv_check has said why */
+        uv_text(u, blamed(u), t, PH_ARRAY(t));
+        if (waits(u)) lstrcpynW(m, L"Off: see Use undervolts again on Quick", PH_ARRAY(m));
+        else ph_swprintf(m, PH_ARRAY(m), L"%s failed. Set a smaller one", t);
+        ui_toast(m);
+        return -1;
     }
+    if (waits(u) || !had) return 0;                 /* also what a trial goes back to when the reset is only seen now */
+    settle(u, v);
+    bad_set(u, 0, 0);
     return uv_put(u, v);
 }
 
 static void row_release(ph_ctl *c)
 {
     ph_uv *u = c->ctx;
-    if (u->bad) bad_set(u, 0, 0);
+    u->merged = 0;
+    if (u->bad) { settle(u, u->orig); bad_set(u, 0, 0); }
     if (u->now != u->orig && uv_put(u, u->orig)) c->flags |= CF_KEPT;
 }
 
@@ -199,12 +262,14 @@ static int row_sub(const ph_ctl *c, wchar_t *b, int n)
     const ph_uv *u = c->ctx;
     wchar_t t[24];
     uv_text(u, u->bad ? u->bad : u->down, t, PH_ARRAY(t));
-    if (c->active && (waiting || u->bad)) {
-        if (u->bad) ph_swprintf(b, n, u->why == UB_DRIVER ? L"Off: the graphics driver was reset at %s" : L"Off: it failed the test at %s", t);
+    if (c->active && (waits(u) || u->bad)) {
+        if (u->bad) ph_swprintf(b, n, u->why == UB_DRIVER ? L"Off: the graphics driver was reset at %s" : u->why == UB_DOWN ?
+                                L"Off: Windows went down at %s" : L"Off: %s failed the test", t);
         else if (u->down) ph_swprintf(b, n, L"Not in use: Windows went down at %s", t);
         else lstrcpynW(b, L"Not in use until you allow it on Quick", n);
         return TONE_BAD;
     }
+    if (u->merged) { lstrcpynW(b, L"Now one for all games: the smallest", n); return TONE_DIM; }
     lstrcpynW(b, u->sub ? u->sub : u->deepest > 0 ? L"Saves power together with a max GPU clock" : L"Further left is less voltage", n);
     return TONE_DIM;
 }
@@ -219,6 +284,8 @@ void uv_register(ph_uv *u)
     u->bad = get("uv.bad.", u->key);
     u->why = get("uv.why.", u->key);
     u->down = get("uv.down.", u->key);
+    u->ok = get("uv.ok.", u->key) != 0;
+    u->merged = 0;
     ph_ctl *c = &u->row;
     int lo = u->deepest < 0 ? u->deepest : 0, hi = u->deepest > 0 ? u->deepest : 0;
     *c = (ph_ctl){
@@ -237,7 +304,7 @@ void uv_register(ph_uv *u)
 int uv_ask(const ph_ctl *c, int32_t *v)
 {
     const ph_uv *u = of(c);
-    if (!u) return UVA_NO;
+    if (!u || refused(u, *v)) return UVA_NO;        /* row_set says no, and why */
     int s = u->deepest < 0 ? -1 : 1, base = c->active ? c->val : u->orig, end = base + s * u->stage;
     if ((*v - base) * s <= 0) return UVA_NO;
     int deep = (*v - end) * s > 0;
@@ -270,7 +337,7 @@ void uv_hold(int on)
     for (int i = 0; i < n_uv; i++) {
         ph_uv *u = list[i];
         if (on) { if (u->now != u->orig) uv_put(u, u->orig); }
-        else if (u->row.active && !waiting && !u->bad && !(u->row.flags & CF_HIDDEN)) u->row.failed = uv_put(u, u->row.val) != 0;
+        else if (u->row.active && !waits(u) && !u->bad && !(u->row.flags & CF_HIDDEN)) u->row.failed = uv_put(u, u->row.val) != 0;
     }
 }
 
@@ -282,24 +349,48 @@ int uv_pick(const ph_uv *u, int good)
     return d <= room ? u->orig : s * (at / u->step * u->step);
 }
 
+/* nothing waits any more, but for rows that are not here now: their own mark stays */
+static void wait_over(void)
+{
+    if (waiting) cfg_set_int("global", "uv.wait", 0);
+    waiting = 0;
+    for (int i = 0; i < n_uv; i++) {
+        ph_uv *u = list[i];
+        if (u->down) set("uv.down.", u->key, 0);
+        if (u->ok) set("uv.ok.", u->key, 0);
+        u->down = u->ok = 0;
+    }
+    wait_show();
+    cfg_mark_dirty();
+}
+
 static ph_uv *offered;
 static int offer_v;
 static wchar_t offer_name[64], offer_sub_t[80];
 
 static ph_ctl offer_row;
 
+/* The yes is for this value on this row: whatever else is off stays off. */
 static int offer_set(ph_ctl *c, int32_t v)
 {
     (void)v;
     ph_uv *u = offered;
-    int to = offer_v;
+    int to = offer_v, others = 0;
     c->flags |= CF_HIDDEN;
     if (!u) return 0;
+    ph_uv was = *u;
     uv_offer(NULL, 0, 0, 0, 0);
-    if (waiting || u->bad) uv_allow();
-    uv_ask_yes(&u->row);
+    u->bad = u->down = 0;
+    u->ok = waiting != 0;
     int r = ph_ctl_apply(&u->row, to);
-    cfg_mark_dirty();
+    if (r) { u->bad = was.bad; u->down = was.down; u->ok = was.ok; return r; }
+    settle(u, to);
+    uv_ask_yes(&u->row);
+    set("uv.ok.", u->key, u->ok);
+    set("uv.down.", u->key, 0);
+    bad_set(u, 0, 0);
+    for (int i = 0; i < n_uv; i++) others |= list[i] != u && list[i]->row.active && !(list[i]->row.flags & CF_HIDDEN) && waits(list[i]);
+    if (waiting && !others) wait_over();
     return r;
 }
 
@@ -337,7 +428,8 @@ static void offer_show(void)
     offer_row.flags |= CF_HIDDEN;
     if (!(offered = found_read(x))) return;
     v = x[0]; good = x[1]; bad = x[2]; mhz = x[3];
-    if (!v || v < offered->row.min || v > offered->row.max) { offered = NULL; return; }
+    int blame = blamed(offered);        /* it has gone wrong at less since */
+    if (!v || v < offered->row.min || v > offered->row.max || (blame && (v - blame) * side(offered) >= 0)) { offered = NULL; return; }
     offer_v = v;
     uv_text(offered, v, a, PH_ARRAY(a));
     ph_swprintf(offer_name, PH_ARRAY(offer_name), L"Use %s for the %s", a, offered->load == UL_GPU ? L"GPU" : offered->load == UL_MEM ? L"system agent" : L"CPU");
@@ -375,13 +467,18 @@ void uv_start(void)
         }
         uv_note_try(NULL);
     }
-    if (down) {
-        /* the test's own value failed, not the ones in the rows, unless one is as deep */
-        int saved = trying && t.find ? cfg_get_int("global", t.key, 0) : 0;
-        if (trying && t.find && (t.v < 0 ? saved > t.v : saved < t.v)) down = 0;
+    if (down && trying && t.find) {
+        /* the search had all the others off. The user's own value for this one is good only as far as
+           the search has seen one hold */
+        int s = t.v < 0 ? -1 : 1;
+        if ((cfg_get_int("global", t.key, 0) - (int)t.good) * s > 0) { set("uv.bad.", t.key, t.v); set("uv.why.", t.key, UB_DOWN); }
+        down = 0;
+        for (int i = 0; i < n; i++) { e[i].key[sizeof e[i].key - 1] = 0; down |= strcmp(e[i].key, t.key) != 0; }
+        if (!down) cfg_save();
     }
     if (down) {
         cfg_set_int("global", "uv.wait", 1);
+        cfg_del_like("global", "uv.ok.");
         for (int i = 0; i < n; i++) {
             e[i].key[sizeof e[i].key - 1] = 0;
             ph_log("undervolt: Windows went down with %s at %d", e[i].key, (int)e[i].v);
@@ -392,23 +489,36 @@ void uv_start(void)
     waiting = cfg_get_int("global", "uv.wait", 0) != 0;
 }
 
+/* ---------- values from 1.7.0 ----------
+   It kept undervolts per game and on battery too, and one that a game or the battery held back was
+   perhaps held back for a reason. So the one for all is the smallest there was, Default included.
+   Returns how many rows now have another value somewhere than they had. */
+int uv_cfg_loaded(void)
+{
+    int k = 0;
+    for (int i = 0; i < n_uv; i++) {
+        ph_uv *u = list[i];
+        if (!cfg_one_set(&u->row, side(u))) continue;
+        ph_log("undervolt: %s is one for every game now: %d", u->key, u->row.active ? (int)u->row.val : u->orig);
+        u->merged = 1;
+        k++;
+    }
+    return k;
+}
+
 /* ---------- going on after that ---------- */
 
 void uv_allow(void)
 {
-    if (waiting) cfg_set_int("global", "uv.wait", 0);
-    int was = waiting;
-    waiting = 0;
+    uint8_t again[MAX_UV];
+    for (int i = 0; i < n_uv; i++) again[i] = waits(list[i]) || list[i]->bad;
+    wait_over();
     for (int i = 0; i < n_uv; i++) {
         ph_uv *u = list[i];
         ph_ctl *c = &u->row;
-        int again = was || u->bad;
-        if (u->down) { u->down = 0; set("uv.down.", u->key, 0); }
         if (u->bad) bad_set(u, 0, 0);
-        if (again && c->active && !(c->flags & CF_HIDDEN)) c->failed = uv_put(u, c->val) != 0;
+        if (again[i] && c->active && !(c->flags & CF_HIDDEN)) c->failed = uv_put(u, c->val) != 0;
     }
-    wait_show();
-    cfg_mark_dirty();
 }
 
 static int act_allow(ph_ctl *c, int32_t v) { (void)c; (void)v; uv_allow(); return 0; }
@@ -416,7 +526,9 @@ static int act_allow(ph_ctl *c, int32_t v) { (void)c; (void)v; uv_allow(); retur
 static int wait_sub(const ph_ctl *c, wchar_t *b, int n)
 {
     (void)c;
-    lstrcpynW(b, waiting ? L"Windows went down. None is in use" : L"One failed and is off", n);
+    int down = waiting, on = 0;
+    for (int i = 0; i < n_uv; i++) { down |= list[i]->down != 0; on |= list[i]->now != list[i]->orig; }
+    lstrcpynW(b, !down ? L"One failed and is off" : on ? L"Windows went down. The others are off" : L"Windows went down. None is in use", n);
     return TONE_BAD;
 }
 

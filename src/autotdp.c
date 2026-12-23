@@ -2174,11 +2174,13 @@ static int set_gpudom(ph_ctl *c, int32_t v)
    name while another one is in use. */
 static wchar_t lim_of[64];          /* whose they are now */
 
-static void limits_follow(void)
+static void limits_follow(void) { if (!testclk_running()) autotdp_limits_of_gpu(); }
+
+void autotdp_limits_of_gpu(void)
 {
     ph_clk *g = ph_gpu_clk();
     char key[300], nm[256], v[32];
-    if (!dom_usable(g) || !g->name || !g->name[0] || testclk_running()) return;
+    if (!dom_usable(g) || !g->name || !g->name[0]) return;
     wchar_t to[PH_ARRAY(lim_of)];
     lstrcpynW(to, g->name, PH_ARRAY(to));
     if (!lim_of[0] && (!cfg_get_str("global", "auto.gpulim", nm, sizeof nm) || !nm[0] ||

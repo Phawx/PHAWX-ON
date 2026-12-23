@@ -31,7 +31,7 @@
 
 #define SETTLE_MS 350
 #define MAX_PTS   12
-#define HOT_C     93
+#define HOT_C     93            /* or a little below the temperature limit in force, see start() */
 #define OTHERS    0.6           /* processors that other programs keep busy, from which on a reading is theirs too */
 
 typedef struct { int mhz; double work, work2, mw, down, up, mdown, mup; int held; } pt;
@@ -148,6 +148,7 @@ static int over(void) { return stop_tc; }
 
 static int hots;                        /* points that were measured too hot after all */
 static int cool_ms;                     /* time left for waiting until the chip is cooler */
+static int hot_c = HOT_C;
 
 static void rest(int ms) { for (int t = 0; t < ms && !over(); t += 50) Sleep(50); }
 
@@ -185,7 +186,7 @@ static int sample(ph_clk *d, int mhz, int ms, reading *o)
             Sleep(125);
             double p = power_now(card);
             if (p > 0) { sum += p; n++; }
-            if (!ph_cpu_temp(&c) && c >= HOT_C) hot++;
+            if (!ph_cpu_temp(&c) && c >= hot_c) hot++;
             int h = d && d->held ? d->held(d) : -1;
             for (int k = 0; k < 2; k++) if (h > 0 && (h >> k & 1)) by[k]++;
         }
@@ -199,7 +200,7 @@ static int sample(ph_clk *d, int mhz, int ms, reading *o)
         if (hot * 125 < ms / 2) return 0;
         if (go || cool_ms <= 0) { hots++; return 0; }
         if (d) d->set_max(d, d->min_mhz);
-        for (int i = 0; i < 40 && !over() && cool_ms > 0 && !ph_cpu_temp(&c) && c > 80; i++, cool_ms -= 500) rest(500);
+        for (int i = 0; i < 40 && !over() && cool_ms > 0 && !ph_cpu_temp(&c) && c > hot_c - 13; i++, cool_ms -= 500) rest(500);
     }
 }
 
@@ -466,19 +467,23 @@ static void test_clocks(void)
 
 static const uint8_t uv_pct[] = { 30, 50, 70, 85, 100 };        /* of the highest clock */
 static ph_uv *u_now;                    /* the row that is tested */
-static int u_good, u_bad, u_mhz, u_core, u_found;
+static int u_good, u_bad, u_mhz, u_core, u_found, u_own;   /* u_own: the user's own value is too deep */
 static ph_uv *u_list[32];
 static int u_n;
 
-static ph_clk *uv_clk(const ph_uv *u)
+static ph_clk *uv_gpu(const ph_uv *u, int off)
 {
-    if (u->load == UL_CPU) return c_cpu;
     for (int i = 0; u->load == UL_GPU && i < ph_gpu_clk_count(); i++) {
         ph_clk *d = ph_gpu_clk_at(i);
-        if (d && !d->off && d->set_max && d->reset && d->vendor == u->vendor && d->igpu == u->igpu && d->max_mhz > d->min_mhz) return d;
+        if (d && !d->off == !off && d->set_max && d->reset && d->vendor == u->vendor && d->igpu == u->igpu && d->max_mhz > d->min_mhz) return d;
     }
     return NULL;
 }
+static ph_clk *uv_clk(const ph_uv *u) { return u->load == UL_CPU ? c_cpu : uv_gpu(u, 0); }
+
+/* a GPU whose clock the test could not set ran at whatever clock it chose, mostly one */
+static int uv_one_clk(const ph_uv *u) { return u->load == UL_GPU && !uv_clk(u); }
+static const wchar_t *uv_passed(const ph_uv *u) { return uv_clk(u) ? L"passed at every clock" : uv_one_clk(u) ? L"passed, but at one clock only" : L"passed"; }
 
 static int uv_kind(const ph_uv *u) { return u->load == UL_GPU ? LD_VGPU : u->load == UL_MEM ? LD_VMEM : u->core ? LD_VCORE : LD_VCORES; }
 static int uv_steps(const ph_uv *u) { return uv_clk(u) ? PH_ARRAY(uv_pct) + (u->load == UL_CPU && !u->core ? g_plat.ncores + 1 : 0) : 1; }
@@ -684,6 +689,43 @@ int testclk_ceil_ok(int gpu, int mhz)
 
 static void rows_show(void);
 
+/* 1.7.0 kept only where each clock ended: "cpu gpu uncore memory", with the highest clock there is where it
+   found no end. Its floors and ceilings came from a faulty test, so those go: a ceiling that is still that
+   number, and the floor that came with it. What the user has set since stays. */
+static int old_test;                    /* that happened, and no test has run since */
+
+int testclk_cfg_loaded(void)
+{
+    static const char *const key[3][2] = { { "auto.cpuceil", "auto.cpufloor" }, { "auto.gpuceil", "auto.gpufloor" }, { "auto.uncceil", "auto.uncfloor" } };
+    char t[256];
+    int r[4] = { 0 }, n = 0, gone = 0;
+    old_test = 0;
+    if (rec.ver || !cfg_get_str("global", "tc.result", t, sizeof t)) return 0;
+    if (!strcmp(t, "1")) { old_test = 1; return 0; }
+    const char *p = t;
+    for (; *p && n < 4; n++) {
+        while (*p >= '0' && *p <= '9') r[n] = r[n] * 10 + *p++ - '0';
+        while (*p == ' ') p++;
+    }
+    if (*p) n = 0;
+    for (int i = 0; n == 4 && i < 3; i++) {
+        /* from the file: a row cuts a value to the range of the clock control that is there now */
+        int v = cfg_get_int("global", key[i][0], 0);
+        ph_ctl *c = ph_ctl_find(key[i][0]);
+        if (!r[i] || !c || (v ? v != r[i] : c->max != r[i])) continue;
+        for (int k = 0; k < 2; k++) {
+            if (!cfg_get_int("global", key[i][k], 0)) continue;
+            ph_log("test clocks: %s from 1.7.0 dropped", key[i][k]);
+            cfg_set_str("global", key[i][k], NULL);
+            if ((c = ph_ctl_find(key[i][k]))) ph_ctl_reset(c);
+            gone = 1;
+        }
+    }
+    cfg_set_str("global", "tc.result", gone ? "1" : NULL);
+    old_test = gone;
+    return gone;
+}
+
 static void results(void)
 {
     /* a chip that does not follow its fixed clock loses it, also where it had been allowed */
@@ -691,6 +733,7 @@ static void results(void)
         ph_ctl *f = ph_ctl_find("gpu.igpufix");
         if (f && !(f->flags & CF_HIDDEN)) ph_ctl_apply(f, fixed_ok > 0);
     }
+    autotdp_limits_of_gpu();            /* or the pair is filed under the GPU that was in use before */
 #define PUT(d, r, hi, lo) if (d) { put(hi, (r).reacts ? (r).ceil : 0); put(lo, (r).reacts ? (r).floor : 0); }
     PUT(c_cpu, r_cpu, "auto.cpuceil", "auto.cpufloor")
     PUT(c_gpu, r_gpu, "auto.gpuceil", "auto.gpufloor")
@@ -708,6 +751,7 @@ static void results(void)
     if (vram_mhz) say(L"GPU memory: %d MHz still moves %d %% of the data", vram_mhz, vram_pct);
     held = r_cpu.reacts || r_gpu.reacts || r_unc.reacts;
     if (!held) InterlockedCompareExchange(&why, END_NOTHING, END_OK);
+    old_test = 0;
     if (held) rec_write();
     else { cfg_set_str("global", "tc.result", NULL); rec_read(); }
     if (held && tdp_at && !is_card(c_gpu) && (r_cpu.ceil > 0 || r_gpu.ceil > 0))
@@ -721,13 +765,15 @@ static void uv_results(void)
     wchar_t a[24], b[24];
     ph_uv *u = u_now;
     uv_note_try(NULL);
+    if (u_own) say(L"Your own value is deeper than what held, so it is off now");
     if (!u || (why != END_FOUND && why != END_NOROOM && why != END_UNSOUND && why != END_HELD && why != END_FAILED)) return;
     uv_text(u, u_good, a, PH_ARRAY(a));
     uv_text(u, u_bad, b, PH_ARRAY(b));
     if (why == END_FOUND || why == END_NOROOM) {
-        if (u_good != u->orig) say(L"%s: %s passed at every clock", u->label, a);
+        if (u_good != u->orig) say(L"%s: %s %s", u->label, a, uv_passed(u));
         if (u_bad && u_mhz) say(L"%s gave wrong results at %d MHz", b, u_mhz);
         else if (u_bad) say(L"%s gave wrong results", b);
+        if (uv_one_clk(u) && uv_gpu(u, 1)) say(L"For a test at every clock turn on iGPU clock control (GPU page)");
     }
     if (why == END_FOUND) {
         uv_offer(u, u_found, u_good, u_bad, u_mhz);
@@ -735,13 +781,12 @@ static void uv_results(void)
         say(L"With room to spare: %s. Use it?", a);
     }
     if (why == END_UNSOUND) say(L"The PC does not compute correctly at its normal voltage. Do not undervolt it");
-    if (why == END_HELD) for (int i = 0; i < u_n; i++) { uv_text(u_list[i], u_list[i]->now, a, PH_ARRAY(a)); say(L"%s: %s passed at every clock", u_list[i]->label, a); }
+    if (why == END_HELD) for (int i = 0; i < u_n; i++) { uv_text(u_list[i], u_list[i]->now, a, PH_ARRAY(a)); say(L"%s: %s %s", u_list[i]->label, a, uv_passed(u_list[i])); }
     if (why == END_FAILED) {
         if (u_core) say(L"%s: %s gave wrong results at %d MHz on core %d", u->label, b, u_mhz, u_core);
         else if (u_mhz) say(L"%s: %s gave wrong results at %d MHz", u->label, b, u_mhz);
         else say(L"%s: %s gave wrong results", u->label, b);
         say(L"It is off now. Set a smaller one");
-        uv_fail(u, UB_TEST);
     }
 }
 
@@ -750,7 +795,10 @@ static const char *const own[] = {
     "auto.cpumax", "auto.gpumax", "cpu.turbo_p", "cpu.turbo_e", "cpu.turbo_1", "cpu.turbo_2", "cpu.turbo_3", "cpu.turbo_4", "cpu.turbo_5",
     "cpu.turbo_6", "cpu.turbo_7", "cpu.turbo_8", "cpu.uncmax", "cpu.uncmin", "cpu.freqcap", "cpu.freqcap_p", "cpu.cores", "cpu.cores_p",
     "cpu.cores_e", "cpu.cpb", "power.maxstate", "power.boost", "cpu.fclk", "gpu.igpumin", "gpu.igpumax", "gpu.igpuclk", "nvidia.maxclk",
-    "nvidia.minclk", "nvidia.memclk", "amdgpu.maxclk", "amdgpu.minclk", "intelgpu.maxclk", "intelgpu.minclk", "arc.maxclk", "arc.minclk"
+    "nvidia.minclk", "nvidia.memclk", "amdgpu.maxclk", "amdgpu.minclk", "intelgpu.maxclk", "intelgpu.minclk", "arc.maxclk", "arc.minclk",
+    /* how eagerly Windows and the chip raise clocks. In this order they come back as they were: the kinds of core
+       after all of them, and Calm CPU last, which leaves alone what has a row of its own */
+    "power.epp", "cpu.epp_p", "cpu.epp_e", "power.mode", "power.boostpol", "power.calm"
 };
 static struct { ph_ctl *c; int32_t v; uint8_t dirty; } mine[PH_ARRAY(own)];
 static int n_mine;
@@ -787,6 +835,9 @@ static void put_back(void)
     if (c_gpu && (mode == M_CLOCKS || !c_gpu->off)) c_gpu->reset(c_gpu);
     if (c_unc) c_unc->reset(c_unc);
     if (c_mem) c_mem->reset(c_mem);
+    /* first what failed, or it is set once more */
+    if (mode == M_UVTEST && why == END_FAILED && u_now) uv_fail(u_now, UB_TEST);
+    if (mode == M_UVFIND && u_now) u_own = uv_proved(u_now, u_good, u_bad);
     if (mode != M_CLOCKS) uv_hold(0);
     own_back();
     if (tdp_set) {
@@ -992,6 +1043,18 @@ static void open_tdp(void)
     else { tdp_low = 0; tdp_at = want; }
 }
 
+/* The temperature limit is the user's to keep. Where it is low the chip slows itself there and never gets to
+   HOT_C, so what counts as hot goes with it. */
+static int hot_at(void)
+{
+    ph_ctl *t = ph_ctl_find("cpu.tctl");
+    int32_t v = 0;
+    if (!t || (t->flags & CF_HIDDEN)) return HOT_C;
+    if (t->active) v = t->val;
+    else if (!t->get || t->get(t, &v)) return HOT_C;
+    return v >= 40 && v - 2 < HOT_C ? v - 2 : HOT_C;
+}
+
 static int usable(const ph_clk *d) { return d && d->set_max && d->reset && d->max_mhz > d->min_mhz; }
 
 static int start(int m)
@@ -1012,7 +1075,7 @@ static int start(int m)
     r_cpu = r_gpu = r_unc = (rail){ 0 };
     fixed_ok = fixed_used = ram_gbs = ram_mts = vram_mhz = nlines = btn_sel = 0;
     u_now = NULL;
-    u_good = u_bad = u_mhz = u_core = u_found = 0;
+    u_good = u_bad = u_mhz = u_core = u_found = u_own = 0;
     stop_tc = why = step_i = now_mhz = now_mw = 0;
     step_n = 1 + (c_cpu ? 4 * N_CPU : 0) + (c_gpu ? 2 * N_GPU : 0) + (c_unc ? 4 * N_UNC : 0) + (c_mem ? c_mem->nlist : 0);
     if (m != M_CLOCKS) {
@@ -1039,6 +1102,7 @@ static int start(int m)
     InterlockedExchange(&state, TC_RUN);
     open_tdp();
     own_off();
+    hot_c = hot_at();
     ShowWindow(win, SW_SHOW);
     SetForegroundWindow(win);
     SetFocus(win);
@@ -1080,7 +1144,7 @@ static int get_hint(ph_ctl *c, int32_t *o) { (void)c; *o = TONE_DIM; return 0; }
 static void fmt_hint(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 {
     (void)c; (void)v;
-    lstrcpynW(b, L"Finds the clocks that AutoTDP should stay between.", n);
+    lstrcpynW(b, old_test ? L"Test again: the old results were wrong and are gone." : L"Finds the clocks that AutoTDP should stay between.", n);
 }
 
 /* what is in force, also where the user has changed it since */

@@ -841,7 +841,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_POWERBROADCAST:
         if (cleaned) return TRUE;       /* logging off: everything is back already */
         if (w == PBT_APMSUSPEND || w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) wake_event((int)w);
-        if (w == PBT_APMSUSPEND) { uv_check(); testclk_abort(1); }
+        /* marked as asleep now: a message about the screens may come before the one about waking up */
+        if (w == PBT_APMSUSPEND) { uv_check(); testclk_abort(1); uv_slept(); }
         if (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) {
             static uint64_t last;
             if (ph_ms() - last > 3000) {
@@ -1009,6 +1010,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     if (tdp_needs_driver()) ph_register_ctl(&need_driver);
     if (!ph_exe_safe() && ph_exe_fixable()) ph_register_ctl(&secure_row);
     cfg_load();
+    int uv_new = uv_cfg_loaded(), test_new = testclk_cfg_loaded();
     autotdp_cfg_loaded();
     wp_cfg_loaded();
     pins_load();
@@ -1050,6 +1052,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmd, int show)
     if (auto_on) { aon->active = 1; aon->failed = autotdp_start() != 0; }
     if (restart) ui_show_page(PG_PLUGINS);
     else if (cmd && !wcsstr(cmd, L"/tray") && !cfg_get_int("global", "app.silent", 0)) ui_show(1);
+    /* what 1.7.0 had set and this version does not go on with: said once, so it comes last */
+    if (uv_new) ui_toast(test_new ? L"One undervolt for all now. Test clocks again" :
+                                    L"One undervolt for all games: the smallest");
+    else if (test_new) ui_toast(L"Test clocks was wrong before. Run it again");
     app_tray_update();
     autostart_check();
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
