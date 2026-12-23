@@ -258,6 +258,39 @@ static void test_notes(void)
     CHECK(!cfg_any("intel.modes"));
 }
 
+/* undervolts, that 1.7.0 kept per game and for battery: the smallest of all is the one for all */
+static void test_one_set(void)
+{
+    static ph_ctl u = { .key = "cpu.uv", .type = CT_SLIDER, .min = -200, .max = 0, .step = 5, .flags = CF_OPTIONAL };
+    static const struct { const wchar_t *all, *dc, *game, *game_dc, *other; int now, changed; } t[] = {
+        { L"-150", NULL,   L"-50", NULL,   NULL,    -50,  1 },
+        { L"-150", L"-30", L"-50", NULL,   NULL,    -30,  1 },
+        { L"-50",  NULL,   L"-90", L"-20", L"-150", -20,  1 },
+        { L"-50",  NULL,   L"d",   NULL,   L"-50",  0,    1 },     /* a game that ran without one */
+        { NULL,    NULL,   L"-50", NULL,   NULL,    0,    1 },     /* one game alone had it */
+        { L"-50",  L"d",   L"-50", L"d",   NULL,    -50,  0 },     /* d on battery: as plugged in */
+        { L"-50",  NULL,   NULL,   NULL,   NULL,    -50,  0 },
+        { L"d",    NULL,   L"d",   NULL,   L"d",    0,    0 },
+    };
+    printf("one value where there was one per game\n");
+    for (int i = 0; i < PH_ARRAY(t); i++) for (int s = -1; s <= 1; s += 2) {
+        const wchar_t *const sec[] = { L"global", L"dc", L"game:g.exe", L"dc:game:g.exe", L"game:G\x00E4me.exe" };
+        const wchar_t *const v[] = { t[i].all, t[i].dc, t[i].game, t[i].game_dc, t[i].other };
+        ini_reset(); fresh();
+        for (int k = 0; k < 5; k++) {
+            ini_put(sec[k], L"cpu.tdp", L"9000");
+            if (v[k]) ini_put(sec[k], L"cpu.uv", s > 0 && v[k][0] == '-' ? v[k] + 1 : v[k]);        /* and the other way round, as on a card */
+        }
+        u.min = s < 0 ? -200 : 0; u.max = s < 0 ? 0 : 200;
+        u.active = t[i].all && t[i].all[0] == '-'; u.val = u.active ? -s * (int)wcstol(t[i].all, NULL, 10) : 0;
+        for (int go = 0; go < 2; go++) {
+            CHECK(cfg_one_set(&u, s) == (go ? 0 : t[i].changed));
+            CHECK(u.active == (t[i].now != 0) && u.val == -s * t[i].now && cfg_get_int("global", "cpu.uv", 0) == -s * t[i].now);
+            for (int k = 1; k < 5; k++) CHECK(!wcscmp(ini_get(sec[k], L"cpu.uv"), L"<none>") && !wcscmp(ini_get(sec[k], L"cpu.tdp"), L"9000"));
+        }
+    }
+}
+
 int main(void)
 {
     ph_register_ctls(t_ctls, PH_ARRAY(t_ctls));
@@ -269,6 +302,7 @@ int main(void)
     test_ask();
     test_profile_list();
     test_notes();
+    test_one_set();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

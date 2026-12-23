@@ -39,6 +39,10 @@ int cfg_dc_get(const ph_ctl *c, int set, int32_t *v)
     return c->active;
 }
 void ui_toast(const wchar_t *m) { lstrcpynW(toast, m, 128); }
+int ui_mode_trial(void) { return 0; }
+void ui_mode_revert(void) { }
+int cfg_one_set(ph_ctl *c, int side) { (void)c; (void)side; return 0; }
+void cfg_del_like(const char *sec, const char *head) { (void)sec; (void)head; }
 void ph_log(const char *fmt, ...) {}
 void *ph_alloc(size_t n) { return calloc(1, n); }
 void ph_free(void *p) { free(p); }
@@ -606,6 +610,8 @@ static void test_amd_new(void)
     uv_register_ctls();
     ph_ctl *w = ph_ctl_find("uv.allow");
     CHECK(w && !(w->flags & CF_HIDDEN) && journal() == 0);
+    ph_ctl *co = ph_ctl_find("cpu.co");             /* as it is read from the settings */
+    co->val = -30; co->active = 1;
     set("cpu.co", -30);
     CHECK(smu_v[S_CO_ALL] == 0 && !uv_any() && journal() == 0);
     /* and still does after one more restart, without a crash in between */

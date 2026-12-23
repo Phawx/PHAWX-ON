@@ -238,9 +238,10 @@ struct ph_uv {
     /* undervolt.c */
     int     now;                    /* in force */
     int     bad, why, down, slept;  /* the value the graphics driver or a test failed with; Windows went down with; sleep may have dropped it */
+    uint8_t ok, merged;             /* set anew since Windows went down; one value took the place of several */
     ph_ctl  row;
 };
-enum { UB_DRIVER = 1, UB_TEST };
+enum { UB_DRIVER = 1, UB_TEST, UB_DOWN };   /* the last: Windows went down in the test */
 void uv_register(ph_uv *u);
 void uv_start(void);                /* before the backends: did Windows go down with one in force? */
 int  uv_count(void);
@@ -258,6 +259,8 @@ void uv_forget(void);               /* after "Revert everything": every question
 void uv_check(void);                /* has a graphics driver lost one? */
 void uv_slept(void);                /* sleep: a value that is gone now is no sign of a crash */
 void uv_fail(ph_uv *u, int why);    /* off until the user allows it */
+int  uv_proved(ph_uv *u, int good, int bad);    /* a search found where it ends: 1 = the user's own is deeper and is off now */
+int  uv_cfg_loaded(void);           /* the settings are read: undervolts 1.7.0 kept per game become one; how many changed */
 void uv_hold(int on);               /* all of them off for a test, and back */
 int  uv_pick(const ph_uv *u, int good);     /* clear of the deepest value that held */
 void uv_text(const ph_uv *u, int v, wchar_t *b, int n);
@@ -446,6 +449,7 @@ void autotdp_crash_release(DWORD crashed_tid);   /* crash path: uncap clocks wit
 int  autotdp_running(void);
 void autotdp_save(void);                         /* where games settled, into the settings; with cfg_save_all */
 void autotdp_forget(void);                       /* "Revert everything" */
+void autotdp_limits_of_gpu(void);               /* the GPU floor and ceiling rows are those of the GPU in use now, also in Test clocks */
 void autotdp_resume(void);                       /* after sleep: write everything it holds again */
 void autotdp_state(ph_auto_state *s);
 void autotdp_register_ctls(void);
@@ -457,6 +461,7 @@ int  autotdp_live(const ph_ctl *c, int32_t *out); /* the value it holds it at: 1
 /* ---------- Test clocks (testclk.c, loads.c) ---------- */
 int  testclk_running(void);                      /* it has the clocks: nothing else may move them */
 int  testclk_ceil_ok(int gpu, int mhz);         /* 0: it found this ceiling under a lower TDP, or on another GPU */
+int  testclk_cfg_loaded(void);                  /* 1: dropped what the test of 1.7.0 had found */
 int  testclk_open(void);                         /* its window is there */
 void testclk_nav(int action);                    /* IN_* from a gamepad */
 void testclk_abort(int sleep);                   /* stop now; the clocks are back when it returns. Main thread. */
@@ -519,6 +524,7 @@ int  cfg_any(const char *sec);              /* the section has a line */
 void cfg_del_like(const char *sec, const char *head);   /* the keys that begin with this */
 void cfg_del_profile(const wchar_t *exe);  /* with its battery values */
 int  cfg_any_profile(void);                 /* any [game:*] section saved */
+int cfg_one_set(ph_ctl *c, int side);      /* a row that is no longer per game or for battery: the smallest of its values; 1 = that changes something */
 wchar_t *cfg_profiles(int *n);              /* "a.exe\0b.exe\0\0" and how many; ph_free */
 const wchar_t *cfg_dir(void);
 void cfg_mark_dirty(void);
