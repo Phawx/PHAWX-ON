@@ -93,9 +93,10 @@ static int ui_scale = 100;              /* Settings -> UI scale, % */
 /* a screen mode on trial: what it goes back to unless it is kept in time */
 #define TRIAL_MS 15000
 #define TRIAL_UV_MS 10000
-static struct { ph_ctl *c; int set, had; int32_t v; uint8_t dirty; uint64_t end; } trial;
+static struct { ph_ctl *c; int set, had, led; int32_t v; uint8_t dirty; uint64_t end; } trial;    /* led: by the FPS target */
 
-/* Modes that were seen on a monitor, kept in [modes]: only a new one can leave it black. */
+/* Sizes and rates (by_text 1) that were seen on a monitor, kept in [modes]: only a new one can leave
+   it black. How the picture is fitted to the screen is no part of them, so that always asks. */
 static int mode_key(char *b, int n)
 {
     DEVMODEW dm = { .dmSize = sizeof dm };
@@ -500,22 +501,33 @@ static void trial_end(int keep)
 {
     ph_ctl *c = trial.c;
     if (!c) return;
+    int led = trial.led;
     trial.c = NULL;
+    trial.led = 0;
     KillTimer(hw, TM_TRIAL);
     conf = NULL;
-    if (keep) { ui_mode_note(); cfg_mark_dirty(); }
+    if (keep) ui_mode_note();
     else {
         if (trial.had) cfg_dc_edit(c, trial.set, trial.v);
         else cfg_dc_clear(c, trial.set);
         c->dirty = trial.dirty;
     }
+    if (keep || led) cfg_mark_dirty();      /* a "no" turns the row that follows off */
     display_follow_again();     /* it had to wait for the answer */
     if (vis) rebuild();
     inval();
 }
 
 int ui_mode_trial(void) { return trial.c != NULL; }
-void ui_mode_revert(void) { trial_end(0); }
+void ui_mode_revert(void)
+{
+    if (!trial.led) { trial_end(0); return; }
+    trial.c = conf = NULL;
+    trial.led = 0;
+    KillTimer(hw, TM_TRIAL);
+    display_follow_back();
+    inval();
+}
 void ui_drop(void)
 {
     if (trial.c) return;
@@ -542,6 +554,7 @@ int ui_mode_ask(ph_ctl *c)
     if (!hw || trial.c || conf) return -1;
     ui_show(1);
     trial_start(c, 1, cfg_dc_in(), 1, 0, c->dirty, TRIAL_MS);
+    trial.led = 1;
     return 1;
 }
 
@@ -570,7 +583,7 @@ static void apply_val(ph_ctl *c, int32_t v, int confirmed)
             ph_swprintf(m, PH_ARRAY(m), L"Could not apply %s", c->label ? c->label : L"setting");
             ui_toast(m);
         }
-    } else if (mode && in_force(c) && (uv || !mode_known())) {
+    } else if (mode && in_force(c) && (uv || c->by_text != 1 || !mode_known())) {
         ui_show(1);
         trial_start(c, v, set, had, was, dirty, uv ? TRIAL_UV_MS : TRIAL_MS);
     } else if (!(c->flags & CF_NOSAVE) || c->type != CT_ACTION) {

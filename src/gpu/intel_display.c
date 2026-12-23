@@ -72,13 +72,19 @@ typedef struct {
     retro_t retro[MAX_DEV];
 } saved;
 static saved sv;
+/* 1.7.0: a screen by its place among the driver's outputs, a GPU by its place among those with retro scaling */
+typedef struct { uint8_t fit_set, retro_set, fit_ok[24], retro_ok[MAX_DEV]; scaling_t fit[24]; retro_t retro[MAX_DEV]; } saved17;
+_Static_assert(sizeof(saved17) == 724 && sizeof(saved17) != sizeof(saved), "1.7.0's journal");
+#define BY_PLACE (1ull << 63)                       /* a uid that is still such a place, until a screen is seen there */
 static struct { val to, got; } last[KINDS][PER];    /* what was written, and what the driver made of it */
 
 /* what the rows can choose, and the driver's word for each */
-static const wchar_t *const fit_ch[] = { L"Keep the shape", L"Fill the screen", L"Centered", L"The screen decides", NULL };
-static const uint8_t fit_flag[] = { 8, 4, 2, 1 };
-static const wchar_t *const retro_ch[] = { L"Off", L"Integer", L"Nearest pixel", NULL };
-static const uint8_t retro_flag[] = { 0, 1, 2 };
+typedef struct { const wchar_t *name; uint8_t flag; } way;
+static const way fits[] = { { L"Keep the shape", 8 }, { L"Fill the screen", 4 }, { L"Centered", 2 }, { L"By the screen", 1 } },
+                 retros[] = { { L"Off", 0 }, { L"Integer", 1 }, { L"Nearest pixel", 2 } };
+/* the ones of them that this driver has (relist) */
+static const wchar_t *fit_ch[PH_ARRAY(fits) + 1], *retro_ch[PH_ARRAY(retros) + 1];
+static uint8_t fit_flag[PH_ARRAY(fits)], retro_flag[PH_ARRAY(retros)];
 static const wchar_t *const sync_ch[] = { L"The driver decides", L"Full range", L"Small limits", L"Least flicker", L"Range of my own", L"Off", NULL };
 static const uint8_t sync_prof[] = { 1, 2, 3, 4, 7, 5 };
 enum { FIT_CUSTOM = 16, SYNC_CUSTOM = 7, OWN = 4 };
@@ -99,6 +105,8 @@ static int props(int i, props_t *p)
     *p = (props_t){ .Size = sizeof *p, .Timing.Size = sizeof p->Timing };
     return !fn.props || fn.props(out[i].h, p) ? -1 : 0;
 }
+
+static int place(uint64_t uid, int add);
 
 /* the driver lists every output, also those with nothing plugged in */
 static void find_outputs(void)
@@ -121,6 +129,12 @@ static void find_outputs(void)
                 uint64_t w = p.Config & 1 ? display_uid(&dev[d].luid, p.Id.Target) : 0;
                 uid = !(p.Config & 1) ? 0 : w ? w : uid;
             } else if (!fn.caps || fn.caps(o[j], &c)) uid = 0;
+            for (int k = 0; k < PER && uid; k++)
+                if (sv.uid[k] == (BY_PLACE | (uint32_t)nout)) {
+                    int twice = place(uid, 0) >= 0;
+                    sv.uid[k] = twice ? 0 : uid;
+                    if (twice) sv.ok[FIT][k] = 0;
+                }
             out[nout++].uid = uid;
         }
     }
@@ -292,7 +306,7 @@ static int get(int kind, int32_t *v)
     for (int i = 0; i < nout && r; i++) {
         val s;
         if (!out[i].uid || rd(kind, i, &s)) continue;
-        for (int k = 0; r && k < (kind == FIT ? PH_ARRAY(fit_flag) : PH_ARRAY(sync_prof)); k++)
+        for (int k = 0; r && (kind == FIT ? fit_ch[k] : sync_ch[k]); k++)
             if (kind == FIT ? s.fit.ScalingType & fit_flag[k] : s.sync.Profile == sync_prof[k]) { *v = k; r = 0; }
     }
     igcl_unlock();
@@ -307,8 +321,9 @@ static int retro_get(ph_ctl *c, int32_t *v)
     for (int i = 0; i < ndev && r; i++) {
         retro_t t;
         if (!rcan[i] || retro_read(i, &t)) continue;
-        *v = !t.Enable ? 0 : t.type & 1 ? 1 : 2;
+        *v = 0;
         r = 0;
+        for (int k = 1; t.Enable && retro_ch[k]; k++) if (t.type & retro_flag[k]) *v = k;
     }
     igcl_unlock();
     return r;
@@ -336,9 +351,9 @@ static int lim_sub(const ph_ctl *c, wchar_t *b, int n) { (void)c; lstrcpynW(b, L
 static ph_ctl ctls[K_N] = {
     [K_HDR] = { .label = L"Intel picture", .type = CT_HEADER, .page = PG_DISPLAY, .order = 40, .flags = CF_HIDDEN },
     [K_FIT] = { .key = "intelgpu.scaling", .label = L"Lower resolutions", .type = CT_CHOICE, .page = PG_DISPLAY, .order = 41, .arg = FIT,
-                .flags = CF_OPTIONAL | CF_PROFILE | CF_FLICKER | CF_HIDDEN, .choices = fit_ch, .get = s_get, .set = s_set, .release = s_release },
+                .flags = CF_OPTIONAL | CF_PROFILE | CF_FLICKER | CF_HIDDEN, .choices = fit_ch, .get = s_get, .set = s_set, .release = s_release, .by_text = 2 },
     [K_RETRO] = { .key = "intelgpu.retro", .label = L"Retro scaling", .type = CT_CHOICE, .page = PG_DISPLAY, .order = 42,
-                  .flags = CF_OPTIONAL | CF_PROFILE | CF_FLICKER | CF_HIDDEN, .choices = retro_ch, .get = retro_get, .set = retro_set, .release = retro_release },
+                  .flags = CF_OPTIONAL | CF_PROFILE | CF_FLICKER | CF_HIDDEN, .choices = retro_ch, .get = retro_get, .set = retro_set, .release = retro_release, .by_text = 2 },
     [K_SYNC] = { .key = "intelgpu.vrr", .label = L"Variable refresh rate", .type = CT_CHOICE, .page = PG_DISPLAY, .order = 43, .arg = SYNC,
                  .flags = CF_OPTIONAL | CF_PROFILE | CF_FLICKER | CF_HIDDEN, .choices = sync_ch, .get = s_get, .set = s_set, .release = s_release },
     [K_LO] = { .key = "intelgpu.vrrmin", .label = L"Lowest variable rate", .type = CT_SLIDER, .page = PG_DISPLAY, .order = 44, .unit = L"Hz", .step = 1,
@@ -357,26 +372,47 @@ static void show(int k)
     if (c->get && !c->get(c, &v)) { c->def = v; if (!c->active) c->val = v; }
 }
 
-/* the rows for what the screens have now; a row stays when its screen goes */
-static void find(void)
+/* A row lists what the driver has for one of the screens. More may come with another screen, and
+   then the values keep their meaning. A choice for that screen that was saved waits until then. */
+static int relist(int k, const way *all, int n, const wchar_t **ch, uint8_t *flag, uint32_t has)
 {
-    int fit = 0, lo = 0, hi = 0;
+    ph_ctl *c = &ctls[k];
+    int32_t *v[] = { &c->val, &c->ac_val, &c->dc_val, &c->def };
+    uint8_t was[PH_ARRAY(fits)];
+    int old = 0, m = 0;
+    while (ch[old]) { was[old] = flag[old]; old++; }
+    for (int i = 0; i < n; i++) if (!all[i].flag || has & all[i].flag) { ch[m] = all[i].name; flag[m++] = all[i].flag; }
+    ch[m] = NULL;
+    c->max = m - 1;
+    if (!old || m == old) return 0;
+    for (int i = 0; i < PH_ARRAY(v); i++)
+        for (int j = 0; *v[i] >= 0 && *v[i] < old && j < m; j++) if (flag[j] == was[*v[i]]) { *v[i] = j; break; }
+    return 1;
+}
+
+/* the rows for what the screens have now; a row stays when its screen goes */
+static int find(void)
+{
+    static uint32_t fit;
+    uint32_t retro = 0;
+    int lo = 0, hi = 0, more = 0;
     igcl_lock();
     find_outputs();
     for (int i = 0; i < nout; i++) {
         caps_t c = { .Size = sizeof c };
         sync_caps_t s;
         if (!out[i].uid) continue;
-        if (fn.caps && fn.get && fn.set && !fn.caps(out[i].h, &c) && (c.types & 15)) fit = 1;
+        if (fn.caps && fn.get && fn.set && !fn.caps(out[i].h, &c)) fit |= c.types & 15;
         if (sync_caps(i, &s)) continue;
         int a = (int)s.MinHz + (s.MinHz > (float)(int)s.MinHz), b = (int)s.MaxHz;
         if (!lo || a < lo) lo = a;
         if (b > hi) hi = b;
     }
     igcl_unlock();
-    if (fit) show(K_FIT);
-    for (int i = 0; i < ndev; i++) if (rcan[i]) show(K_RETRO);
-    if (hi <= lo) return;
+    for (int i = 0; i < ndev; i++) retro |= rcan[i];
+    if (fit) { more = relist(K_FIT, fits, PH_ARRAY(fits), fit_ch, fit_flag, fit); show(K_FIT); }
+    if (retro) { relist(K_RETRO, retros, PH_ARRAY(retros), retro_ch, retro_flag, retro); show(K_RETRO); }
+    if (hi <= lo) return more;
     for (int k = K_LO; k <= K_HI; k++) {
         ph_ctl *c = &ctls[k];
         c->min = lo;
@@ -386,6 +422,7 @@ static void find(void)
         show(k);
     }
     show(K_SYNC);
+    return more;
 }
 
 /* ---------- resolutions that the screen does not list ----------
@@ -473,6 +510,23 @@ int intel_modes(int op, const ph_screen *s, int w, int h, int hz)
 
 #define SYM(f, s) (fn.f = (__typeof__(fn.f))(void *)GetProcAddress(lib, s))
 
+static void from17(const saved17 *o)
+{
+    ZeroMemory(&sv, sizeof sv);
+    for (int i = 0, k = 0; i < PH_ARRAY(o->fit_ok) && k < PER; i++) {
+        if (!o->fit_set || !o->fit_ok[i]) continue;
+        sv.uid[k] = BY_PLACE | (uint32_t)i;
+        sv.ok[FIT][k] = 1;
+        sv.was[FIT][k++].fit = o->fit[i];
+    }
+    for (int i = 0, k = 0; i < ndev; i++) {
+        if (!rcan[i]) continue;
+        if (o->retro_set && o->retro_ok[k]) { sv.retro_ok[k] = 1; sv.retro_id[k] = dev[i].id; sv.retro[k] = o->retro[k]; }
+        k++;
+    }
+    journal();
+}
+
 /* once it knows the GPUs */
 void intel_display_init(HMODULE lib, const ph_igcl *gpus, int n)
 {
@@ -492,17 +546,24 @@ void intel_display_init(HMODULE lib, const ph_igcl *gpus, int n)
         dev[ndev] = gpus[ndev];
         rcan[ndev] = fn.rcaps && fn.retro && !fn.rcaps(gpus[ndev].dev, &c) ? c.types & 3 : 0;
     }
-    if (jr_get(JR_ANY, L"IntelDisplay", &sv, sizeof sv) != sizeof sv) ZeroMemory(&sv, sizeof sv);
+    union { saved now; saved17 old; } j;
+    int len = jr_get(JR_ANY, L"IntelDisplay", &j, sizeof j);
+    if (len == sizeof j.old) from17(&j.old);
+    else if (len == sizeof j.now) sv = j.now;
+    else ZeroMemory(&sv, sizeof sv);
     intel_display_shutdown();                       /* left by a run that was ended */
     find();
     ph_register_ctls(ctls, K_N);
 }
 
 /* another screen: it gets what the rows say, and one that is back gets back what it had */
-void intel_display_screens(void)
+void intel_display_screens(const wchar_t *exe)
 {
     if (!ndev) return;
-    find();
+    if (find()) {
+        cfg_front_sync(0);
+        if (ctls[K_FIT].held && !ctls[K_FIT].active) cfg_load_row(&ctls[K_FIT], exe);
+    }
     for (int k = K_FIT; k <= K_SYNC; k++) {
         ph_ctl *c = &ctls[k];
         if (k == K_RETRO) continue;

@@ -283,7 +283,7 @@ static int do_run2(void) { return do_run(1); }
 static int prog_pick(ph_ctl *c, int32_t v)
 {
     (void)v;
-    ph_pick_file(PICK_PROGRAM + c->arg, L"The program or script that the hotkey starts", L"*.exe;*.bat;*.cmd;*.ps1;*.ahk;*.lnk");
+    ph_pick_file(PICK_PROGRAM + c->arg, L"The program, batch file or shortcut that the hotkey starts", L"*.exe;*.bat;*.cmd;*.ahk;*.lnk");
     return 0;
 }
 
@@ -291,6 +291,8 @@ void hotkeys_picked(int i, const wchar_t *path)
 {
     char a[MAX_PATH * 3];
     if (i < 0 || i >= NPROG) return;
+    int n = path ? lstrlenW(path) : 0;
+    if (n > 4 && !lstrcmpiW(path + n - 4, L".ps1")) { ui_toast(L"PowerShell needs a .bat or a shortcut"); return; }
     if (path && !WideCharToMultiByte(CP_UTF8, 0, path, -1, a, sizeof a, NULL, NULL)) return;
     cfg_set_str("global", prog_key[i], path ? a : NULL);
     prog[i].active = path != NULL;
@@ -659,6 +661,7 @@ static void follow(void)
 
 void display_follow(int fps) { fol_fps = fps; follow(); }
 void display_follow_again(void) { follow(); }
+void display_follow_back(void) { ph_ctl *r = ph_ctl_find("display.refresh"); if (r && r->lent) give_back(r); }
 
 static int fol_set(ph_ctl *c, int32_t v) { (void)c; fol_on = v; follow(); return 0; }
 

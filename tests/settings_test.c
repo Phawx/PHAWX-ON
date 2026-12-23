@@ -81,6 +81,23 @@ static void test_monitor(void)
     CHECK(hz.active && hz.val == 1);
     cfg_save();
     CHECK(!wcscmp(ini_get(L"global", L"display.refresh@PNL"), L"120 Hz") && !wcscmp(ini_get(L"global", L"display.refresh"), L"<none>"));
+    /* a list that differs with the driver: by its text too, for every monitor, and a place saved by 1.7 counts */
+    ini_reset(); fresh();
+    hz.by_text = 2;
+    ini_put(L"global", L"display.refresh", L"1");
+    cfg_load();
+    CHECK(hz.active && hz.val == 1);
+    cfg_save();
+    CHECK(!wcscmp(ini_get(L"global", L"display.refresh"), L"120 Hz") && !wcscmp(ini_get(L"global", L"display.refresh@PNL"), L"<none>"));
+    hz.choices = tv; hz.max = 1;
+    cfg_load();
+    CHECK(!hz.active && hz.held);
+    cfg_save();
+    CHECK(!wcscmp(ini_get(L"global", L"display.refresh"), L"120 Hz"));
+    ini_put(L"global", L"display.refresh", L"2");
+    cfg_load();
+    CHECK(!hz.active);
+    hz.by_text = 1; fresh();
     /* Revert everything forgets the other monitors too */
     ini_put(L"global", L"display.refresh@TV", L"60 Hz");
     ph_ctl_reset(&hz);

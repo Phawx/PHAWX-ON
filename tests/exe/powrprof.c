@@ -220,7 +220,7 @@ static BOOL WINAPI my_gsps(SYSTEM_POWER_STATUS *s)
 
 #include <string.h>
 static const int M[][3] = {{1920, 1080, 60}, {1920, 1080, 120}, {1920, 1080, 144}, {1680, 1050, 60},
-                           {1600, 900, 60},  {1366, 768, 60},   {1280, 720, 60}};
+                           {1600, 900, 60},  {1366, 768, 60},   {1280, 720, 60}, {1280, 720, 120}};
 /* "tv 1": another monitor, with its own list, is the only one */
 static const int TV[][3] = {{3840, 2160, 30}, {3840, 2160, 60}, {1920, 1080, 30}, {1920, 1080, 60}, {1280, 720, 60}, {1280, 720, 30}};
 static int tv(void)
@@ -270,7 +270,7 @@ static BOOL WINAPI my_eds(LPCWSTR d, DWORD i, DEVMODEW *m, DWORD f)
         w = 1920;
         h = 1080;
         z = 120;
-    } else if (i < (tv() ? 6 : 7)) {
+    } else if (i < (tv() ? 6 : 8)) {
         w = M2[i][0];
         h = M2[i][1];
         z = M2[i][2];
