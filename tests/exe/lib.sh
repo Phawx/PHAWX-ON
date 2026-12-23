@@ -40,7 +40,8 @@ radeon() {   # a Radeon driver's key ($R) and, with "card", a graphics card
     wine reg add "$R" /v MatchingDeviceId /d 'PCI\VEN_1002&DEV_15BF' /f >/dev/null 2>&1
     [ "$1" = card ] && cp "$WINEPREFIX/drive_c/fakes/atiadlxx.dll" "$WINEPREFIX/drive_c/windows/system32/"
 }
-gpd() { stay_up; for k in "SystemManufacturer GPD" "SystemProductName G1617-01"; do wine reg add 'HKLM\HARDWARE\DESCRIPTION\System\BIOS' /v ${k% *} /d ${k#* } /f >/dev/null 2>&1; done; }   # a GPD Win Mini
+gpd() { stay_up; for k in "SystemManufacturer GPD" "SystemProductName ${1-G1617-01}"; do wine reg add 'HKLM\HARDWARE\DESCRIPTION\System\BIOS' /v ${k% *} /d ${k#* } /f >/dev/null 2>&1; done; }   # a GPD Win Mini, or gpd G1618-05
+reboot() { kill_app; wineserver -k; sleep 1; }   # Windows restarts: volatile registry keys are gone, the hardware keeps what it has
 reg_get() { wine reg query "$1" /v "$2" 2>/dev/null | tr -d '\r' | awk 'NF>=3 && /REG_/{print $NF}'; }   # reg_get 'HKLM\...' name, empty if not there
 reg_set() { wine reg add "$1" /v "$2" /t REG_DWORD /d "$3" /f >/dev/null 2>&1; }
 journal() { { wine reg query 'HKLM\Software\PhawxON'; wine reg query 'HKLM\Software\PhawxON.Boot'; } 2>/dev/null | grep -c HKEY; }   # journal keys left

@@ -5,7 +5,8 @@
    In Curve mode fans_tick sets the duty from the CPU temperature: up at once, down in
    steps with a small dead band so the fan does not hunt. No temperature for a few seconds:
    the fan goes back to the firmware, and the curve takes over again when readings return.
-   In Manual mode it only watches for a hot CPU. The timer runs only while a fan needs it. */
+   In Manual mode it only watches for a hot CPU, and gives the fan back too when it cannot see one.
+   The timer runs only while a fan needs it. */
 
 #define MAX_FANS   16
 #define LOST_TICKS 5         /* seconds without a temperature before the firmware takes over */
@@ -14,6 +15,7 @@
 #define REMIND_MS  5000      /* some ECs go back to automatic unless the duty is written again */
 #define HOT_C      95        /* at or above this the fan runs at 100 %, whatever the curve or the user says */
 #define COOL_C     88        /* Manual: below this it goes back to the user's speed */
+#define AWAKE_MS   60000     /* still running this long after the word that the PC sleeps: it did not */
 
 enum { F_OFF, F_FIXED, F_CURVE, F_BACK };   /* ph_fan.on; F_BACK: still to be handed to the firmware */
 
@@ -22,6 +24,7 @@ static const uint8_t def_pts[FAN_PTS] = { 20, 25, 35, 50, 65, 85, 100 };
 static ph_fan *fans[MAX_FANS];
 static int nfans;
 static volatile LONG stopped;
+static uint64_t asleep;      /* since when the fans are the firmware's for the PC's sleep, 0 = they are not */
 static int (*temp_fn)(int *);
 
 int fan_point_temp(int i) { return 30 + 10 * i; }
@@ -102,10 +105,24 @@ static void write_duty(ph_fan *f, int d)
     f->last_set = ph_ms();
 }
 
+/* Nobody sees how hot it gets: the firmware does. 1 = it has the fan */
+static int lost_temp(ph_fan *f, int lost)
+{
+    if (!lost) {
+        if (f->firmware) f->cur = -1;
+        f->fails = f->firmware = 0;
+    } else if (++f->fails >= LOST_TICKS && !f->firmware && f->autom(f) == 0) {
+        f->firmware = 1;
+        f->cur = -1;
+        ph_log("fans: no CPU temperature, %ls is back on the firmware", f->name ? f->name : L"fan");
+    }
+    return f->firmware;
+}
+
 static void tick_one(ph_fan *f)
 {
     int t = 0, want, d;
-    if (stopped || !f->on) return;
+    if (stopped || !f->on || asleep) return;
     if (f->on == F_BACK) {
         if (f->autom(f) == 0) f->on = F_OFF;
         return;
@@ -114,23 +131,15 @@ static void tick_one(ph_fan *f)
     if (f->busy && f->busy(f)) { f->cur = -1; return; }
     int lost = ph_cpu_temp(&t);
     if (f->on == F_FIXED) {
+        if (f->fixed < 100 && lost_temp(f, lost)) return;
         if (!lost) f->hot = t >= HOT_C || (f->hot && t >= COOL_C);
         want = f->hot ? 100 : f->fixed;
         if (want != f->cur) write_duty(f, want);
         return;
     }
-    if (lost) {
-        f->temp = -1;
-        if (++f->fails >= LOST_TICKS && !f->firmware && f->autom(f) == 0) {
-            f->firmware = 1;
-            f->cur = -1;
-            ph_log("fans: no CPU temperature, %ls is back on the firmware", f->name ? f->name : L"fan");
-        }
-        return;
-    }
-    f->fails = 0;
-    f->firmware = 0;
-    f->temp = t;
+    lost_temp(f, lost);
+    f->temp = lost ? -1 : t;
+    if (lost) return;
     want = fan_curve_eval(f, t);
     if (f->cur < 0 || want > f->cur) d = want;
     else if (f->cur - want >= DOWN_BAND) d = f->cur - want > DOWN_STEP ? f->cur - DOWN_STEP : want;
@@ -182,6 +191,7 @@ void fan_curve_add(ph_fan *f, const char *cfg_key, int16_t order, uint16_t flags
 /* Nothing changes when the first write fails, so the row and the fan still agree. */
 int fan_use(ph_fan *f, int mode, int pct)
 {
+    asleep = 0;
     if (mode == FM_AUTO && f->autom(f)) return -1;
     if (mode == FM_MANUAL || mode == FM_FULL) {
         if (mode == FM_FULL) pct = 100;
@@ -192,7 +202,7 @@ int fan_use(ph_fan *f, int mode, int pct)
         }
         if (f->duty(f, pct)) return -1;
         f->fixed = f->cur = pct;
-        f->hot = 0;
+        f->hot = f->fails = f->firmware = 0;
     }
     int on = mode == FM_CURVE ? F_CURVE : mode == FM_AUTO ? F_OFF : F_FIXED;
     if (on == F_CURVE) f->row.flags &= (uint16_t)~CF_HIDDEN;
@@ -220,7 +230,24 @@ void fan_release(ph_fan *f)
 
 void fans_tick(void)
 {
+    if (asleep && ph_ms() - asleep >= AWAKE_MS) asleep = 0;
     for (int i = 0; i < nfans; i++) tick_one(fans[i]);
+    timer_sync();
+}
+
+/* The controller keeps the last speed while nothing here runs: a hot PC would sleep with a slow
+   fan. The rows set it again after waking, or the next tick does where the PC did not sleep. */
+void fans_sleep(void)
+{
+    if (asleep) return;
+    for (int i = 0; i < nfans; i++) {
+        ph_fan *f = fans[i];
+        if (!f->on || f->on == F_BACK) continue;
+        for (int k = 0; k < 3 && f->autom(f); k++) {}
+        f->cur = -1;
+        f->hot = 0;
+        asleep = ph_ms();
+    }
     timer_sync();
 }
 
