@@ -9,7 +9,7 @@ start; app browser; app game1; front browser; front game1; hk 3 4; is "in the ga
 set_hw tv 1; for k in w h hz; do sed -i "/^disp_$k /d" "$HW/state.txt"; done; ctl display; sleep 0.7; row 6; ctl toggle; sleep 0.6
 is "nothing saved for the TV" "$(cfg global display.res@TVX0002)" ""; is "its profile" "$(cfg game:game1.exe cpu.tdp)" 13000; is "global" "$(cfg global cpu.tdp)" 17000
 echo "Revert everything, then another value and its profile"
-app game2; front game2; is "global again" "$(pl1)" 17; row 8; ctl nav 3; ctl nav 4; sleep 0.8; is "reverted" "$(pl1)" 15; ctl toggle; sleep 0.6; hk 3 5; row 6; shot saved
+app game2; front game2; is "global again" "$(pl1)" 17; row 9; ctl nav 3; ctl nav 4; sleep 0.8; is "reverted" "$(pl1)" 15; ctl toggle; sleep 0.6; hk 3 5; row 6; shot saved
 is "its profile" "$(cfg game:game2.exe cpu.tdp)" 10000; is "global stays at Default" "$(cfg global cpu.tdp)$(cfg global power.boost)" dd; quit
 echo "a profile's mode for a TV that is plugged in while its game runs stays the profile's"
 factory; ini "[global]" "app.migrated=1" "app.profiles=1" "app.advanced=1" "cpu.tdp=20000" "[game:game2.exe]" "cpu.tdp=9000" "display.res@TVX0002=1280x720"

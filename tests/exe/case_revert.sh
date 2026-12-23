@@ -6,7 +6,7 @@ settings() { ctl toggle; sleep 1; ctl nav 6; for i in $(seq $1); do ctl nav 1; d
 echo "Revert everything does not bring the global settings back"
 ini "[global]" "app.migrated=1" "app.profiles=1" "cpu.tdp=21000" "[dc]" "cpu.tdp=12000" "[game:game1.exe]" "cpu.tdp=18000"
 start; app game1; front game1; is "in the game" "$(pl1)" 18
-settings 8; shot revert; ctl nav 3; ctl nav 4; sleep 1; shot reverted
+settings 9; shot revert; ctl nav 3; ctl nav 4; sleep 1; shot reverted
 is "global value" "$(cfg global cpu.tdp)" d; is "battery value" "$(cfg dc cpu.tdp)" ""; is "the profile stays" "$(cfg game:game1.exe cpu.tdp)" 18000
 quit
 factory

@@ -9,7 +9,7 @@ is "saved" "$(cfg game:game1.exe cpu.tdp)" 18000; is "global without the game's 
 is "profiles are on" "$(sleep 2.2; cfg global app.profiles)" 1
 ctl toggle; sleep 0.7; front game1; is "in the game" "$(pl1)" 18; front browser
 echo "the list, and delete"
-settings 9; sleep 0.3; shot list; ctl nav 1; ctl nav 4; sleep 0.4; shot ask; ctl nav 3; ctl nav 4; sleep 0.6; shot gone
+settings 10; sleep 0.3; shot list; ctl nav 1; ctl nav 4; sleep 0.4; shot ask; ctl nav 3; ctl nav 4; sleep 0.6; shot gone
 is "deleted" "$(initext | grep -c game1)" 0; ctl toggle; sleep 0.7; front game1; is "the game has the global value" "$(pl1)" 20; quit; factory
 echo "for a program never seen, from a file dialog"
 ini "[global]" "app.migrated=1" "cpu.tdp=11000"; start; settings 10; ctl nav 4; sleep 3; shot dialog; ctl pick "The game's program file" 'C:\games\game2.exe'; sleep 1.5

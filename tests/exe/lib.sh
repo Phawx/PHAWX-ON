@@ -8,7 +8,8 @@ apppid() { for p in $(pgrep PhawxON.exe); do tr '\0' '\n' </proc/$p/environ 2>/d
 kill_app() { for p in $(apppid); do kill -9 $p; done; sleep 0.5; }
 factory() { rm -f "$HW/state.txt" "$HW/log.txt" "$INI"* "$APP/phawx.log"; }
 # ini "[global]" "cpu.tdp=9000" ...
-ini() { printf '%s\r\n' "$@" >"$INI"; }
+# The windows here are small ones, so a game's profile would be kept behind them: that has a case of its own (KEEP=1)
+ini() { printf '%s\r\n' "$@" | { [ -n "$KEEP" ] && cat || sed 's/^\[global\]\r$/&\napp.keepprof=0\r/'; } >"$INI"; }
 start() { (cd "$APP" && exec setsid wine PhawxON.exe ${1-/tray} >/dev/null 2>&1) & for i in $(seq 40); do [ -n "$(apppid)" ] && break; sleep 0.25; done; sleep 2.5; }
 quit() { ctl quit; for i in $(seq 40); do [ -z "$(apppid)" ] && return 0; sleep 0.25; done; echo "  still running"; return 1; }
 app() { (setsid wine "$WINEPREFIX/drive_c/games/$1.exe" "$1" >/dev/null 2>&1 &); sleep 1.5; }       # start game1 | game2 | browser

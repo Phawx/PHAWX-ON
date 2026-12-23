@@ -508,7 +508,7 @@ static void test_file(void)
     mfile *f = fs_find(INI);
     f->held = 1; marked = 0;
     ph_ctl_apply(tdp, 14000); cfg_save_profile(L"g.exe"); cfg_save();
-    CHECK(cfg_unsaved() == 2 && marked == 1 && wcsstr(cfg_why(), L"another program") && !sec_find(L"game:g.exe", 0));
+    CHECK(cfg_unsaved() == 2 && marked == 1 && wcsstr(cfg_why(), L"in use") && !sec_find(L"game:g.exe", 0));
     CHECK(in_game(L"b.exe", 0) == 5 && in_game(L"g.exe", 0) == 14 && in_game(NULL, 0) == 14);     /* nothing is lost meanwhile */
     f->cant = 1;
     CHECK(in_game(L"g.exe", 0) == 14 && cfg_flush() == 3);

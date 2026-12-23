@@ -1,11 +1,10 @@
 # 1.5.0 critique, 23, L23, L24, L25, L27, L29 and L41: the settings file, and what is said once
 intel || return 0
 export LC_ALL=C.UTF-8
-sets() { grep -c "INI" "$HW/log.txt"; }
-writes() { sed -n 's/calls \([0-9]*\) .*/\1/p' "$HW/ini.txt" 2>/dev/null || echo 0; }
+writes() { logged "INI write"; }
 G="$WINEPREFIX/drive_c/games"; cp "$G/game1.exe" "$G/ゲーム.exe"
 echo "the settings file"
-printf '[global]\r\napp.migrated=1\r\napp.profiles=1\r\ncpu.tdp=14000\r\ninput.combo=768\r\n; by hand\r\n[game:Pok\xe9mon.exe]\r\ncpu.tdp=8000\r\n' >"$INI"
+printf '[global]\r\napp.migrated=1\r\napp.profiles=1\r\napp.keepprof=0\r\ncpu.tdp=14000\r\ninput.combo=768\r\n; by hand\r\n[game:Pok\xe9mon.exe]\r\ncpu.tdp=8000\r\n' >"$INI"
 start; is "an older file is converted" "$(head -c2 "$INI" | od -An -tx1 | tr -d ' ')" fffe; is "with its values" "$(cfg global cpu.tdp)" 14000
 ok "nothing of the conversion is left" [ ! -e "$INI.new" ]
 n=$(writes); ctl hk 3; sleep 2.6; is "one changed value, one write" "$(($(writes) - n))" 1; is "and the comment stays" "$(initext | grep -c 'by hand')" 1

@@ -27,6 +27,8 @@ int ui_set(void) { return shown >= 0 ? shown : cfg_dc_in(); }
 int ui_change(ph_ctl *c, int32_t v) { return cfg_dc_edit(c, ui_set(), v); }
 void ui_toast(const wchar_t *m) { lstrcpynW(said, m, PH_ARRAY(said)); }
 void ui_refresh(void) {}
+void ph_lock(CRITICAL_SECTION *c) { EnterCriticalSection(c); }
+int uv_is(const ph_ctl *c) { (void)c; return 0; }
 void ui_toggle(void) {}
 int ui_visible(void) { return 1; }
 int ui_mode_trial(void) { return trial; }

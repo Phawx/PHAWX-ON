@@ -8,7 +8,7 @@ echo "installed as the README says"
 ini $settings; start; is "plugin started" "$(inits)" 1; ctl toggle; sleep 0.7; ctl nav 6; shot safe; quit
 echo "the folder was moved in from Downloads: it still belongs to the user"
 factory; ini $settings; echo "PhawxON $USER_OWNS" >"$SD"
-start; shot toast; is "plugin started" "$(inits)" 0; ctl toggle; sleep 0.7; ctl nav 6; sleep 0.2; ctl nav 1; shot moved; ctl nav 4; sleep 0.5; shot refused
+start /open; shot first; quit; start; shot toast; is "plugin started" "$(inits)" 0; ctl toggle; sleep 0.7; ctl nav 6; sleep 0.2; ctl nav 1; shot moved; ctl nav 4; sleep 0.5; shot refused
 ok "no startup task" [ ! -e "$HW/task.xml" ]; ctl nav 6; sleep 0.5; shot plugins; quit
 echo "Make this folder safe"
 factory; ini $settings; echo "PhawxON $USER_OWNS" >"$SD"; mkdir -p "$AWAY/outside"; ln -s "$AWAY/outside" "$APP/link"; stay_up
