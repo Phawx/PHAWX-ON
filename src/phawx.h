@@ -431,6 +431,7 @@ typedef struct ph_auto_state {
     int   target;             /* what is held: less than `asked` where that is out of reach */
     int   asked;
     int   limit;              /* what keeps it there: 1 the CPU, 2 the GPU, 3 the game, +4 = by the ceiling the user set */
+    int   ceil_mhz, turbo;    /* that ceiling; it is the turbo limit */
     float fps;
     int   cpu_util, gpu_util;
     int   bottleneck;     /* 0 none, 1 cpu, 2 gpu */

@@ -621,19 +621,20 @@ static int kn_bad(const knob *k, int v, uint64_t now)
     return kn_dir(k) < 0 ? v <= k->bad : v >= k->bad;
 }
 
+static void kn_miss(knob *k, uint64_t now)
+{
+    k->miss++;
+    /* a slower uncore costs frames, and so clocks, for as long as it is tried: seldom again where it does not pay */
+    k->next_t = now + ((uint64_t)MISS_HOLD_MS << PH_CLAMP(k->miss - 1, 0, 3) << (k == &kn[KN_UNC] && k->miss > 1 ? 2 : 0));
+}
+
 static void kn_mark_bad(knob *k, int v, uint64_t now)
 {
     k->bad_n = k->bad_t && k->bad == v ? k->bad_n + 1 : 1;
     k->bad = v;
     k->bad_t = now;
     k->next_t = now + BAD_HOLD_MS;
-}
-
-static void kn_miss(knob *k, uint64_t now)
-{
-    k->miss++;
-    /* a slower uncore costs frames, and so clocks, for as long as it is tried: seldom again where it does not pay */
-    k->next_t = now + ((uint64_t)MISS_HOLD_MS << PH_CLAMP(k->miss - 1, 0, 3) << (k == &kn[KN_UNC] ? 2 : 0));
+    if (k == &kn[KN_UNC]) kn_miss(k, now);
 }
 
 /* where the next trial goes: a step further, bigger after trials that saved nothing
@@ -725,7 +726,7 @@ static void kn_sync(void)
         int home = row_on(user[KN_UNC][0]) ? PH_CLAMP(user[KN_UNC][0]->val, lo, u->own) : u->own;
         if (V(K_UNCCEIL) > 0) home = PH_CLAMP(V(K_UNCCEIL), lo, home);
         u->limit = PH_CLAMP(fl / 100 * 100, lo, home);
-        u->step = IMAX(200, (home - u->limit) / 5 / 100 * 100);     /* big enough to show in the power reading */
+        u->step = IMAX(200, (home - u->limit) / 3 / 100 * 100);     /* big enough to show in the power reading */
         if (home != u->home) kn_home_to(KN_UNC, home);
         u->on = g_auto.manage_unc && u->home > u->limit && !u->broken;
     }
@@ -1383,6 +1384,8 @@ static void publish(uint64_t now, int target, int asked, float fps, int cmax, fl
     st.asked = asked;
     st.limit = cap_target <= 0.0f || cap_by == BY_UNKNOWN ? 0 : cap_by |
                ((cap_by == BY_CPU && ceil_low(&dc)) || (cap_by == BY_GPU && ceil_low(&dg)) ? 4 : 0);
+    st.ceil_mhz = !(st.limit & 4) ? 0 : cap_by == BY_GPU ? dg.ceil : dc.ceil;
+    st.turbo = cap_by == BY_CPU && dc.ceil == turbo_top;
     int hint = st.limit && st.limit != BY_GAME, tell = was != st.limit;
     st.fps = fps;
     st.cpu_util = cmax;
@@ -1664,7 +1667,7 @@ static DWORD WINAPI worker(LPVOID p)
         /* nothing left that would raise the frame rate: the part that limits it is at full
            speed and the other one is not at its own limit */
         int stuck = all_top || (bn == 2 && gpu_top && cs_ < 0.88f) ||
-                    (bn == 1 && cpu_top && kn_home() && gs >= 0.0f && gs < 0.88f);
+                    (bn == 1 && cpu_top && (!dg.mw || gpu_top) && kn_home() && gs >= 0.0f && gs < 0.88f);  /* the TDP slows the CPU too */
         /* far below right after a jump is most likely a loading screen: the kept place waits for it */
         int loading = jump_t && now - jump_t < LOAD_MS && ff < eff * 0.5f;
         if (below && stuck && tr.kind == TK_NONE && !lower_dom && !loading) {
@@ -1744,16 +1747,18 @@ static DWORD WINAPI worker(LPVOID p)
             }
             lower_dom = NULL;
             if (!handled && !stuck) {
+                /* frames that wait for the screen or a limiter keep neither part busy: the busier one made this one late */
+                int by = bn || d >= big || gs < 0.0f || cs_ < 0.0f ? bn : gs >= cs_ ? 2 : 1;
                 if (back) { jump_t = now; good = 0.0f; }
                 /* the GPU's memory goes through the uncore too */
-                if (tr.kind == TK_NONE && (bn == 2 ? d >= big || gpu_top : bn == 1 && cpu_top)) kn_back1(KN_UNC, 1, now);
-                if (tr.kind == TK_NONE && !kn_home() && (bn != 2 || (gpu_top && cpu_top)))
+                if (tr.kind == TK_NONE && (by == 2 ? d >= big || gpu_top : by == 1 && cpu_top)) kn_back1(KN_UNC, 1, now);
+                if (tr.kind == TK_NONE && !kn_home() && (by != 2 || (gpu_top && cpu_top)))
                     kn_back(d >= big || (gpu_top && cpu_top), now);
                 float fac = 1.0f + d * 0.6f * (float)ra;
                 int ms = (ra + 1) / 2;
-                dom *pri = bn == 2 ? &dg : bn == 1 ? &dc : NULL;
-                dom *sec = bn == 2 ? &dc : bn == 1 ? &dg : NULL;
-                float ss = bn == 2 ? cs_ : gs;
+                dom *pri = by == 2 ? &dg : by == 1 ? &dc : NULL;
+                dom *sec = by == 2 ? &dc : by == 1 ? &dg : NULL;
+                float ss = by == 2 ? cs_ : gs;
                 int a_little = d < LITTLE;
                 if (d >= big) {
                     if (pri) {
@@ -1767,7 +1772,7 @@ static DWORD WINAPI worker(LPVOID p)
                     /* just short of it: only what is missing, or the clocks would go up in big
                        steps and come down in small ones */
                 } else if (pri) {
-                    if (!dom_raise(pri, fac, ms) || ss >= 0.7f) dom_raise(sec, 1.0f + (fac - 1.0f) / 3.0f, 1);
+                    if (!dom_raise(pri, fac, ms) || ss >= 0.7f || sec->mw) dom_raise(sec, 1.0f + (fac - 1.0f) / 3.0f, 1);
                 } else {
                     dom_raise(&dc, fac, ms);
                     dom_raise(&dg, fac, ms);
@@ -1919,6 +1924,7 @@ static int start_locked(void)
     probe_t = 0;
     lower_dom = NULL;
     rr = KN_UNC;
+    kn_tried = 0;
     last_lower = 0;
     last_change = ph_ms();
     pw_n = pw_i = 0;
@@ -2277,7 +2283,7 @@ static void fmt_status(const ph_ctl *c, int32_t v, wchar_t *b, int n)
     wchar_t t[40];
     int fps = (int)(s.fps + 0.5f), by = s.limit & 3;
     if (by && !s.clk_fail) {
-        if (s.limit & 4) ph_swprintf(b, n, L"%d FPS, the %s ceiling holds it back", fps, by == BY_CPU ? L"CPU" : L"GPU");
+        if (s.limit & 4) ph_swprintf(b, n, L"%d FPS, the %s holds it back", fps, s.turbo ? L"turbo limit" : by == BY_CPU ? L"CPU ceiling" : L"GPU ceiling");
         else if (by == BY_GAME) ph_swprintf(b, n, L"%d FPS, the game's own limit", fps);
         else ph_swprintf(b, n, L"%d FPS, %d is out of reach", fps, s.asked);
         return;
@@ -2297,9 +2303,10 @@ static void fmt_hint(const ph_ctl *c, int32_t v, wchar_t *b, int n)
     (void)c; (void)v;
     ph_auto_state s;
     autotdp_state(&s);
-    int t = s.target / 5 * 5, k = (s.limit & 3) == BY_CPU ? K_CPUCEIL : K_GPUCEIL;
+    int t = s.target / 5 * 5;
     if (n) b[0] = 0;
-    if (s.limit & 4) ph_swprintf(b, n, L"AutoTDP %s ceiling is at %d MHz (CPU page).", k == K_CPUCEIL ? L"CPU" : L"GPU", V(k));
+    if (s.limit & 4) ph_swprintf(b, n, s.turbo ? L"The turbo limit is at %d MHz (CPU page)." : (s.limit & 3) == BY_CPU ? L"AutoTDP CPU ceiling is at %d MHz (CPU page)." :
+                                 L"AutoTDP GPU ceiling is at %d MHz (CPU page).", s.ceil_mhz);
     else if (t >= 20 && t < s.asked) ph_swprintf(b, n, L"A target of %d FPS would save power.", t);
 }
 
