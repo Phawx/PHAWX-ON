@@ -946,9 +946,24 @@ static void check_cap(void)
     cppc_apply(p);
 }
 
+/* Windows has power profiles of its own, one for Game Mode, which can hold another EPP than the plan
+   (Microsoft: processor power management options). Which one counts is in the same register, bits 31:24.
+   The lowest of the cores is the one that costs power; idle ones may have the profile for that. */
+static void check_epp(void)
+{
+    static int skip;
+    int lowest = 256;
+    uint64_t v;
+    if (!autotdp_running() || !cores) { skip = 0; return; }
+    if (++skip % 12 != 2) return;               /* about once a minute, and not in the first seconds */
+    for (int i = 0; i < ncores; i++) if (cores[i].hi && !drv_rdmsr_cpu(MSR_CPPC_REQ, i, &v) && (int)(v >> 24 & 0xFF) < lowest) lowest = (int)(v >> 24 & 0xFF);
+    if (lowest < 256) wp_epp_seen((lowest * 100 + 127) / 255);
+}
+
 static void look(void)
 {
     check_cap();
+    check_epp();
     check_free();
     wlk();
     check_limits();

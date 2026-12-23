@@ -35,6 +35,9 @@ DG(G_LATPERF,        0x619b7505, 0x003b, 0x4e82, 0xb7, 0xa6, 0x4d, 0xd2, 0x9c, 0
 DG(G_LATPERF1,       0x619b7505, 0x003b, 0x4e82, 0xb7, 0xa6, 0x4d, 0xd2, 0x9c, 0x30, 0x09, 0x72);
 DG(G_LATUNPARK,      0x616cdaa5, 0x695e, 0x4545, 0x97, 0xad, 0x97, 0xdc, 0x2d, 0x1b, 0xdd, 0x88);
 DG(G_LATUNPARK1,     0x616cdaa5, 0x695e, 0x4545, 0x97, 0xad, 0x97, 0xdc, 0x2d, 0x1b, 0xdd, 0x89);
+/* the EPP during such a hint; Windows 11 24H2 on, for CPUs that choose their clocks themselves */
+DG(G_LATEPP,         0x4b70f900, 0xcdd9, 0x4e66, 0xaa, 0x26, 0xae, 0x84, 0x17, 0xf9, 0x81, 0x73);
+DG(G_LATEPP1,        0x4b70f900, 0xcdd9, 0x4e66, 0xaa, 0x26, 0xae, 0x84, 0x17, 0xf9, 0x81, 0x74);
 DG(G_INCTHR,         0x06cadf0e, 0x64ed, 0x448a, 0x89, 0x27, 0xce, 0x7b, 0xf9, 0x0e, 0xb3, 0x5d);
 DG(G_INCTHR1,        0x06cadf0e, 0x64ed, 0x448a, 0x89, 0x27, 0xce, 0x7b, 0xf9, 0x0e, 0xb3, 0x5e);
 DG(G_DECTHR,         0x12a0ab44, 0xfe28, 0x4fa9, 0xb3, 0xbd, 0x4b, 0x64, 0xf4, 0x49, 0x60, 0xa6);
@@ -263,6 +266,8 @@ static int sub_deaf(const ph_ctl *c, wchar_t *b, int n)
     return TONE_BAD;
 }
 
+static LONG hint_off;                           /* AutoTDP has a game: see wp_latency_hint */
+
 /* The plan first. A power mode that has no value of its own then reads like the plan. */
 static int write_ex(const GUID *sub, const GUID *set, DWORD ac, DWORD dc, ph_ctl *owner)
 {
@@ -279,6 +284,8 @@ static int write_ex(const GUID *sub, const GUID *set, DWORD ac, DWORD dc, ph_ctl
         else if (!bad && owner && owner->sub == sub_deaf) owner->sub = NULL;
     }
     UL();
+    /* the EPP of a hint goes with the EPP in force */
+    if (hint_off && (set == &G_PERFEPP || set == &G_PERFEPP1)) write_ex(sub, set == &G_PERFEPP ? &G_LATEPP : &G_LATEPP1, ac, dc, NULL);
     return r;
 }
 
@@ -421,6 +428,20 @@ int wp_get_epp(int cls)
     DWORD v;
     if (read_now(cls == 1 ? &G_PERFEPP1 : &G_PERFEPP, &v)) return -1;
     return (int)v;
+}
+
+/* ---------- an EPP that is not the plan's ----------
+   Game Mode has a power profile, which can hold an EPP. Microsoft documents that and how to read it, not
+   which of the two counts, so cpu/amd.c looks at what the cores have. Nothing is written there. */
+
+static volatile LONG seen_epp = -1, mode_epp[2] = { -1, -1 };       /* in a game; Game Mode's own: plugged in, on battery */
+
+static int sub_epp(const ph_ctl *c, wchar_t *b, int n)
+{
+    int s = seen_epp, m = mode_epp[!g_plat.on_ac];
+    (void)c;
+    ph_swprintf(b, n, m >= 0 && s - m <= 2 && m - s <= 2 ? L"Windows' Game Mode puts %d %% in its place" : L"In games Windows used %d %% in its place", s);
+    return TONE_BAD;
 }
 
 int wp_set_cores(int cls, int min_pct, int max_pct)
@@ -893,6 +914,26 @@ static int own_row(const GUID *g, const ph_ctl *but)
     return 0;
 }
 
+/* Twice in a row, a minute apart: Windows' short profile for an app that starts is no answer */
+void wp_epp_seen(int pct)
+{
+    static int times, asked;
+    DWORD a, b;
+    if (read_now(&G_PERFEPP, &a)) return;
+    if (g_plat.hybrid && !read_now(&G_PERFEPP1, &b) && b < a) a = b;
+    times = pct + 8 < (int)a ? times + 1 : 0;
+    if (times == 1) return;
+    if (times == 2) ph_log("winpower: the cores have EPP %d, the plan has %lu", pct, (unsigned long)a);
+    InterlockedExchange(&seen_epp, pct);
+    for (int i = 0; i < PH_ARRAY(ctls); i++) {
+        ph_ctl *c = &ctls[i];
+        if (c->ctx != &M_EPP && c->ctx != &M_EPP0 && c->ctx != &M_EPP1) continue;
+        if (times && !c->sub) c->sub = sub_epp;
+        else if (!times && c->sub == sub_epp) c->sub = NULL;
+    }
+    if (times && !asked++) ph_game_mode_epp(mode_epp);
+}
+
 static ph_ctl *calm_row(void)
 {
     ph_ctl *c = ctls;
@@ -901,9 +942,8 @@ static ph_ctl *calm_row(void)
 }
 
 /* AutoTDP wants the clocks where it put them. Windows raises every core on a hint such as an
-   input or an app that starts, which these two settings size. */
-static LONG hint_off;
-
+   input or an app that starts, which these settings size. The third one is an EPP, where 0 would
+   ask for the most speed: it gets the one in force, so that a hint changes nothing. */
 void wp_latency_hint(int off)
 {
     static const GUID *const g[] = { &G_LATPERF, &G_LATPERF1, &G_LATUNPARK, &G_LATUNPARK1 };
@@ -913,6 +953,12 @@ void wp_latency_hint(int off)
         if (own_row(g[i], NULL)) continue;
         if (off) wp_write_both(SUBP, g[i], 0);
         else restore_setting(g[i]);
+    }
+    for (int i = 0; i < 2; i++) {
+        const GUID *h = i ? &G_LATEPP1 : &G_LATEPP;
+        DWORD v;
+        if (!off) restore_setting(h);
+        else if (!read_now(i ? &G_PERFEPP1 : &G_PERFEPP, &v)) wp_write_both(SUBP, h, v);
     }
     ph_ctl *c = calm_row();
     if (!off && c->active && c->val) calm_set(c, 1);

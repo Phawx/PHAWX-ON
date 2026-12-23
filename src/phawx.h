@@ -355,6 +355,8 @@ void wp_release(ph_ctl *c);           /* release of a row that owns power settin
 extern const GUID GUID_SUB_PROCESSOR_, GUID_SUB_NONE_, GUID_SUB_IGFX_;
 int  wp_set_epp(int cls, int pct);             /* cls 0 = base (E or all), 1 = "...1" (P), -1 = both */
 int  wp_get_epp(int cls);                      /* -1 unknown */
+void wp_epp_seen(int pct);                     /* the EPP the cores really have in a game: the row says so where it is not the plan's */
+void ph_game_mode_epp(volatile LONG v[2]);     /* sys/gamemode.c: asks powercfg, and fills in plugged in and on battery when it knows */
 int  wp_set_cores(int cls, int min_pct, int max_pct); /* core parking CPMIN/CPMAXCORES(1) */
 void wp_park_rounds_up(void);                  /* AutoTDP saw Windows round CPMAXCORES up to whole cores */
 void wp_sources(ph_ctl *c);           /* a two_src row's value for the power source not in use was changed */
@@ -731,6 +733,9 @@ int   ph_file_version(const wchar_t *path, int ver[3], wchar_t *desc, int ndesc)
 int   ph_file_string(const wchar_t *path, const wchar_t *name, wchar_t *out, int n); /* a StringFileInfo value */
 int   ph_program_files(wchar_t *out, int n);            /* the real Program Files, not %ProgramFiles% */
 void  ph_fmt_version(wchar_t *out, int n, const int ver[3]);                  /* "2.0" or "2.0.1" */
+/* events of a Windows log, the newest first (sys/winlog.c): how many were given to got, which ends it by not
+   returning 0; -1 = the log could not be read. query is an XPath one, or L"*" */
+int   ph_winlog(const wchar_t *channel, const wchar_t *query, int max, int (*got)(void *ctx, const wchar_t *xml), void *ctx);
 int   ph_open_url(const wchar_t *target);               /* open in the user's (unelevated) shell */
 int   ph_firmware(int go);                              /* 0 = this PC can restart into its BIOS; go: does it */
 int   ph_run_user(const wchar_t *file);                 /* start the user's program or script, with the user's rights */

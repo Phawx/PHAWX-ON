@@ -75,6 +75,8 @@ void ld_end(void) {}
 int ld_ram_speed(void) { return 2933; }
 void cfg_mark_dirty(void) {}
 void cfg_save(void) { saves++; }
+static int gm_asked;
+void ph_game_mode_epp(volatile LONG v[2]) { gm_asked++; v[0] = 0; v[1] = 0; }
 static int auto_on;
 int autotdp_running(void) { return auto_on; }
 static int clks_changed;
@@ -1326,6 +1328,8 @@ static const GUID EPP0 = { 0x36687f9e, 0xe3a5, 0x4dbf, { 0xb1, 0xdc, 0x15, 0xeb,
                   BOOSTM = { 0xbe337238, 0x0d82, 0x4146, { 0xa9, 0x60, 0x4f, 0x37, 0x49, 0xd4, 0x70, 0xc7 } },
                   HIBER = { 0x9d7815a6, 0x7ee4, 0x497e, { 0x88, 0x88, 0x51, 0x5a, 0x05, 0xf0, 0x23, 0x64 } },
                   HINT = { 0x619b7505, 0x003b, 0x4e82, { 0xb7, 0xa6, 0x4d, 0xd2, 0x9c, 0x30, 0x09, 0x71 } },
+                  LATEPP = { 0x4b70f900, 0xcdd9, 0x4e66, { 0xaa, 0x26, 0xae, 0x84, 0x17, 0xf9, 0x81, 0x73 } },
+                  LATEPP1 = { 0x4b70f900, 0xcdd9, 0x4e66, { 0xaa, 0x26, 0xae, 0x84, 0x17, 0xf9, 0x81, 0x74 } },
                   INCTHR = { 0x06cadf0e, 0x64ed, 0x448a, { 0x89, 0x27, 0xce, 0x7b, 0xf9, 0x0e, 0xb3, 0x5d } },
                   THRMAX = { 0xbc5038f7, 0x23e0, 0x4960, { 0x96, 0xda, 0x33, 0xab, 0xaf, 0x59, 0x35, 0xec } };
 
@@ -1567,12 +1571,23 @@ static void test_moves(void)
     wp_write_owned(&GUID_SUB_PROCESSOR_, &EPP1, 33, 33, e);
     wp_commit();
     CHECK(pw(&EPP0)[0] == 33 && pws(&EFF, &EPP0)[0] == 70 && journal() == 0);
-    /* input and app starts under AutoTDP */
+    /* input and app starts under AutoTDP. The hint's EPP is the one in force, never the 0 that asks for speed */
     pw(&HINT)[0] = 99;
     wp_latency_hint(1);
-    CHECK(pw(&HINT)[0] == 0);
+    CHECK(pw(&HINT)[0] == 0 && pw(&LATEPP)[0] == 70 && pw(&LATEPP)[1] == 70);       /* the power mode's own 70 counts */
+    wp_set_epp(-1, 50); CHECK(pw(&LATEPP)[0] == 50 && pw(&LATEPP1)[1] == 50);
+    wp_set_epp(-1, 80); CHECK(pw(&LATEPP)[0] == 80 && pw(&LATEPP1)[1] == 80);
     wp_latency_hint(0);
-    CHECK(pw(&HINT)[0] == 99);
+    CHECK(pw(&HINT)[0] == 99 && pw(&LATEPP)[0] == 0 && pw(&LATEPP1)[1] == 0);
+    wp_write_owned(&GUID_SUB_PROCESSOR_, &EPP0, 33, 33, e); wp_write_owned(&GUID_SUB_PROCESSOR_, &EPP1, 33, 33, e); wp_commit();
+    CHECK(journal() == 0);
+    /* Windows' own profile has another EPP than the plan: the row says so once that is seen twice, and no longer than it is so */
+    wchar_t b[96];
+    set("power.epp", 50); e->sub = NULL; gm_asked = 0;
+    wp_epp_seen(0); CHECK(!e->sub && !gm_asked); wp_epp_seen(50); wp_epp_seen(0); CHECK(!e->sub);
+    wp_epp_seen(1); CHECK(e->sub && gm_asked == 1); e->sub(e, b, 96); CHECK(wcsstr(b, L"Game Mode puts 1 %")); wp_epp_seen(20); e->sub(e, b, 96); CHECK(wcsstr(b, L"used 20 %"));
+    wp_epp_seen(45); CHECK(!e->sub && gm_asked == 1);
+    reset("power.epp");
     set("power.lathint_perf", 50);
     wp_latency_hint(1);
     CHECK(pw(&HINT)[0] == 50);
@@ -1874,7 +1889,16 @@ static void test_cppc(void)
     CHECK(c->reset(c) == 0 && cppc[3] == REQ0 && journal() == 0);
     watch_for(60000);
     CHECK(!w_timer && cppc[0] == REQ0);
-    c->set_max(c, 1000);
+    /* the EPP the cores really have in a game: 128 of 255 is the plan's 50 %, 0 is what costs the most */
+    ph_ctl *e = ph_ctl_find("power.epp");
+    set("power.epp", 50); e->sub = NULL; c->set_max(c, 1000);
+    for (int i = 0; i < 8; i++) cppc[i] = (cppc[i] & 0xFFFFFFull) | 128u << 24;
+    auto_on = 1; watch_for(200000); CHECK(!e->sub);
+    cppc[3] &= 0xFFFFFFull; watch_for(60000); CHECK(!e->sub); watch_for(130000); CHECK(e->sub);
+    cppc[3] |= 128u << 24; watch_for(130000); CHECK(!e->sub);
+    auto_on = 0; cppc[3] &= 0xFFFFFFull; watch_for(200000); CHECK(!e->sub);         /* outside a game it does not matter */
+    reset("power.epp");
+    for (int i = 0; i < 8; i++) cppc[i] = (cppc[i] & 0xFFFFFFull) | (REQ0 & ~0xFFFFFFull);
     bk_amd.shutdown();
     CHECK(cppc[5] == REQ0);
 }
