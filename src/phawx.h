@@ -172,6 +172,7 @@ ph_clk  *ph_mem_clk(void);
 /* the integrated GPU's clock (MHz) and load (%), -1 where the driver does not say */
 void     ph_set_igpu_reader(int (*fn)(int *mhz, int *pct));
 int      ph_igpu_read(int *mhz, int *pct);
+void     ph_igpu_restart(int done);    /* cpu/amd.c: the Radeon driver is about to restart (0), or has (1): does that end the fixed iGPU clock? */
 ph_clk  *ph_cpu_clk(void);
 ph_clk  *ph_gpu_clk(void);
 ph_clk  *ph_gpu_clk_at(int i);
@@ -209,7 +210,9 @@ int  ph_take(HANDLE mutex);                    /* 0 = go on; ReleaseMutex afterw
 /* ---------- values that firmware, a vendor's tool or Windows may change (watch.c) ---------- */
 #define TM_WATCH 30                    /* timer of g_main; another thread posts it with one of these added: */
 enum { WT_TIMER, WT_START, WT_SOON, WT_PLAN };
-void ph_watch(void (*look)(void), int on);     /* look every few seconds while on; any thread */
+void ph_watch(void (*look)(void), int on);     /* look every few seconds while on, every second while it is 2; any thread */
+void ph_watch_row(void);               /* there are limits that the maker's software may change: the row that insists on them */
+int  ph_watch_insist(void);            /* it is on and a game runs */
 void ph_watch_soon(void);              /* a power setting became active: look as soon as Windows is done with it */
 void ph_watch_plan(void);              /* Windows says that another power plan or mode is active */
 void ph_watch_tick(int why);           /* main thread */
@@ -230,7 +233,7 @@ struct ph_uv {
     int   stage;                    /* the most that one change in the menu goes deeper */
     int   orig;                     /* what the firmware had set, 0 = nothing */
     int  (*put)(ph_uv *u, int v);   /* write v (orig = as it was); 0 ok, 1 locked for good, -1 failed */
-    int  (*gone)(ph_uv *u);         /* optional: 1 = the hardware no longer holds it, though nobody changed it */
+    int  (*gone)(ph_uv *u);         /* optional: 1 = the graphics driver was reset and it is gone; 2 = gone or changed, and nothing says by whom */
     int   arg, page, order, flags;  /* more CF_* */
     const wchar_t *desc;            /* optional: asked before the first use instead of the plain question */
     const wchar_t *sub;             /* optional: the second line */
@@ -244,7 +247,7 @@ struct ph_uv {
     int     before;                 /* then: the most there was */
     ph_ctl  row;
 };
-enum { UB_DRIVER = 1, UB_TEST, UB_DOWN };   /* the last: Windows went down in the test */
+enum { UB_DRIVER = 1, UB_TEST, UB_DOWN, UB_OTHER };     /* UB_DOWN: Windows went down in the test; UB_OTHER: a reset of the driver or another program, so the value itself is not to blame */
 void uv_register(ph_uv *u);
 void uv_start(void);                /* before the backends: did Windows go down with one in force? */
 int  uv_count(void);
@@ -353,7 +356,6 @@ extern const GUID GUID_SUB_PROCESSOR_, GUID_SUB_NONE_, GUID_SUB_IGFX_;
 int  wp_set_epp(int cls, int pct);             /* cls 0 = base (E or all), 1 = "...1" (P), -1 = both */
 int  wp_get_epp(int cls);                      /* -1 unknown */
 int  wp_set_cores(int cls, int min_pct, int max_pct); /* core parking CPMIN/CPMAXCORES(1) */
-int  wp_set_freq_cap(int cls, int mhz);        /* PROCFREQMAX(1), 0 = none */
 void wp_park_rounds_up(void);                  /* AutoTDP saw Windows round CPMAXCORES up to whole cores */
 void wp_sources(ph_ctl *c);           /* a two_src row's value for the power source not in use was changed */
 int  wp_moved(void);                  /* another power plan or power mode is active: the rows' values move there; 1 = again a little later */
@@ -755,6 +757,7 @@ int  fan_curve_eval(const ph_fan *f, int temp);
 void fan_curve_point(ph_fan *f, int i, int pct, int save);   /* an edit from the UI */
 void fans_tick(void);                       /* TM_FANS, about once a second while a fan needs it, main thread */
 void fans_stop(void);                       /* exit and crash: nothing here touches a fan again */
+void fans_sleep(void);                      /* PBT_APMSUSPEND, main thread: every fan is the firmware's until ph_apply_all after waking */
 void ph_set_cpu_temp_reader(int (*fn)(int *celsius));        /* by the CPU backend that can read it */
 int  ph_cpu_temp(int *celsius);             /* 0 = ok */
 

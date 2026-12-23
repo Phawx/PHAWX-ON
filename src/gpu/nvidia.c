@@ -72,7 +72,7 @@ static int lock_min, lock_max, locked;
 static unsigned int orig_plimit, now_plimit;
 static int plimit_written;
 static int vf_on;                       /* the curve is offset: no clock above the card's own highest */
-static int vf_orig;
+static int vf_orig, vf_now;             /* in MHz, as it was and as it was last set */
 static int mem_on;                      /* the memory's clock is limited */
 static CRITICAL_SECTION cs;
 
@@ -93,6 +93,8 @@ static void journal(void)
     jr_put(JR_BOOT, L"Nvidia", &j, locked || plimit_written || vf_on || mem_on ? sizeof j : 0);
 }
 
+static int vf_up(void) { return vf_on && vf_now > vf_orig ? vf_now - vf_orig : 0; }
+
 static int apply_lock(void)
 {
     int mx = 0, mn;
@@ -107,7 +109,10 @@ static int apply_lock(void)
         journal();
         return 0;
     }
-    if (!mx) mx = hw_max;
+    /* The highest clock the driver names is more than a card reaches by itself. With the curve moved it
+       would get there, at full voltage: an overclock. So the top comes down by as much as the curve
+       went up, and every clock that is left takes less voltage than it did. */
+    if (!mx || mx > hw_max - vf_up()) mx = hw_max - vf_up();
     if (!mn) mn = hw_min;
     mx = PH_CLAMP(mx, hw_min, hw_max);
     mn = PH_CLAMP(mn, hw_min, mx);
@@ -214,8 +219,8 @@ static void release(ph_ctl *c) { nv_tick(); }     /* at once, so the row reads t
 
 /* ---------- less voltage ----------
    NVIDIA lets nobody set the voltage, but its curve can be moved: every voltage gives a higher
-   clock, so the same clock needs less. With the clock held at the card's own highest that is
-   an undervolt and no overclock. */
+   clock, so the same clock needs less. That is an undervolt only while the clock is held (see
+   apply_lock), and saves the most under a max GPU clock or AutoTDP. */
 
 static int vf_get(int *v, int *lo, int *hi)
 {
@@ -236,46 +241,60 @@ static int vf_set(int v)
     return (nv.setoffs ? nv.setoffs(dev, &o) : nv.setvf(dev, v)) == NVML_SUCCESS ? 0 : -1;
 }
 
+static int vf_read(int *v)
+{
+    nvmlClockOffset_v1_t o = { nvmlClockOffset_v1, NVML_CLOCK_GRAPHICS, 0, 0, 0, 0 };
+    nvmlReturn_t r = nv.setoffs ? nv.getoffs(dev, &o) : nv.getvf(dev, v);
+    if (nv.setoffs) *v = o.offset;
+    return r;
+}
+
+/* the clock is held first when the curve goes up, and let go last when it comes down */
 static int uv_apply(ph_uv *u, int v)
 {
-    int r = 0, on = v != u->orig, was;
+    int r = 0, on = v != u->orig, was, old;
     if (!inited) return -1;
     lk();
     was = vf_on;
+    old = vf_now;
     if (on) {
         vf_on = 1;
         if (!was) journal();
-        r = apply_lock();
+        if (v > old || !was) { vf_now = v; r = apply_lock(); }
     }
     if (!r) r = vf_set(v);
+    vf_now = r ? old : v;
     if (r ? on && !was : !on) {
         vf_on = 0;
         apply_lock();
         journal();
-    }
+    } else if (on) apply_lock();
     ulk();
     return r;
 }
 
-/* a reset of the driver takes the offset with it */
+/* A reset of the driver takes the offset with it, and so does another tuning program that has a
+   setting of its own. NVML does not tell which, but for a card that is gone. */
 static int uv_gone(ph_uv *u)
 {
-    nvmlClockOffset_v1_t o = { nvmlClockOffset_v1, NVML_CLOCK_GRAPHICS, 0, 0, 0, 0 };
     int v = 0;
     if (!inited) return -1;
-    nvmlReturn_t r = nv.setoffs ? nv.getoffs(dev, &o) : nv.getvf(dev, &v);
+    nvmlReturn_t r = vf_read(&v);
     if (r == NVML_ERROR_GPU_IS_LOST || r == NVML_ERROR_RESET_REQUIRED) return 1;
-    return r != NVML_SUCCESS ? -1 : (nv.setoffs ? o.offset : v) == u->orig;
+    return r != NVML_SUCCESS ? -1 : v == u->orig ? 2 : 0;
 }
 
 static ph_uv uv = { .key = "nvidia.uv", .label = L"GPU undervolt", .unit = L"MHz", .step = 15, .stage = 30, .put = uv_apply, .gone = uv_gone,
-                    .page = PG_GPU, .order = 209, .load = UL_GPU, .vendor = 0x10DE };
+                    .page = PG_GPU, .order = 209, .load = UL_GPU, .vendor = 0x10DE,
+                    .desc = L"Every clock then takes less voltage, and the highest clock is held lower by the same amount. It saves the "
+                            L"most with a max GPU clock or AutoTDP. Too much freezes or restarts the PC, now or hours later, and work that "
+                            L"is not saved is lost. After that Phawx ON leaves undervolts off until you turn them on again." };
 
 static void uv_find(void)
 {
     int lo = 0, hi = 0;
     if (!nv.setlock || !nv.resetlock || !hw_max || vf_get(&vf_orig, &lo, &hi) || hi < 15 || vf_set(vf_orig)) return;
-    uv.orig = vf_orig;
+    uv.orig = vf_now = vf_orig;
     uv.deepest = (hi < 210 ? hi : 210) / 15 * 15;
     if (vf_orig < 0 || vf_orig >= uv.deepest) return;   /* the user's own tuning in another program */
     uv_register(&uv);
