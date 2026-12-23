@@ -246,7 +246,8 @@ int drv_rdmsr(uint32_t r, uint64_t *v)
     else return -1;
     return 0;
 }
-int drv_wrmsr(uint32_t r, uint64_t v) { if (r != 0x610) return -1; msr = v; msr_writes++; return 0; }
+static int msr_fail;                    /* so many writes are refused */
+int drv_wrmsr(uint32_t r, uint64_t v) { if (r != 0x610 || (msr_fail && msr_fail--)) return -1; msr = v; msr_writes++; return 0; }
 int drv_rdmsr_cpu(uint32_t r, int cpu, uint64_t *v) { return -1; }
 void ph_set_cpu_temp_reader(int (*fn)(int *)) {}
 void ph_set_core_reader(int (*fn)(int *, int *, int)) {}
@@ -538,6 +539,37 @@ static void test_tdp_clk(void)
     d->set_max(d, 5000);
     bk_intel.shutdown();
     CHECK(msr == FACTORY && !watched);
+    /* the rows say what the user or the firmware has: "TDP up" never starts from what AutoTDP holds */
+    int32_t v, w;
+    ctl_fresh();
+    d->set_max(d, 5000);
+    CHECK(hw_boost == 5000 && !tdp->get(tdp, &v) && v == 15000 && !boost->get(boost, &w) && w == 25000);
+    ph_ctl_apply(tdp, 12000);
+    CHECK(hw_tdp == 5000 && !tdp->get(tdp, &v) && v == 12000 && !boost->get(boost, &w) && w == 12000);
+    ph_ctl_reset(tdp);
+    /* the write that lets go is refused: said so, tried again by the watch, and "all of the TDP" is no way around */
+    msr_fail = 1;
+    CHECK(d->reset(d) != 0 && hw_tdp == 5000 && !tdp->get(tdp, &v) && v == 15000);
+    msr_fail = 1;
+    CHECK(d->set_max(d, d->max_mhz) != 0 && hw_tdp == 5000 && watched);
+    msr_fail = 1;
+    now_ms += 5000;
+    bk_intel.tick();
+    CHECK(hw_tdp == 5000 && watched);
+    now_ms += 5000;
+    bk_intel.tick();
+    CHECK(msr == FACTORY && !watched && d->reset(d) == 0);
+    /* a row's too, which then no longer says that the change stays */
+    ph_ctl_apply(tdp, 8000);
+    msr_fail = 1;
+    ph_ctl_reset(tdp);
+    CHECK(hw_tdp == 8000 && (tdp->flags & CF_KEPT));
+    now_ms += 5000;
+    bk_intel.tick();
+    CHECK(msr == FACTORY && !watched && !(tdp->flags & CF_KEPT));
+    /* refused at the first try: nothing of ours is in there, nothing to make up for */
+    msr_fail = 1;
+    CHECK(ph_ctl_apply(tdp, 8000) != 0 && !tdp->active && msr == FACTORY && !watched && !owed);
 }
 
 /* ---------- hotkey steps ---------- */

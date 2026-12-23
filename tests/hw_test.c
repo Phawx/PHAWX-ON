@@ -274,7 +274,6 @@ static int smu_n, table = 1;
 static const int32_t smu_factory[S_COUNT] = { [S_STAPM_LIMIT] = 15000, [S_FAST_LIMIT] = 30000, [S_SLOW_LIMIT] = 25000,
     [S_APU_SLOW_LIMIT] = 24000, [S_STAPM_TIME] = 275, [S_SLOW_TIME] = 5, [S_TCTL_TEMP] = 100 };
 int smu_detect(void) { return AF_PHOENIX; }
-int smu_init(void) { return 0; }
 static int smu_old;                 /* the memory's clock */
 static int smu_co_of[8];            /* each core's count */
 static int smu_new;                 /* also the fixed iGPU clock and Curve Optimizer */
@@ -287,25 +286,31 @@ int smu_has(int s)
 }
 int smu_gfx_top(void) { return 2800; }
 static int32_t smu_most = 1 << 30;   /* the chip takes no more than this */
+static int32_t smu_tab[S_COUNT];     /* the power table, only as new as the last transfer */
+static int sfail, slost, co_bad;     /* so many messages are refused, or done without an answer; the core (from 1) that takes no count */
+int smu_init(void) { memcpy(smu_tab, smu_v, sizeof smu_v); return 0; }
 int smu_set(int s, uint32_t v)
 {
+    if (sfail) { sfail--; return -1; }
+    if (slost) { slost--; return -2; }
+    if (s == S_CO_PER && co_bad && v >> 20 == (uint32_t)co_bad - 1) return -1;
     if (s == S_CO_ALL) for (int i = 0; i < 8; i++) smu_co_of[i] = (int)(v << 12) >> 12;
     if (s == S_CO_PER) { if (v >> 20 > 7) return -1; smu_co_of[v >> 20] = (int)(v << 12) >> 12; smu_n++; return 0; }
     smu_v[s] = (int32_t)v < smu_most ? (int32_t)v : smu_most; smu_n++; return 0;
 }
 int smu_pm_ok(void) { return table; }
-int smu_pm_refresh(void) { return table ? 0 : -1; }
+int smu_pm_refresh(void) { memcpy(smu_tab, smu_v, sizeof smu_v); return table ? 0 : -1; }
 int smu_tctl(int *c) { *c = 50; return 0; }
 int smu_pm_cores(float *g, float *c, int max) { return -1; }
 int smu_pm_get(int f, float *v)
 {
     if (!table) return -1;
     switch (f) {
-    case PM_STAPM_LIM: *v = (float)smu_v[S_STAPM_LIMIT] / 1000; return 0;
-    case PM_FAST_LIM: *v = (float)smu_v[S_FAST_LIMIT] / 1000; return 0;
-    case PM_SLOW_LIM: *v = (float)smu_v[S_SLOW_LIMIT] / 1000; return 0;
-    case PM_APU_SLOW_LIM: *v = (float)smu_v[S_APU_SLOW_LIMIT] / 1000; return 0;
-    case PM_TCTL_LIM: *v = (float)smu_v[S_TCTL_TEMP]; return 0;
+    case PM_STAPM_LIM: *v = (float)smu_tab[S_STAPM_LIMIT] / 1000; return 0;
+    case PM_FAST_LIM: *v = (float)smu_tab[S_FAST_LIMIT] / 1000; return 0;
+    case PM_SLOW_LIM: *v = (float)smu_tab[S_SLOW_LIMIT] / 1000; return 0;
+    case PM_APU_SLOW_LIM: *v = (float)smu_tab[S_APU_SLOW_LIMIT] / 1000; return 0;
+    case PM_TCTL_LIM: *v = (float)smu_tab[S_TCTL_TEMP]; return 0;
     }
     *v = 10;
     return 0;
@@ -391,6 +396,8 @@ static void restart(ph_backend *b)
     b->init();
 }
 
+static void windows_restarts(void) { RegDeleteKeyW(HKEY_LOCAL_MACHINE, L"Software\\PhawxON.Boot"); }
+
 /* ---------- tests ---------- */
 
 static void test_amd(void)
@@ -423,6 +430,25 @@ static void test_amd(void)
     CHECK(smu_v[S_TCTL_TEMP] == 90 && (hwcr & (1u << 25)));
     reset("cpu.tctl"); reset("cpu.apuslow"); reset("cpu.cpb");
     CHECK(smu_clean() && hwcr == 0x0100 && journal() == 0);
+    /* back to its own original, not the TDP's value, also where AutoTDP holds that */
+    set("cpu.tdp", 9000); set("cpu.tctl", 80);
+    reset("cpu.tctl");
+    CHECK(smu_v[S_TCTL_TEMP] == 100 && smu_v[S_STAPM_LIMIT] == 9000);
+    set("cpu.stapmtime", 100); set("cpu.slowtime", 10);
+    reset("cpu.stapmtime"); reset("cpu.slowtime");
+    CHECK(smu_v[S_STAPM_TIME] == 100 && smu_v[S_SLOW_TIME] == 10);      /* stay: they cannot be read */
+    smu_v[S_STAPM_TIME] = 275; smu_v[S_SLOW_TIME] = 5;
+    reset("cpu.tdp");
+    set("cpu.tctl", 80);
+    ph_tdp_clk()->set_max(ph_tdp_clk(), 9000);
+    reset("cpu.tctl");
+    CHECK(smu_v[S_TCTL_TEMP] == 100 && smu_v[S_STAPM_LIMIT] == 9000);
+    ph_tdp_clk()->reset(ph_tdp_clk());
+    CHECK(smu_clean());
+    bk_amd.shutdown();
+    windows_restarts();
+    now_ms += 60000;
+    restart(&bk_amd);
     int n = smu_n;
     bk_amd.shutdown();
     CHECK(smu_n == n);          /* nothing left to put back */
@@ -457,8 +483,6 @@ static void test_amd(void)
     RegDeleteKeyW(HKEY_LOCAL_MACHINE, L"Software\\PhawxON.Boot");       /* Windows restarts */
     table = 1;
 }
-
-static void windows_restarts(void) { RegDeleteKeyW(HKEY_LOCAL_MACHINE, L"Software\\PhawxON.Boot"); }
 
 static void test_amd_new(void)
 {
@@ -520,6 +544,16 @@ static void test_amd_new(void)
     set("cpu.co", -5); reset("cpu.co3");
     CHECK(smu_co_of[2] == -5 && journal());
     reset("cpu.co");
+    CHECK(!smu_co_of[2] && !smu_co_of[0] && !uv_any() && journal() == 0);
+    /* a core that refuses: the value for all is not in force on some of them, and core 3 keeps its own */
+    set("cpu.co3", -20); set("cpu.co", -5);
+    co_bad = 6;
+    CHECK(set("cpu.co", -15) != 0 && uv_any() && ph_ctl_find("cpu.co")->val == -5);
+    for (int i = 0; i < 8; i++) CHECK(smu_co_of[i] == (i == 2 ? -20 : -5));
+    co_bad = 0;
+    reset("cpu.co"); sfail = 1;
+    CHECK(set("cpu.co", -15) != 0 && !smu_co_of[0] && smu_co_of[2] == -20 && !ph_ctl_find("cpu.co")->active);
+    reset("cpu.co3");
     CHECK(!smu_co_of[2] && !smu_co_of[0] && !uv_any() && journal() == 0);
     set("cpu.co3", -20); bk_amd.shutdown();
     CHECK(!smu_co_of[2] && journal() == 0);
@@ -848,6 +882,32 @@ static void test_watch(void)
     reset("cpu.tctl");
     watch_for(60000);
     CHECK(!w_timer && smu_v[S_TCTL_TEMP] == 95);       /* what the firmware set since is the original */
+    /* insisted on: three tries, one word that names it, and again after the rest. The TDP is watched meanwhile */
+    set("cpu.tctl", 80); set("cpu.tdp", 9000);
+    toast[0] = 0;
+    for (int i = 0; i < 40; i++) { smu_v[S_TCTL_TEMP] = 100; input_t = (DWORD)now_ms; watch_for(5000); }
+    CHECK(wcsstr(toast, L"temperature") && smu_v[S_TCTL_TEMP] == 100);
+    firmware(28000, 40000, 35000);
+    watch_for(10000);
+    CHECK(all_limits(9000) && smu_v[S_TCTL_TEMP] == 100);
+    toast[0] = 0;
+    now_ms += 700000;
+    watch_for(60000);
+    CHECK(smu_v[S_TCTL_TEMP] == 80 && all_limits(9000) && !toast[0]);
+    now_ms += 60000;
+    /* a release that the chip refuses is made up for, and the row stops saying that the change stays */
+    ph_ctl *t = ph_ctl_find("cpu.tdp");
+    sfail = 4;
+    reset("cpu.tdp");
+    CHECK(!sfail && smu_v[S_STAPM_LIMIT] == 9000 && (t->flags >> 15));
+    watch_for(60000);
+    CHECK(limits(28000, 40000, 35000) && !(t->flags >> 15));
+    reset("cpu.tctl");
+    watch_for(60000);
+    CHECK(!w_timer && journal() == 0);
+    memcpy(smu_v, smu_factory, sizeof smu_v);
+    now_ms += 60000;
+    restart(&bk_amd);
     /* a chip without a readable table: sent again now and then */
     table = 0;
     restart(&bk_amd);
@@ -900,6 +960,56 @@ static void test_tdp_clk(void)
     d->set_max(d, 6000);
     bk_amd.shutdown();
     CHECK(limits(12000, 22000, 18000) && journal() == 0);
+    /* The rows say what the user or the firmware has, so that a step up never starts from what AutoTDP holds */
+    ph_ctl *b = ph_ctl_find("cpu.tdpboost");
+    int32_t v, w;
+    memcpy(smu_v, smu_factory, sizeof smu_v);
+    now_ms += 60000;
+    restart(&bk_amd);
+    d->set_max(d, 5000);
+    CHECK(all_limits(5000) && !t->get(t, &v) && v == 15000 && !b->get(b, &w) && w == 30000);
+    set("cpu.tdp", 12000);
+    CHECK(all_limits(5000) && !t->get(t, &v) && v == 12000 && !b->get(b, &w) && w == 12000);
+    reset("cpu.tdp");
+    /* the chip refuses when AutoTDP lets go: it says so, "all of the TDP" is no way around, and the watch makes up for it */
+    now_ms += 60000;
+    sfail = 4;
+    CHECK(d->reset(d) != 0 && all_limits(5000) && !t->get(t, &v) && v == 15000);
+    sfail = 4;
+    CHECK(d->set_max(d, d->max_mhz) != 0 && all_limits(5000));
+    watch_for(60000);
+    CHECK(smu_clean() && journal() == 0 && d->reset(d) == 0);
+    watch_for(60000);
+    CHECK(!w_timer);
+    d->set_max(d, 5000);
+    sfail = 4;
+    d->reset(d);
+    CHECK(d->set_max(d, d->max_mhz) == 0 && smu_clean());           /* the bursts too */
+    /* no answer, and it was not done: what is found there then is no original of the firmware */
+    now_ms += 60000;
+    d->set_max(d, 5000);
+    slost = 4;
+    d->reset(d);
+    watch_for(60000);
+    CHECK(smu_clean() && journal() == 0);
+    now_ms += 60000;
+    set("cpu.tdp", 20000);
+    slost = 4;
+    set("cpu.tdp", 10000);
+    watch_for(60000);
+    now_ms += 60000;
+    reset("cpu.tdp");
+    CHECK(smu_clean() && journal() == 0);
+    /* it refuses for an hour: asked less and less often */
+    d->set_max(d, 5000);
+    sfail = 1000;
+    d->reset(d);
+    for (int i = 0; i < 720; i++) { input_t = (DWORD)now_ms; watch_for(5000); }
+    CHECK(1000 - sfail < 70 && all_limits(5000));
+    sfail = 0;
+    watch_for(70000);
+    CHECK(smu_clean() && journal() == 0);
+    bk_amd.shutdown();
     /* no TDP known: nothing to lower */
     table = 0;
     memcpy(smu_v, smu_factory, sizeof smu_v);

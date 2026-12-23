@@ -24,6 +24,7 @@ static int wrote;
 static int redo, told;                             /* times it was set again; the user knows */
 static uint64_t redo_ms;
 static int32_t held_mw;                            /* AutoTDP holds both limits here, 0 = it does not */
+static int owed;                                   /* a write was refused: the register is not yet what is wanted */
 static CRITICAL_SECTION cs;                        /* all of the above: AutoTDP's worker and the main thread */
 static int cs_ready;
 static int tjmax = 100;
@@ -92,10 +93,19 @@ static int read_limit(uint64_t *v)
     return (*v & PL_LOCK) ? -1 : 0;
 }
 
+static uint64_t rows_want(int32_t held);
+
+/* What AutoTDP holds is not the row's: "TDP up" and a save start from the user's or the
+   firmware's own. The same while the chip has not let go of it yet. */
 static int get_pl(ph_ctl *c, int32_t *out)
 {
     uint64_t v;
-    if (drv_rdmsr(MSR_PKG_LIMIT, &v)) return -1;
+    int r = 0;
+    lk();
+    if (held_mw || owed) v = rows_want(0);
+    else r = drv_rdmsr(MSR_PKG_LIMIT, &v);
+    ulk();
+    if (r) return -1;
     *out = raw_to_mw(v >> (c->arg ? PL2_SHIFT : 0));
     return 0;
 }
@@ -131,7 +141,7 @@ static int32_t tdp_now(void) { return ctls[C_PL1].active ? ctls[C_PL1].val : raw
    Built whole each time, so resetting one row leaves the others and nothing of an earlier
    set of values stays. A TDP is a cap: PL2 is the same unless its own row allows more, for
    short bursts. What AutoTDP holds goes for both, up to the user's TDP. */
-static uint64_t want_limit(void)
+static uint64_t rows_want(int32_t held)
 {
     const uint64_t field = PL_PWR_MASK | PL_EN | PL_CLAMP;
     uint64_t v = pl.orig;
@@ -140,7 +150,7 @@ static uint64_t want_limit(void)
         int sh = i * PL2_SHIFT;
         int32_t mw = p->active ? p->val : 0, tdp = ctls[C_PL1].active ? ctls[C_PL1].val : 0;
         if (i && mw < tdp) mw = tdp;
-        if (held_mw) mw = held_mw < tdp_now() ? held_mw : tdp_now();
+        if (held) mw = held < tdp_now() ? held : tdp_now();
         uint64_t raw = mw > 0 ? mw_to_raw(mw) : 0;
         if (raw) v = (v & ~(field << sh)) | ((raw | PL_EN | PL_CLAMP) << sh);
         if (t->active) v = (v & ~(PL_TW_MASK << sh)) | ((uint64_t)tw_encode(tw_ms[t->val]) << (PL_TW_SHIFT + sh));
@@ -150,14 +160,13 @@ static uint64_t want_limit(void)
 
 static void journal(void) { jr_put(JR_BOOT, L"Tdp", &pl, wrote ? sizeof pl : 0); }
 
-/* While a row is set the register is watched, also where the row asks for what was there. */
-static int put_limit(void)
+static int put_reg(void)
 {
     uint64_t v, w;
     int on = held_mw || ctls[C_PL1].active || ctls[C_PL2].active || ctls[C_TW1].active || ctls[C_TW2].active;
     if (read_limit(&v)) return -1;
     pl.orig = wrote ? without(v) : v;
-    w = want_limit();
+    w = rows_want(held_mw);
     if (v != w) {
         int was = wrote;
         wrote = 1;
@@ -172,6 +181,19 @@ static int put_limit(void)
     } else if (!wrote) pl.now = pl.prev = v;
     if (wrote != on && w == pl.orig) { wrote = on; journal(); }
     return 0;
+}
+
+/* While a row is set the register is watched, also where the row asks for what was there.
+   With nothing of ours in it, a refused write leaves nothing to make up for. */
+static int put_limit(void)
+{
+    int r = put_reg(), was = owed;
+    owed = r && wrote;
+    if (was && !owed) {
+        ph_log("intel: the power limit that was refused is set");
+        for (int i = 0; i < C_N; i++) ctls[i].flags &= (uint16_t)~CF_KEPT;
+    }
+    return r;
 }
 
 static ph_clk tdp_clk;
@@ -222,6 +244,7 @@ static int sub_boost(const ph_ctl *c, wchar_t *b, int n)
 static void check_limit(void)
 {
     uint64_t v, t = ph_ms();
+    if (owed) { put_limit(); return; }
     if (!wrote || (redo >= 3 && t - redo_ms < REST_MS) || read_limit(&v)) return;
     if (redo >= 3) redo = 0;
     if (v == pl.now) { if (t - redo_ms >= KEEP_MS) redo = 0; return; }
@@ -257,8 +280,15 @@ static int hold_both(int32_t mw)
     return r;
 }
 
-static int tclk_max(ph_clk *d, int mw) { return d->max_mhz <= d->min_mhz ? -1 : hold_both(PH_CLAMP(mw, d->min_mhz, d->max_mhz)); }
-static int tclk_reset(ph_clk *d)       { return held_mw ? hold_both(0) : 0; }
+static int tclk_reset(ph_clk *d) { return held_mw || owed ? hold_both(0) : 0; }
+static int tclk_max(ph_clk *d, int mw)
+{
+    if (d->max_mhz <= d->min_mhz) return -1;
+    /* All of the TDP while nothing is held is no limit at all. AutoTDP asks for that when a reset
+       was refused, and holding both limits there would take the bursts away. */
+    if (!held_mw && mw >= d->max_mhz) return tclk_reset(d);
+    return hold_both(PH_CLAMP(mw, d->min_mhz, d->max_mhz));
+}
 
 static ph_clk tdp_clk = {
     .name = L"TDP", .step_mhz = 500, .fine_mhz = 250, .set_max = tclk_max, .reset = tclk_reset, .vendor = 0x8086, .igpu = 1
@@ -397,7 +427,7 @@ static int intel_init(void)
         lim != without(lim) && !drv_wrmsr(MSR_PKG_LIMIT, without(lim)) && !drv_rdmsr(MSR_PKG_LIMIT, &lim))
         ph_log("intel: restored the power limit left by an unclean exit");
     if (!cs_ready) { InitializeCriticalSection(&cs); cs_ready = 1; }
-    wrote = held_mw = 0;
+    wrote = held_mw = owed = redo = told = 0;
     pl.orig = pl.now = pl.prev = lim;
     journal();
     drv_rdmsr(MSR_PKG_INFO, &info);
@@ -449,7 +479,7 @@ static void intel_shutdown(void)
 {
     uint64_t v;
     ph_watch(look, 0);
-    held_mw = 0;
+    held_mw = owed = 0;
     if (!wrote || read_limit(&v) || drv_wrmsr(MSR_PKG_LIMIT, without(v))) return;
     wrote = 0;
     journal();

@@ -17,14 +17,18 @@ static int fam = AF_UNKNOWN;
 #define LAG_MS 3000                            /* the power table shows a new limit by then */
 static int32_t orig[S_COUNT], now[S_COUNT];    /* from before the first write, -1 = cannot be read; last sent, 0 = none */
 static int32_t other[S_COUNT];                 /* what the last check found in place of ours, 0 = ours */
+static int32_t was[S_COUNT];                   /* the last answer never came: the chip may still hold this one of ours. 0 = it did */
 static uint32_t wrote;                         /* the chip may not hold the original of these */
 static uint64_t sent_ms;
 #define KEEP_MS 60000                          /* a limit set again that holds this long is settled */
 #define REST_MS 600000                         /* somebody insists on another one: this long before the next try */
 #define BLIND_MS 30000                         /* no table to read (Van Gogh): sent again this often */
-static int redo, told;                         /* times a changed limit was set again; the user knows */
-static uint64_t redo_ms;
+/* the power limits [0] and the temperature limit [1]: times a changed one was set again; the user knows; when */
+static struct { int redo, told; uint64_t ms; } fight[2];
 static int32_t held_mw;                        /* AutoTDP holds all limits here, 0 = it does not */
+static int owed;                               /* it let go, but the chip refused: some are still where it held them */
+static int miss;                               /* refused in a row, and when to try the next time */
+static uint64_t miss_ms;
 static int32_t pwr_mw = -1, temp_c = -1;
 static int gfx_hi = 1600;
 
@@ -76,13 +80,14 @@ static int smu_apply(int s, int32_t v)
         now[s] = v;
         sent_ms = ph_ms();
     }
+    int32_t old = was[s] ? was[s] : o > 0 ? o : orig[s];
     if (wrote != w || now[s] != o) journal();
     int r = smu_set(s, (uint32_t)v);
     if (r && r != -2) {                         /* -2: the chip may have taken it, so it stays noted */
         if (!(w & bit)) wrote &= ~bit;
         now[s] = o;
         journal();
-    }
+    } else was[s] = r ? old : 0;
     wulk();
     return r;
 }
@@ -122,9 +127,16 @@ static int pm_limit(int s, int32_t *out)
     return 0;
 }
 
-/* what was sent last while it counts, since the table lags behind it; amd_tick compares the two */
+static int32_t rows_want(int s);
+
+/* What was sent last while it counts, since the table lags behind it; the watch compares the two.
+   What AutoTDP holds is not the row's: "TDP up" and a save start from the user's or the firmware's own. */
 static int get_limit(ph_ctl *c, int32_t *out)
 {
+    if ((held_mw || owed) && c->arg != S_TCTL_TEMP && rows_want(c->arg) > 0) {
+        *out = rows_want(c->arg);
+        return 0;
+    }
     if (now[c->arg] <= 0 || (!(wrote & (1u << c->arg)) && ph_ms() - sent_ms >= LAG_MS)) {
         smu_pm_refresh();
         return pm_limit(c->arg, out);
@@ -159,12 +171,24 @@ static void learn(void)
     if (ch) journal();
 }
 
-/* the power limits, in the order they are sent: the short ones first */
+/* the power limits, in the order they are sent: the short ones first; and what else is watched */
 static const uint8_t tdp_set[] = { S_FAST_LIMIT, S_SLOW_LIMIT, S_APU_SLOW_LIMIT, S_STAPM_LIMIT };
+static const uint8_t watched[] = { S_FAST_LIMIT, S_SLOW_LIMIT, S_APU_SLOW_LIMIT, S_STAPM_LIMIT, S_TCTL_TEMP };
+
+static int is_tdp(int s) { return s == S_FAST_LIMIT || s == S_SLOW_LIMIT || s == S_APU_SLOW_LIMIT || s == S_STAPM_LIMIT; }
 
 static const ph_ctl *own_row(int s)
 {
-    return &ctls[s == S_FAST_LIMIT ? C_BOOST : s == S_SLOW_LIMIT ? C_SLOW : s == S_APU_SLOW_LIMIT ? C_APUSLOW : C_TDP];
+    switch (s) {
+    case S_FAST_LIMIT: return &ctls[C_BOOST];
+    case S_SLOW_LIMIT: return &ctls[C_SLOW];
+    case S_APU_SLOW_LIMIT: return &ctls[C_APUSLOW];
+    case S_STAPM_LIMIT: return &ctls[C_TDP];
+    case S_TCTL_TEMP: return &ctls[C_TCTL];
+    case S_STAPM_TIME: return &ctls[C_STAPMT];
+    case S_SLOW_TIME: return &ctls[C_SLOWT];
+    default: return &ctls[C_GCUR];
+    }
 }
 
 /* the TDP as the user or the firmware has it, whatever AutoTDP holds; 0 = not known */
@@ -173,27 +197,41 @@ static int32_t tdp_now(void)
     return ctls[C_TDP].active ? ctls[C_TDP].val : orig[S_STAPM_LIMIT] > 0 ? orig[S_STAPM_LIMIT] : 0;
 }
 
-/* A limit as the rows want it: its own row, else the TDP, else the original. A TDP is a cap:
-   the chip goes past it for a moment only where the boost (or slow) row says so, and never
-   boosts to less than it. What AutoTDP holds goes for all of them, up to the user's TDP. */
-static int32_t want(int s)
+/* A setting as the rows want it: its own row, else, for a power limit, the TDP, else the original.
+   A TDP is a cap: the chip goes past it for a moment only where the boost (or slow) row says so,
+   and never boosts to less than it. */
+static int32_t rows_want(int s)
 {
     const ph_ctl *own = own_row(s);
-    int32_t tdp = ctls[C_TDP].active ? ctls[C_TDP].val : 0, v = own->active ? own->val : tdp ? tdp : orig[s];
-    if (held_mw) return tdp_now() && held_mw > tdp_now() ? tdp_now() : held_mw;
+    int32_t tdp = is_tdp(s) && ctls[C_TDP].active ? ctls[C_TDP].val : 0, v = own->active ? own->val : tdp ? tdp : orig[s];
     if (s != S_FAST_LIMIT || !tdp) return v;
     if (!own->active && ctls[C_SLOW].active && ctls[C_SLOW].val > v) v = ctls[C_SLOW].val;
     return v < tdp ? tdp : v;
 }
 
+/* what AutoTDP holds goes for all power limits, up to the user's TDP */
+static int32_t want(int s)
+{
+    if (!held_mw || !is_tdp(s)) return rows_want(s);
+    return tdp_now() && held_mw > tdp_now() ? tdp_now() : held_mw;
+}
+
 /* a row asks for this limit: then it is watched, also where it equals the original */
 static int asked(int s)
 {
-    if (s != S_FAST_LIMIT && s != S_SLOW_LIMIT && s != S_APU_SLOW_LIMIT && s != S_STAPM_LIMIT) return 0;
     if (own_row(s)->active) return 1;
+    if (!is_tdp(s)) return 0;
     /* one that alone cannot be read could never go back */
     if (s == S_APU_SLOW_LIMIT && orig[s] <= 0 && orig[S_STAPM_LIMIT] > 0) return 0;
     return held_mw || ctls[C_TDP].active;
+}
+
+/* The chip does not hold what is wanted, because it refused that, or the answer never came. While
+   somebody else insists on another value, that is not it. */
+static int behind(int s)
+{
+    int32_t v = want(s);
+    return smu_has(s) && v > 0 && (asked(s) || (wrote >> s & 1)) && (now[s] != v || was[s]) && fight[!is_tdp(s)].redo < 3;
 }
 
 static void look(void);
@@ -202,8 +240,13 @@ static int cap_perf;
 /* the TDP that AutoTDP may lower, and whether anything has to be watched */
 static void limits_changed(void)
 {
-    int on = cap_perf > 0 || ((wrote & (1u << S_TCTL_TEMP)) && orig[S_TCTL_TEMP] > 0);
-    for (int i = 0; i < PH_ARRAY(tdp_set); i++) on |= asked(tdp_set[i]);
+    int on = cap_perf > 0, late = 0;
+    for (int i = 0; i < PH_ARRAY(watched); i++) {
+        int s = watched[i];
+        on |= asked(s) || ((wrote >> s & 1) && orig[s] > 0);
+        late |= is_tdp(s) && behind(s);
+    }
+    owed &= late;
     tdp_clk.max_mhz = PH_CLAMP(tdp_now(), 0, ctls[C_TDP].max);
     ph_watch(look, on);
 }
@@ -224,7 +267,7 @@ static int set_limit(ph_ctl *c, int32_t mw)
     int32_t ov = c->val;
     uint8_t oa = c->active;
     wlk();
-    redo = told = 0;
+    fight[0].redo = fight[0].told = 0;
     learn();
     c->val = mw;
     c->active = 1;
@@ -242,9 +285,20 @@ static int set_limit(ph_ctl *c, int32_t mw)
 
 static int set_smu(ph_ctl *c, int32_t v)
 {
+    int32_t ov = c->val;
+    uint8_t oa = c->active;
+    wlk();
+    if (c->arg == S_TCTL_TEMP) fight[1].redo = fight[1].told = 0;
     learn();
+    c->val = v;
+    c->active = 1;
     int r = smu_apply(c->arg, v);
+    if (r) {
+        c->val = ov;
+        c->active = oa;
+    }
     limits_changed();
+    wulk();
     return fail(c, r);
 }
 
@@ -276,46 +330,68 @@ static int sub_boost(const ph_ctl *c, wchar_t *b, int n)
     return TONE_DIM;
 }
 
+/* What the chip refused goes out again, less and less often: it may be busy, or another program
+   has the bus. 1 = something was sent. */
+static int catch_up(uint64_t t)
+{
+    int any = 0;
+    if (miss && t - miss_ms < (miss < 4 ? 5000ull << miss : 60000ull)) return 0;
+    for (int i = 0; i < PH_ARRAY(watched); i++) {
+        if (!behind(watched[i])) continue;
+        any = 1;
+        if (!send(watched[i])) continue;
+        miss += miss < 4;
+        miss_ms = t;
+        return 1;
+    }
+    miss = 0;
+    if (!any) return 0;
+    ph_log("amd: limits that the chip had refused are set");
+    for (int i = 0; i < C_N; i++) if (ctls[i].release == release_smu && orig[ctls[i].arg] > 0) ctls[i].flags &= (uint16_t)~CF_KEPT;
+    return 1;
+}
+
 /* Firmware and vendor tools send limits too, often a moment after plugging in, or whenever
    they like. What is still there after two more tries counts as what the chip holds: it may
-   just not take more, or somebody else insists. Then it rests, so that there is no contest. */
+   just not take more, or somebody else insists. Then it rests, so that there is no contest,
+   and tries again later. */
 static void check_limits(void)
 {
     int32_t v;
-    int off = 0;
     uint64_t t = ph_ms();
-    if (!wrote || t - sent_ms < LAG_MS) return;
+    if (t - sent_ms < LAG_MS) return;
+    for (int k = 0; k < 2; k++) if (fight[k].redo >= 3 && t - fight[k].ms >= REST_MS) fight[k].redo = 0;
+    if (catch_up(t) || !wrote) return;
     if (!smu_pm_ok()) {
         if (t - sent_ms >= BLIND_MS)
-            for (int i = 0; i < PH_ARRAY(tdp_set); i++) if (asked(tdp_set[i])) send(tdp_set[i]);
+            for (int i = 0; i < PH_ARRAY(watched); i++) if (asked(watched[i])) send(watched[i]);
         return;
     }
-    if (redo >= 3) {
-        if (t - redo_ms < REST_MS) return;
-        redo = 0;
-        for (int i = 0; i < PH_ARRAY(tdp_set); i++) if (asked(tdp_set[i])) send(tdp_set[i]);
-        return;
-    }
-    if (redo) learn();
-    for (int s = 0; s < S_COUNT; s++) {
-        if (!(wrote & (1u << s)) || orig[s] <= 0 || pm_limit(s, &v) || same(s, v, now[s])) continue;
-        off = 1;
-        if (redo == 2) {
-            now[s] = v;
-            other[s] = 0;
-            journal();
-            continue;
+    /* the table is only as new as the last time it was asked for */
+    if (smu_pm_refresh()) return;
+    if (fight[0].redo || fight[1].redo) learn();
+    for (int k = 0; k < 2; k++) {
+        int off = 0;
+        if (fight[k].redo >= 3) continue;
+        for (int i = 0; i < PH_ARRAY(watched); i++) {
+            int s = watched[i];
+            if (is_tdp(s) == k || !(wrote & (1u << s)) || orig[s] <= 0 || pm_limit(s, &v) || same(s, v, now[s])) continue;
+            off = 1;
+            if (fight[k].redo == 2) {
+                now[s] = v;
+                other[s] = 0;
+                journal();
+                continue;
+            }
+            ph_log("amd: limit %d was changed to %d, setting %d again", s, (int)v, (int)now[s]);
+            other[s] = v;
+            smu_apply(s, now[s]);
         }
-        ph_log("amd: limit %d was changed to %d, setting %d again", s, (int)v, (int)now[s]);
-        other[s] = v;
-        smu_apply(s, now[s]);
-    }
-    if (!off) { if (t - redo_ms >= KEEP_MS) redo = 0; }
-    else {
-        redo_ms = t;
-        if (++redo == 3 && !told) {
-            told = 1;
-            ui_toast(L"TDP does not stay at the set value");
+        if (!off) { if (t - fight[k].ms >= KEEP_MS) fight[k].redo = 0; continue; }
+        fight[k].ms = t;
+        if (++fight[k].redo == 3 && !fight[k].told) {
+            fight[k].told = 1;
+            ui_toast(k ? L"The temperature limit does not stay at the set value" : L"TDP does not stay at the set value");
         }
     }
 }
@@ -327,19 +403,28 @@ static int hold_all(int32_t mw)
     int r = 0;
     wlk();
     learn();
+    owed = !mw;
     held_mw = mw;
     for (int i = 0; i < PH_ARRAY(tdp_set); i++) {
         int s = tdp_set[i];
         /* nothing to go back to where the limits cannot be read */
-        if (((wrote & (1u << s)) || asked(s)) && want(s) > 0 && send(s) && s == S_STAPM_LIMIT) r = -1;
+        if (((wrote & (1u << s)) || asked(s)) && want(s) > 0 && send(s) && (!mw || s == S_STAPM_LIMIT)) r = -1;
     }
+    if (r && !mw) fight[0].redo = 0;            /* then the watch goes on trying */
     limits_changed();
     wulk();
     return r;
 }
 
-static int tclk_max(ph_clk *d, int mw) { return d->max_mhz <= d->min_mhz ? -1 : hold_all(PH_CLAMP(mw, d->min_mhz, d->max_mhz)); }
-static int tclk_reset(ph_clk *d)       { return held_mw ? hold_all(0) : 0; }
+static int tclk_reset(ph_clk *d) { return held_mw || owed ? hold_all(0) : 0; }
+static int tclk_max(ph_clk *d, int mw)
+{
+    if (d->max_mhz <= d->min_mhz) return -1;
+    /* All of the TDP while nothing is held is no limit at all. AutoTDP asks for that when a reset
+       was refused, and holding every limit there would take the bursts away. */
+    if (!held_mw && mw >= d->max_mhz) return tclk_reset(d);
+    return hold_all(PH_CLAMP(mw, d->min_mhz, d->max_mhz));
+}
 
 static ph_clk tdp_clk = {
     .name = L"TDP", .step_mhz = 500, .fine_mhz = 250, .set_max = tclk_max, .reset = tclk_reset, .vendor = 0x1002, .igpu = 1
@@ -453,28 +538,39 @@ static int co_put(ph_uv *u, int v)
     return r;
 }
 
-/* One core's own count. The message for all cores sets every one of them, so theirs follow it;
-   taking that one back to 0 takes these back as well. */
+/* One core's own count. While a core has one, the others are set core by core: the message for all
+   would give that core theirs, and if its own then did not get through, the chip would run at a
+   count that nobody chose. */
 #define NCO 8
 static ph_uv co_core[NCO];
+static int nco;
 
-static int co_cores(void)
+static int co_send(int core, int v) { return smu_set(S_CO_PER, (uint32_t)core << 20 | smu_co(v)); }
+
+/* every core as the rows have it, with `all` for those without a count of their own */
+static int co_cores(int all)
 {
     int r = 0;
-    for (int i = 0; i < NCO; i++)
-        if (co_core[i].now && smu_set(S_CO_PER, (uint32_t)i << 20 | smu_co(co_core[i].now))) r = -1;
+    for (int i = 0; i < nco; i++) if (co_send(i, co_core[i].now ? co_core[i].now : all)) r = -1;
     return r;
 }
 
 static int co_all(ph_uv *u, int v)
 {
-    int r = co_put(u, v), any = 0;
-    for (int i = 0; i < NCO; i++) any |= co_core[i].now;
-    if (r || !any) return r;
+    int any = 0;
+    for (int i = 0; i < nco; i++) any |= co_core[i].now;
+    if (!any) return co_put(u, v);
     wlk();
     if (!(wrote & (1u << S_CO_ALL))) { wrote |= 1u << S_CO_ALL; journal(); }
     wulk();
-    return co_cores();
+    for (int i = 0; i < nco; i++) {
+        if (co_core[i].now || !co_send(i, v)) continue;
+        /* refused: all of them as they were, by the other message if this one fails again */
+        if (co_cores(u->now) && !smu_set(S_CO_ALL, smu_co(u->now))) co_cores(u->now);
+        ph_log("amd: core %d refused its voltage, the old ones again", i);
+        return -1;
+    }
+    return 0;
 }
 
 static ph_uv uvs[] = {
@@ -490,8 +586,8 @@ static int co_one(ph_uv *u, int v)
     wlk();
     if (!(wrote & (1u << S_CO_ALL))) { wrote |= 1u << S_CO_ALL; journal(); }
     wulk();
-    r = smu_set(S_CO_PER, (uint32_t)u->arg << 20 | smu_co(v ? v : all));
-    if (r && r != 1) smu_set(S_CO_PER, (uint32_t)u->arg << 20 | smu_co(was ? was : all));
+    r = co_send(u->arg, v ? v : all);
+    if (r && r != 1) co_send(u->arg, was ? was : all);
     int any = all;
     for (int i = 0; i < NCO; i++) any |= &co_core[i] == u ? (r ? was : v) : co_core[i].now;
     if (!any && !smu_set(S_CO_ALL, 0)) smu_done(S_CO_ALL);
@@ -506,6 +602,7 @@ static void co_cores_init(void)
     static const char *const key[NCO] = { "cpu.co1", "cpu.co2", "cpu.co3", "cpu.co4", "cpu.co5", "cpu.co6", "cpu.co7", "cpu.co8" };
     int n = fam == AF_VANGOGH ? 4 : 8;
     if (!smu_has(S_CO_PER) || g_plat.ncores != n || g_plat.hybrid) return;
+    nco = n;
     for (int i = 0; i < n; i++) {
         co_core[i] = (ph_uv){ .key = key[i], .label = nm[i], .deepest = -40, .step = 1, .stage = 5, .put = co_one, .arg = i, .page = PG_CPU,
                               .order = 122, .flags = CF_ADVANCED, .zero = L"As the others", .sub = L"In place of the value for all cores",
@@ -1043,7 +1140,9 @@ static int amd_probe(void) { return g_plat.vendor == VENDOR_AMD; }
 static int amd_init(void)
 {
     if (!wcs_ready) { InitializeCriticalSection(&wcs); wcs_ready = 1; }
-    for (int i = 0; i < S_COUNT; i++) { orig[i] = -1; now[i] = other[i] = 0; }
+    for (int i = 0; i < S_COUNT; i++) { orig[i] = -1; now[i] = other[i] = was[i] = 0; }
+    memset(fight, 0, sizeof fight);
+    held_mw = owed = miss = 0;
     saved j;
     if (jr_get(JR_BOOT, L"Smu", &j, sizeof j) != sizeof j) j = (saved){ .cc6 = ~0ull, .cpb = -1 };
     wrote = 0;
@@ -1083,7 +1182,7 @@ static void amd_shutdown(void)
 {
     ph_watch(look, 0);
     cap_perf = -1;
-    held_mw = 0;
+    held_mw = owed = 0;
     learn();
     for (int i = 0; i < NCO; i++) if (co_core[i].now) uv_put(&co_core[i], 0);
     for (int i = 0; i < PH_ARRAY(uvs); i++) if (uvs[i].now) uv_put(&uvs[i], 0);
@@ -1096,7 +1195,8 @@ static void amd_shutdown(void)
 static void amd_resume(void)
 {
     pwr_mw = temp_c = -1;
-    redo = told = 0;
+    memset(fight, 0, sizeof fight);
+    miss = 0;
     smu_done(S_GFX_CLK);        /* sleep has ended the fixed clock; what still asks for one sets it again */
 }
 
