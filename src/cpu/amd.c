@@ -760,7 +760,7 @@ static void co_cores_init(void)
         co_core[i] = (ph_uv){ .key = key[i], .label = nm[i], .deepest = -40, .step = 1, .stage = 5, .put = co_one, .arg = i, .page = PG_CPU,
                               .order = 122, .flags = CF_ADVANCED, .zero = L"As the others",
                               .sub = mixed ? L"As the chip counts, perhaps not as Windows" : L"In place of the value for all cores",
-                              .core = (uint8_t)(mixed ? 0 : i + 1) };
+                              .core = (uint8_t)(mixed ? 0 : i + 1), .unsure = (uint8_t)mixed };
         uv_register(&co_core[i]);
     }
 }
@@ -953,9 +953,24 @@ static void check_cap(void)
     cppc_apply(p);
 }
 
+/* Windows has power profiles of its own, one for Game Mode, which can hold another EPP than the plan
+   (Microsoft: processor power management options). Which one counts is in the same register, bits 31:24.
+   The lowest of the cores is the one that costs power; idle ones may have the profile for that. */
+static void check_epp(void)
+{
+    static int skip;
+    int lowest = 256;
+    uint64_t v;
+    if (!autotdp_running() || !cores) { skip = 0; return; }
+    if (++skip % 12 != 2) return;               /* about once a minute, and not in the first seconds */
+    for (int i = 0; i < ncores; i++) if (cores[i].hi && !drv_rdmsr_cpu(MSR_CPPC_REQ, i, &v) && (int)(v >> 24 & 0xFF) < lowest) lowest = (int)(v >> 24 & 0xFF);
+    if (lowest < 256) wp_epp_seen((lowest * 100 + 127) / 255);
+}
+
 static void look(void)
 {
     check_cap();
+    check_epp();
     check_free();
     wlk();
     check_limits();

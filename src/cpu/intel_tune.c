@@ -277,6 +277,33 @@ static int plane_open(int p)
     return !plane_put(p, v) && ok;
 }
 
+/* Windows' virtualization-based security, like Hyper-V, runs Windows on top of a hypervisor, which decides about
+   this register: ThrottleStop's author found it closed then. That looks the same as a lock in the firmware from
+   here. Microsoft's hypervisor specification says how to see it: leaf 1, ECX bit 31; the name in leaf 40000000h; and
+   the right to create partitions (40000003h, EBX bit 0), which only the Windows on the PC itself has. It is for the
+   user to know, and never turned off here. */
+static int on_hypervisor(void)
+{
+    uint32_t r[4];
+    cpuidex(1, 0, r);
+    if (!(r[2] >> 31)) return 0;
+    cpuidex(0x40000000, 0, r);
+    if (r[1] != 0x7263694D || r[2] != 0x666F736F || r[3] != 0x76482074 || r[0] < 0x40000003) return 0;     /* "Microsoft Hv" */
+    cpuidex(0x40000003, 0, r);
+    return r[1] & 1;
+}
+
+static int get_vbs(ph_ctl *c, int32_t *o) { (void)c; *o = TONE_DIM; return 0; }
+static void fmt_vbs(const ph_ctl *c, int32_t v, wchar_t *b, int n)
+{
+    (void)v;
+    lstrcpynW(b, c->arg ? L"Phawx ON leaves that on. The BIOS may lock it too." : L"No undervolt: Windows' security (VBS) may block it.", n);
+}
+static ph_ctl vbs[2] = {
+    { .label = L"Undervolt", .type = CT_STATUS, .page = PG_CPU, .order = 121, .flags = CF_NOSAVE, .get = get_vbs, .fmt = fmt_vbs },
+    { .label = L"Undervolt", .type = CT_STATUS, .page = PG_CPU, .order = 121, .flags = CF_NOSAVE, .get = get_vbs, .fmt = fmt_vbs, .arg = 1 },
+};
+
 static void volts_init(void)
 {
     volts j;
@@ -299,8 +326,10 @@ static void volts_init(void)
         uv_register(&uvs[i]);
         if (uvs[i].page == PG_CPU) n++;
     }
-    if (n) ph_register_ctl(&uv_hdr);
-    ph_log("intel: voltage offsets %s", n ? "open" : "locked by the firmware or not there");
+    int hv = !n && on_hypervisor();
+    if (n || hv) ph_register_ctl(&uv_hdr);
+    if (hv) ph_register_ctls(vbs, 2);
+    ph_log("intel: voltage offsets %s", n ? "open" : hv ? "closed: by Windows' hypervisor (virtualization-based security), or by the firmware" : "locked by the firmware or not there");
 }
 
 /* ---------- rows ---------- */

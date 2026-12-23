@@ -23,13 +23,38 @@ typedef struct {
 
 static _Alignas(64) slot slots[MAX_T];
 static HANDLE th[MAX_T];
+static volatile DWORD tid[MAX_T];       /* of a thread whose faults are caught here */
+static void *mem[MAX_T];                /* what it works on; freed once it has ended, however that was */
 static int nth;
 static volatile LONG stop, wrong;
 
-static HANDLE spawn(LPTHREAD_START_ROUTINE f, int i, int cpu)
+/* A core with too little voltage does not only add wrongly: it can also jump to nowhere or read an
+   instruction that is none. In a checked load that is a wrong result like any other, so the thread
+   ends there and the program goes on. */
+static LONG CALLBACK fault(EXCEPTION_POINTERS *ep)
 {
-    HANDLE h = CreateThread(NULL, 0, f, (LPVOID)(intptr_t)i, CREATE_SUSPENDED, NULL);
+    DWORD c = ep->ExceptionRecord->ExceptionCode, me = GetCurrentThreadId();
+    if (c != EXCEPTION_ACCESS_VIOLATION && c != EXCEPTION_ILLEGAL_INSTRUCTION && c != EXCEPTION_PRIV_INSTRUCTION &&
+        c != EXCEPTION_DATATYPE_MISALIGNMENT && c != EXCEPTION_INT_DIVIDE_BY_ZERO) return EXCEPTION_CONTINUE_SEARCH;
+    for (int i = 0; i < MAX_T; i++) {
+        if (tid[i] != me) continue;
+        InterlockedIncrement(&wrong);
+        ep->ContextRecord->Rcx = 1;
+        ep->ContextRecord->Rsp = ((ep->ContextRecord->Rsp - 256) & ~15ull) - 8;     /* as after a call */
+        ep->ContextRecord->Rip = (DWORD64)(void *)ExitThread;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void *own(int i, SIZE_T n) { return mem[i] = VirtualAlloc(NULL, n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); }
+
+static HANDLE spawn(LPTHREAD_START_ROUTINE f, int i, int cpu, int checked)
+{
+    DWORD id = 0;
+    HANDLE h = CreateThread(NULL, 0, f, (LPVOID)(intptr_t)i, CREATE_SUSPENDED, &id);
     if (!h) return NULL;
+    if (checked) tid[i & (MAX_T - 1)] = id;
     SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL);         /* the window with the Stop button comes first */
     if (cpu >= 0 && cpu < 64) SetThreadAffinityMask(h, (DWORD_PTR)1 << cpu);
     ResumeThread(h);
@@ -183,7 +208,7 @@ __attribute__((target("avx2,fma"))) static uint64_t block_avx(double *m)
 }
 
 static block_fn block;
-static uint64_t block_sum;              /* what comes out, from before anything was undervolted where a search asks */
+static uint64_t block_sum, sse_sum;     /* what comes out, from before anything was undervolted where a search asks */
 
 static int block_ready(void)
 {
@@ -195,10 +220,11 @@ static int block_ready(void)
     block_fn f = IsProcessorFeaturePresent(40) && (a[2] >> 12 & 1) && (b[1] >> 5 & 1) ? block_avx : block_sse;
     double *m = VirtualAlloc(NULL, VEC_KB, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!m) return -1;
-    uint64_t x = f(m), y = f(m);
+    uint64_t x = f(m), y = f(m), z = block_sse(m), w = block_sse(m);
     VirtualFree(m, 0, MEM_RELEASE);
-    if (x != y) { InterlockedIncrement(&wrong); return 0; }
+    if (x != y || z != w) { InterlockedIncrement(&wrong); return 0; }
     block_sum = x;
+    sse_sum = z;
     block = f;
     return 0;
 }
@@ -206,14 +232,38 @@ static int block_ready(void)
 static DWORD WINAPI check_thread(LPVOID p)
 {
     slot *s = &slots[(intptr_t)p];
-    double *m = VirtualAlloc(NULL, VEC_KB, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE), n = 0;
+    double *m = own((int)(intptr_t)p, VEC_KB), n = 0;
     if (!m) return 1;
     for (int i = 1; !stop; i++) {
         if (!block || block(m) != block_sum) InterlockedIncrement(&wrong);
         s->done = n += 1.0;
         if (i % 16 == 0 || !block) Sleep(1);
     }
-    VirtualFree(m, 0, MEM_RELEASE);
+    return 0;
+}
+
+static uint64_t dice(uint64_t *x) { *x ^= *x << 13; *x ^= *x >> 7; *x ^= *x << 17; return *x >> 20; }
+
+/* Short work with pauses, as a menu, a launcher or a light game does it: the chip is cool and far below
+   its power limit, so a core goes to its highest clock, and it falls asleep and wakes up all the time.
+   SSE, since its clocks go the highest. QUIET: hardly any work at all, one to three percent. */
+#define QUIET MAX_T
+
+static DWORD WINAPI light_thread(LPVOID p)
+{
+    const int at = (int)(intptr_t)p & (MAX_T - 1), quiet = (int)(intptr_t)p & QUIET;
+    slot *s = &slots[at];
+    double *m = own(at, VEC_KB), n = 0;
+    uint64_t x = 88172645463325252ull + (uint64_t)at * 7919;
+    if (!m) return 1;
+    while (!stop) {
+        double end = ph_qpc_ms() + (quiet ? 0 : 5 + (double)(dice(&x) % 16));
+        do {
+            if (block_sse(m) != sse_sum) InterlockedIncrement(&wrong);
+            s->done = n += 1.0;
+        } while (!stop && ph_qpc_ms() < end);
+        Sleep((DWORD)(quiet ? 60 : 20) + (DWORD)(dice(&x) % (quiet ? 140 : 180)));
+    }
     return 0;
 }
 
@@ -222,7 +272,7 @@ static DWORD WINAPI memory_thread(LPVOID p)
 {
     slot *s = &slots[(intptr_t)p];
     const int half = COPY_MB << 16;                     /* 64 bit words */
-    long long *m = VirtualAlloc(NULL, (SIZE_T)half * 16, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    long long *m = own((int)(intptr_t)p, (SIZE_T)half * 16);
     if (!m) return 1;
     double n = 0;
     for (long long k = (intptr_t)p * 977 + 1; !stop; k += 2) {
@@ -236,7 +286,6 @@ static DWORD WINAPI memory_thread(LPVOID p)
         if (bad) InterlockedIncrement(&wrong);
         s->done = n += (double)half * 32;
     }
-    VirtualFree(m, 0, MEM_RELEASE);
     return 0;
 }
 
@@ -271,7 +320,7 @@ static struct {
     ID3D11Buffer *buf[INFLIGHT], *back[INFLIGHT], *cb;
     ID3D11UnorderedAccessView *uav[INFLIGHT];
     ID3D11Query *q[INFLIGHT];
-    int kind;                           /* LD_GPU, LD_VGPU or LD_GCOPY */
+    int kind, light;                    /* LD_GPU, LD_VGPU or LD_GCOPY; in bursts */
 } g;
 static float *gpu_sum;                  /* what the shader gives, and for how much of it, on whose GPU */
 static UINT gpu_n;
@@ -449,8 +498,9 @@ static int gpu_open(int vendor, int igpu, int kind)
 static DWORD WINAPI gpu_thread(LPVOID p)
 {
     (void)p;
-    double n = 0;
-    int at = 0;
+    double n = 0, end = ph_qpc_ms() + 10;
+    int at = 0, busy = INFLIGHT;
+    uint64_t x = 88172645463325252ull;
     /* Sleep(1) can take 16 ms, longer than all that is queued: the GPU would wait for the CPU */
     HANDLE tm = CreateWaitableTimerExW(NULL, NULL, 2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
     for (int i = 0; i < INFLIGHT; i++) gpu_kick(i);
@@ -464,8 +514,13 @@ static DWORD WINAPI gpu_thread(LPVOID p)
             continue;
         }
         slots[0].done = n += g.kind == LD_GCOPY ? 2.0 * (VRAM_MB << 20) : 1.0;
-        gpu_kick(at);
+        if (!g.light || ph_qpc_ms() < end) gpu_kick(at);
+        else busy--;
         at = (at + 1) % INFLIGHT;
+        if (busy) continue;
+        Sleep(20 + (DWORD)(dice(&x) % 180));                        /* between two bursts the GPU goes to sleep */
+        end = ph_qpc_ms() + 5 + (double)(dice(&x) % 16);
+        for (at = 0; busy < INFLIGHT; busy++) gpu_kick(busy);
     }
     if (tm) CloseHandle(tm);
     return 0;
@@ -475,27 +530,33 @@ static DWORD WINAPI gpu_thread(LPVOID p)
 
 int ld_begin(int kind, int vendor, int igpu)
 {
+    static void *guard;
     ld_end();
     stop = 0;
     wrong = 0;
     for (int i = 0; i < MAX_T; i++) slots[i].done = 0;
-    if (kind == LD_GPU || kind == LD_VGPU || kind == LD_GCOPY) {
-        if (gpu_open(vendor, igpu, kind)) { gpu_free(); return -1; }
-        th[0] = spawn(gpu_thread, 0, -1);
+    const int both = kind == LD_VBOTH, light = kind == LD_VLIGHT || kind == LD_VQUIET;
+    if (kind == LD_GPU || kind == LD_VGPU || kind == LD_VGLIGHT || kind == LD_GCOPY || both) {
+        if (gpu_open(vendor, igpu, kind == LD_VGLIGHT || both ? LD_VGPU : kind)) { gpu_free(); return -1; }
+        g.light = kind == LD_VGLIGHT;
+        th[0] = spawn(gpu_thread, 0, -1, 0);
         nth = th[0] != NULL;
         if (!nth) gpu_free();
-        return nth ? 0 : -1;
+        if (!both || !nth) return nth ? 0 : -1;
     }
-    if ((kind == LD_VCORE || kind == LD_VCORES) && block_ready()) return -1;
-    int all = kind == LD_CORES || kind == LD_VCORES;
+    const int checked = kind >= LD_VCORE && kind != LD_GCOPY;
+    if (checked && kind != LD_VMEM && block_ready()) { ld_end(); return -1; }
+    if (checked && !guard) guard = AddVectoredExceptionHandler(1, fault);
+    int all = kind == LD_CORES || kind == LD_VCORES || both || (kind == LD_VQUIET && vendor < 0);
     int n = all ? g_plat.ncores : kind == LD_COPY || kind == LD_VMEM ? PH_CLAMP(g_plat.ncores, 1, 8) : 1;
-    n = PH_CLAMP(n, 1, MAX_T);
+    n = PH_CLAMP(n, 1, MAX_T - nth);
     for (int i = 0; i < n; i++) {
         /* all cores: one thread on each. One core: Windows knows which is the fastest. */
-        int cpu = all ? ph_core_cpu(i) : kind == LD_VCORE ? ph_core_cpu(vendor) : -1;
+        int cpu = all ? ph_core_cpu(i) : kind == LD_VCORE || light ? ph_core_cpu(vendor) : -1;
         static const LPTHREAD_START_ROUTINE f[] = { [LD_CORE] = core_thread, [LD_CORES] = core_thread, [LD_COPY] = copy_thread,
-            [LD_WALK] = walk_thread, [LD_VCORE] = check_thread, [LD_VCORES] = check_thread, [LD_VMEM] = memory_thread };
-        HANDLE h = spawn(f[kind], nth, cpu);
+            [LD_WALK] = walk_thread, [LD_VCORE] = check_thread, [LD_VCORES] = check_thread, [LD_VMEM] = memory_thread, [LD_VLIGHT] = light_thread,
+            [LD_VQUIET] = light_thread, [LD_VBOTH] = check_thread };
+        HANDLE h = spawn(f[kind], nth | (kind == LD_VQUIET ? QUIET : 0), cpu, checked);
         if (h) th[nth++] = h;
     }
     return nth ? 0 : -1;
@@ -515,6 +576,9 @@ void ld_end(void)
         WaitForSingleObject(th[i], INFINITE);
         CloseHandle(th[i]);
         th[i] = NULL;
+        tid[i] = 0;
+        if (mem[i]) VirtualFree(mem[i], 0, MEM_RELEASE);
+        mem[i] = NULL;
     }
     nth = 0;
     gpu_free();

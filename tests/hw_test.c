@@ -46,7 +46,21 @@ void cfg_del_like(const char *sec, const char *head) { (void)sec; (void)head; }
 void ph_log(const char *fmt, ...) {}
 void *ph_alloc(size_t n) { return calloc(1, n); }
 void ph_free(void *p) { free(p); }
-void cpuidex(uint32_t l, uint32_t s, uint32_t r[4]) { memset(r, 0, 16); }
+static int hyperv;                 /* 1 Windows runs on Microsoft's hypervisor, 2 as a guest on it, 3 on somebody else's */
+void cpuidex(uint32_t l, uint32_t s, uint32_t r[4])
+{
+    static const uint32_t name[4] = { 0x40000006, 0x7263694D, 0x666F736F, 0x76482074 };
+    memset(r, 0, 16);
+    if (l == 1) r[2] = hyperv ? 0x80000000u : 0;
+    if (l == 0x40000000) { memcpy(r, name, 16); if (hyperv == 3) r[1]++; }
+    if (l == 0x40000003) r[1] = hyperv == 1 ? 1 : 2;
+}
+static int said(const wchar_t *w)  /* a line on a page says this */
+{
+    wchar_t b[96];
+    for (int i = 0; i < ph_ctl_count(); i++) { ph_ctl *c = ph_ctl_at(i); if (c->type == CT_STATUS && c->fmt && !(c->flags & CF_HIDDEN)) { c->fmt(c, 0, b, 96); if (wcsstr(b, w)) return 1; } }
+    return 0;
+}
 /* the settings file */
 static int saves;
 static struct { char k[48]; char v[96]; } ini[64];
@@ -68,6 +82,8 @@ int cfg_get_str(const char *s, const char *k, char *o, int n) { int i = ini_at(k
 int cfg_get_int(const char *s, const char *k, int def) { int i = ini_at(k, 0); return i < 0 ? def : atoi(ini[i].v); }
 void cfg_set_int(const char *s, const char *k, int v) { char b[16]; snprintf(b, 16, "%d", v); cfg_set_str(s, k, b); }
 int testclk_running(void) { return 0; }
+int testclk_cycling(void) { return 0; }
+void uv_log_watch(int on) { (void)on; }
 void ui_refresh(void) {}
 static int gpu_low, gpu_free, loads;         /* the iGPU follows the driver again, whatever the SMU was told */
 int ld_begin(int kind, int vendor, int igpu) { loads++; return 0; }
@@ -75,6 +91,8 @@ void ld_end(void) {}
 int ld_ram_speed(void) { return 2933; }
 void cfg_mark_dirty(void) {}
 void cfg_save(void) { saves++; }
+static int gm_asked;
+void ph_game_mode_epp(volatile LONG v[2]) { gm_asked++; v[0] = 0; v[1] = 0; }
 static int auto_on;
 int autotdp_running(void) { return auto_on; }
 static int clks_changed;
@@ -755,6 +773,13 @@ static void test_intel(void)
     restart(&bk_inteltune);
     CHECK(!i_writes && (ph_ctl_find("cpu.turbo_p")->flags & CF_HIDDEN) && (ph_ctl_find("cpu.uncmax")->flags & CF_HIDDEN));
     CHECK(journal() == 0);
+    /* closed while Windows runs on its own hypervisor: that may be why, and it is said; on a real PC only, and only where it is closed */
+    CHECK(!said(L"(VBS)"));
+    hyperv = 2; restart(&bk_inteltune); CHECK(!said(L"(VBS)"));
+    hyperv = 3; restart(&bk_inteltune); CHECK(!said(L"(VBS)"));
+    hyperv = 1; i_uvlocked = 0; restart(&bk_inteltune); CHECK(!said(L"(VBS)"));
+    i_uvlocked = 1; restart(&bk_inteltune); CHECK(said(L"No undervolt: Windows' security (VBS) may block it") && said(L"leaves that on"));
+    hyperv = 0;
     i_locked = i_uvlocked = 0;
     g_plat.vendor = VENDOR_AMD;
 }
@@ -1347,6 +1372,8 @@ static const GUID EPP0 = { 0x36687f9e, 0xe3a5, 0x4dbf, { 0xb1, 0xdc, 0x15, 0xeb,
                   BOOSTM = { 0xbe337238, 0x0d82, 0x4146, { 0xa9, 0x60, 0x4f, 0x37, 0x49, 0xd4, 0x70, 0xc7 } },
                   HIBER = { 0x9d7815a6, 0x7ee4, 0x497e, { 0x88, 0x88, 0x51, 0x5a, 0x05, 0xf0, 0x23, 0x64 } },
                   HINT = { 0x619b7505, 0x003b, 0x4e82, { 0xb7, 0xa6, 0x4d, 0xd2, 0x9c, 0x30, 0x09, 0x71 } },
+                  LATEPP = { 0x4b70f900, 0xcdd9, 0x4e66, { 0xaa, 0x26, 0xae, 0x84, 0x17, 0xf9, 0x81, 0x73 } },
+                  LATEPP1 = { 0x4b70f900, 0xcdd9, 0x4e66, { 0xaa, 0x26, 0xae, 0x84, 0x17, 0xf9, 0x81, 0x74 } },
                   INCTHR = { 0x06cadf0e, 0x64ed, 0x448a, { 0x89, 0x27, 0xce, 0x7b, 0xf9, 0x0e, 0xb3, 0x5d } },
                   THRMAX = { 0xbc5038f7, 0x23e0, 0x4960, { 0x96, 0xda, 0x33, 0xab, 0xaf, 0x59, 0x35, 0xec } };
 
@@ -1588,12 +1615,23 @@ static void test_moves(void)
     wp_write_owned(&GUID_SUB_PROCESSOR_, &EPP1, 33, 33, e);
     wp_commit();
     CHECK(pw(&EPP0)[0] == 33 && pws(&EFF, &EPP0)[0] == 70 && journal() == 0);
-    /* input and app starts under AutoTDP */
+    /* input and app starts under AutoTDP. The hint's EPP is the one in force, never the 0 that asks for speed */
     pw(&HINT)[0] = 99;
     wp_latency_hint(1);
-    CHECK(pw(&HINT)[0] == 0);
+    CHECK(pw(&HINT)[0] == 0 && pw(&LATEPP)[0] == 70 && pw(&LATEPP)[1] == 70);       /* the power mode's own 70 counts */
+    wp_set_epp(-1, 50); CHECK(pw(&LATEPP)[0] == 50 && pw(&LATEPP1)[1] == 50);
+    wp_set_epp(-1, 80); CHECK(pw(&LATEPP)[0] == 80 && pw(&LATEPP1)[1] == 80);
     wp_latency_hint(0);
-    CHECK(pw(&HINT)[0] == 99);
+    CHECK(pw(&HINT)[0] == 99 && pw(&LATEPP)[0] == 0 && pw(&LATEPP1)[1] == 0);
+    wp_write_owned(&GUID_SUB_PROCESSOR_, &EPP0, 33, 33, e); wp_write_owned(&GUID_SUB_PROCESSOR_, &EPP1, 33, 33, e); wp_commit();
+    CHECK(journal() == 0);
+    /* Windows' own profile has another EPP than the plan: the row says so once that is seen twice, and no longer than it is so */
+    wchar_t b[96];
+    set("power.epp", 50); e->sub = NULL; gm_asked = 0;
+    wp_epp_seen(0); CHECK(!e->sub && !gm_asked); wp_epp_seen(50); wp_epp_seen(0); CHECK(!e->sub);
+    wp_epp_seen(1); CHECK(e->sub && gm_asked == 1); e->sub(e, b, 96); CHECK(wcsstr(b, L"Game Mode puts 1 %")); wp_epp_seen(20); e->sub(e, b, 96); CHECK(wcsstr(b, L"used 20 %"));
+    wp_epp_seen(45); CHECK(!e->sub && gm_asked == 1);
+    reset("power.epp");
     set("power.lathint_perf", 50);
     wp_latency_hint(1);
     CHECK(pw(&HINT)[0] == 50);
@@ -1895,7 +1933,16 @@ static void test_cppc(void)
     CHECK(c->reset(c) == 0 && cppc[3] == REQ0 && journal() == 0);
     watch_for(60000);
     CHECK(!w_timer && cppc[0] == REQ0);
-    c->set_max(c, 1000);
+    /* the EPP the cores really have in a game: 128 of 255 is the plan's 50 %, 0 is what costs the most */
+    ph_ctl *e = ph_ctl_find("power.epp");
+    set("power.epp", 50); e->sub = NULL; c->set_max(c, 1000);
+    for (int i = 0; i < 8; i++) cppc[i] = (cppc[i] & 0xFFFFFFull) | 128u << 24;
+    auto_on = 1; watch_for(200000); CHECK(!e->sub);
+    cppc[3] &= 0xFFFFFFull; watch_for(60000); CHECK(!e->sub); watch_for(130000); CHECK(e->sub);
+    cppc[3] |= 128u << 24; watch_for(130000); CHECK(!e->sub);
+    auto_on = 0; cppc[3] &= 0xFFFFFFull; watch_for(200000); CHECK(!e->sub);         /* outside a game it does not matter */
+    reset("power.epp");
+    for (int i = 0; i < 8; i++) cppc[i] = (cppc[i] & 0xFFFFFFull) | (REQ0 & ~0xFFFFFFull);
     bk_amd.shutdown();
     CHECK(cppc[5] == REQ0);
 }
