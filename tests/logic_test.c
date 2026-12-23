@@ -744,11 +744,17 @@ static void test_tdp_clk(void)
     ph_ctl_apply(tdp, 12000);
     CHECK(hw_tdp == 5000 && !tdp->get(tdp, &v) && v == 12000 && !boost->get(boost, &w) && w == 12000);
     ph_ctl_reset(tdp);
-    /* the write that lets go is refused: said so, tried again by the watch, and "all of the TDP" is no way around */
+    /* all of the TDP: the firmware's PL2 above it does not count, the user's own does */
+    CHECK(d->set_max(d, d->max_mhz) == 0 && hw_tdp == FACTORY_W && hw_boost == FACTORY_W);
+    ph_ctl_apply(boost, 25000);
+    CHECK(d->set_max(d, d->max_mhz) == 0 && hw_tdp == FACTORY_W && hw_boost == 25000);
+    ph_ctl_reset(boost);
+    d->set_max(d, 5000);
+    /* the write that lets go is refused: said so, and tried again by the watch */
     msr_fail = 1;
     CHECK(d->reset(d) != 0 && hw_tdp == 5000 && !tdp->get(tdp, &v) && v == 15000);
     msr_fail = 1;
-    CHECK(d->set_max(d, d->max_mhz) != 0 && hw_tdp == 5000 && watched);
+    CHECK(d->reset(d) != 0 && hw_tdp == 5000 && watched);
     msr_fail = 1;
     now_ms += 5000;
     bk_intel.tick();

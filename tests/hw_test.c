@@ -1080,6 +1080,22 @@ static void test_tdp_clk(void)
     CHECK(!ph_tdp_clk());
     set("cpu.tdp", 15000);
     CHECK(ph_tdp_clk() && d->set_max(d, 6000) == 0 && all_limits(6000) && d->reset(d) == 0 && all_limits(15000));
+    reset("cpu.tdp");
+    /* chips that do not tell their limits: what they are rated for counts until the user sets one, and is what they go back to */
+    smu_fam = AF_VANGOGH;
+    memcpy(smu_v, smu_factory, sizeof smu_v);
+    restart(&bk_amd);
+    CHECK(ph_tdp_clk() == d && d->max_mhz == 15000 && d->rated && !t->active);
+    CHECK(d->set_max(d, 7000) == 0 && all_limits(7000) && d->reset(d) == 0 && all_limits(15000));
+    CHECK(d->set_max(d, 6000) == 0);
+    bk_amd.shutdown();
+    CHECK(all_limits(15000));
+    restart(&bk_amd);
+    set("cpu.tdp", 9000);
+    CHECK(d->max_mhz == 9000 && !d->rated && d->set_max(d, 20000) == 0 && all_limits(9000));
+    d->reset(d);
+    reset("cpu.tdp");
+    smu_fam = AF_PHOENIX;
     auto_on = 0;
     bk_amd.shutdown();
     windows_restarts();

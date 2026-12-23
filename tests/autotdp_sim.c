@@ -113,6 +113,9 @@ int testclk_running(void) { return 0; }
 void ui_toast(const wchar_t *m) { (void)m; }
 void cfg_set_int(const char *s, const char *k, int v) { (void)s; (void)k; (void)v; }
 void cfg_mark_dirty(void) {}
+int ui_set(void) { return 0; }
+int cfg_dc_edit(ph_ctl *c, int set, int32_t v) { (void)set; c->val = v; c->active = 1; return c->set ? c->set(c, v) : 0; }
+void cfg_dc_clear(ph_ctl *c, int set) { (void)set; c->val = c->def; c->active = 0; }
 ph_ctl *ph_tdp_ctl(void) { return NULL; }
 
 /* the session log: rows counted, the last one kept */
@@ -1410,8 +1413,8 @@ static int kept(void)
 
     dom_start(&dc, &cpu_clk);
     dom_start(&dg, &gpu_clk);
-    dom_limits(&dc, 0, 0);
-    dom_limits(&dg, 0, 0);
+    dom_limits(&dc, 0, 0, &ctls[K_CPUMAX]);
+    dom_limits(&dg, 0, 0, &ctls[K_GPUMAX]);
     kn_setup();
     kn_sync();
     for (int i = 0; i < 40; i++) {

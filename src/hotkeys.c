@@ -200,7 +200,7 @@ static int target_of(const ph_ctl *t, int32_t i)
     int v = 0;
     if (i < 0 || i > last_choice(t)) return 0;
     for (const wchar_t *s = t->choices[i]; *s >= L'0' && *s <= L'9'; s++) v = v * 10 + (*s - L'0');
-    return v ? v : i == last_choice(t) ? -1 : 0;
+    return v ? v : !lstrcmpW(t->choices[i], L"Custom") ? -1 : 0;
 }
 
 /* 30, 40, 60, then the refresh rate */
