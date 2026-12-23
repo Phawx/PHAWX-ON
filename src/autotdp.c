@@ -1237,8 +1237,9 @@ static void tr_step(uint64_t now, float low1)
     tr_end(keep && held, !held, now);
 }
 
-/* What fewer cores, a higher EPP or a slower uncore save is tried, one at a time: the clocks go on following the frame rate meanwhile, so that the power before and
-   after is for the same frames. */
+/* What fewer cores, a higher EPP and a slower uncore save is tried all at once first, then one at a time.
+   The clocks go on following the frame rate meanwhile, so that the power before and after is for the
+   same frames. */
 static int lean(int *to, int with_p)
 {
     int n = 0;
@@ -1246,8 +1247,10 @@ static int lean(int *to, int with_p)
         const knob *k = &kn[i];
         to[i] = k->cur;
         if (!k->on || (i == KN_CORE0 && !g_plat.hybrid && dc.d && dc.cur > dc.base + dc.step)) continue;
-        int v = i == KN_CORE0 ? g_plat.hybrid ? k->n / 2 : k->n * 3 / 4 :
-                i == KN_CORE1 ? !with_p ? k->cur : dc.d && dc.cur > dc.base + 2 * dc.step ? 1 : k->limit : i == KN_UNC ? k->limit + k->step / 200 * 100 : k->limit;
+        int v = k->limit;
+        if (i == KN_CORE0) v = g_plat.hybrid ? k->n / 2 : k->n * 3 / 4;
+        else if (i == KN_CORE1) v = !with_p ? k->cur : dc.d && dc.cur > dc.base + 2 * dc.step ? 1 : v;
+        else if (i == KN_UNC) v += k->step / 200 * 100;
         if (kn_dir(k) < 0) { v = IMAX(v, k->limit); if (v >= k->cur) continue; }
         else if (v <= k->cur) continue;
         to[i] = v;
