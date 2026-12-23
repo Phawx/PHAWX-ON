@@ -4,34 +4,34 @@ This version fixes what an independent review of 1.8 found, seen from a handheld
 
 Changes without asking, please read
 - **AutoTDP's target, if you never picked one,** is no longer the full refresh rate. It is the highest whole part of it up to 60 FPS: 60 on a 120 Hz screen, 48 on 144 Hz, 45 on 90 Hz. For the full rate pick *Refresh rate* under *Target*. A target that you picked stays.
-- **Your own max clocks count while AutoTDP runs.** *CPU max clock* and *GPU max clock* on the Quick page are the most that it may use now; 1.8 passed over them. If a game no longer reaches its target, the status says so: set them back to *No limit*.
+- **Your own max clocks count while AutoTDP runs.** *CPU max clock* and *GPU max clock* on the Quick page are the most that it may use now. If a game no longer reaches its target, set them back to *No limit*.
 - **EPP under AutoTDP starts at 50, not at 0.** 0 is used only while it gives more frames. *EPP while AutoTDP runs* (advanced) has the old way.
 - **No bursts above your TDP while AutoTDP holds a game,** unless you set *Boost TDP* or *Boost above the TDP* yourself.
-- **Fewer or other cores.** On hybrid Intel CPUs with four or more E-cores AutoTDP may let all P-cores sleep. On other CPUs at least half of the cores stay awake (it was two).
-- **Your limits are held in games on battery.** When the maker's software keeps changing the TDP there, Phawx ON keeps putting yours back. *Keep my limits in games* can be *Off*, *On battery* or *Always*.
+- **Fewer or other cores.** On hybrid Intel CPUs with four or more E-cores AutoTDP may let all P-cores sleep. On CPUs with one kind of core at least half of them stay awake (it was two).
+- **Your limits are held in games on battery.** Phawx ON keeps putting yours back when the maker's software changes the TDP. *Keep my limits in games* turns that off.
 - **TDP presets** start at 8, 12 and 17 W in place of 8, 15 and 25. One that you set yourself stays.
 - **A game's profile stays while the game runs,** also with a chat, a launcher or another small window in front. *Keep a game's profile* off brings the old way back.
 - **An undervolt of an NVIDIA or Arc card also lowers its top clock** by the same step, so it cannot end as an overclock.
 - *Hibernate if it wakes by itself* is *Hibernate if nobody is there* now, with a time. If it was on, it is set to 2 minutes.
-- Where AutoTDP settled in each game is learned anew. A top clock that *Test clocks* of 1.8 stored for an integrated GPU is not used any more: run the test again.
+- A top clock that *Test clocks* of 1.8 stored for an integrated GPU is not used any more: run the test again.
 
 AutoTDP
-- **It goes straight to the clocks that a frame needs,** from the time the CPU and the GPU worked on it, instead of going down step by step. In our simulations it draws 3 to 16 % less than 1.8 at the same target on most chips, and settles in about 10 seconds instead of 40. A few cases draw a little more.
+- **It goes straight to the clocks that a frame needs,** instead of going down step by step. In our simulations it draws 3 to 16 % less than 1.8 at the same target on most chips, and settles in about 10 seconds instead of 40. A few cases draw a little more.
 - New: targets of 30, 40 and 60 FPS, a button for the next lower target when one is out of reach, and *Keep these clocks*.
 - A GPU that ignores its clock limit is noticed, and the TDP is used in its place. A Steam Deck does not tell its TDP: until you set one, it counts as 15 W.
 
 Sleep
-- New: a **Sleep page**. What the last sleep used, how deep it was, what woke the PC, and *Fix standby drain*, one switch for what stops most of it. Below it the devices, drivers, services and programs that may wake the PC or keep it awake, each allowed or blocked.
+- New: a **Sleep page**. What the last sleep used, how deep it was, what woke the PC, and *Fix standby drain*, one switch for what stops most of it. Below it are the devices, drivers, services and programs that may wake the PC or keep it awake, each allowed or blocked.
 - After Modern Standby your limits, undervolts and fan are put back in place too.
 
 Undervolting and Test clocks
-- *Find an undervolt* also tests low clocks, each core alone, jumping clocks and near idle, and offers a value only if the PC then draws less for the same work.
+- *Find an undervolt* also tests light load, changing clocks and near idle, and offers a value only if the PC then draws less for the same work.
 - New: *Cycle the clocks*, a longer check while you play. While an undervolt is in use, processor errors in Windows' log turn it off.
 - Nothing raises your TDP for a test any more. *Test clocks* also shows the best GPU speed per watt.
 
 Power, fans and screens
 - New: *Highest TDP on battery*, one cap for every game, preset and key. *Boost above the TDP*. On Intel a temperature limit, and what slows the chip down.
-- A manual fan goes back to the firmware before sleep, without a temperature, and after Windows restarted. New for four more GPD models (advanced).
+- A manual fan goes back to the firmware before sleep, without a temperature, and after Windows restarted. Four more GPD models have fan rows (advanced).
 - The ROG Ally plugin also runs on the ROG Xbox Ally.
 
 Menu and settings
@@ -42,9 +42,7 @@ Menu and settings
 
 Known limits
 - On newer AMD handhelds the GPU takes only a fixed clock. Once used (*iGPU clock control*), it stays until the PC sleeps or restarts.
-- A target that does not divide your screen's refresh rate judders without a variable refresh rate: 40 FPS on 60 or 144 Hz, for example.
-- Back to 1.8.0: it reads this version's `phawx.ini`, but takes a target of 30, 40 or 60 FPS for *Custom* with the number last set there, and does not know the new rows.
-- PhawxON.exe has grown from about 560 to about 700 KB.
+- Back to 1.8.0: it reads this version's `phawx.ini`, but takes a target of 30, 40 or 60 FPS for *Custom* with the number last set there.
 
 If 1.8 or 1.7 was ended in Task Manager, the first start of this version puts back what it had left behind.
 
