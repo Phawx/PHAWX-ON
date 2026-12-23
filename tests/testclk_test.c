@@ -135,8 +135,9 @@ int ph_winlog(const wchar_t *channel, const wchar_t *query, int max, int (*got)(
     GetSystemTime(&s);
     for (int i = logged ? 0 : 1; i < 2; i++) {
         _snwprintf(x, 512, L"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='%ls' Guid='{c26c4f3c-3f66-4e99-8f8a-39405cfed220}'/>"
-                   L"<EventID>%d</EventID><TimeCreated SystemTime='%04d-%02d-%02dT%02d:%02d:%02d.1234567Z'/></System></Event>", logged == 2 ? L"Display" : L"Microsoft-Windows-WHEA-Logger",
-                   logged == 2 ? 4101 : 19, s.wYear - i, s.wMonth, s.wDay, s.wHour, s.wMinute, s.wSecond);
+                   L"<EventID>%d</EventID><TimeCreated SystemTime='%04d-%02d-%02dT%02d:%02d:%02d.1234567Z'/></System><EventData><Data>%ls</Data></EventData></Event>", logged >= 2 ? L"Display" : L"Microsoft-Windows-WHEA-Logger",
+                   logged >= 2 ? 4101 : 19, s.wYear - i, s.wMonth, s.wDay, s.wHour, s.wMinute, s.wSecond,
+                   logged == 3 ? L"nvlddmkm" : logged == 4 ? L"amdwddmg" : logged == 5 ? L"igfxnd" : L"");
         if (got(ctx, x)) break;
     }
     logged = 0;
@@ -825,6 +826,13 @@ static void odd_chips(void)
         CHECK(wcsstr(toast, k ? L"Graphics driver reset" : L"hardware errors"));
         k_uv.row.sub(&k_uv.row, b, 96); CHECK(k || wcsstr(b, L"hardware errors in Windows' log at"));
     }
+    /* ... only by the reset of its own driver, not of the card's beside it */
+    for (int k = 3; k <= 5; k++) for (int intel = 0; intel < 2; intel++) {
+        k_uv2.vendor = intel ? 0x8086 : 0x1002;
+        uv_chip(); ph_ctl_apply(&k_uv2.row, -50); logged = k; uv_logged(uv_log_since(uv_log_now()));
+        CHECK(uv2_v == (k == 4 + intel ? 0 : -50) && !k_uv2.bad == (k != 4 + intel));
+    }
+    k_uv2.vendor = 0x1002;
     /* ... the iGPU's is blamed for the cores where it is the only one */
     uv_chip(); ph_ctl_apply(&k_uv2.row, -50); uv_logged(UL_CPU_ERR); CHECK(!uv2_v && k_uv2.why == UB_ERRORS);
     two = 0;
@@ -984,7 +992,7 @@ static void sweet(void)
     /* that one is known for what it is, also at the next start; one that the user sets is not */
     CHECK(testclk_sweet(V(T_GM)) && !testclk_sweet(V(T_GM) - 50) && !testclk_sweet(0));
     testclk_register_ctls(); CHECK(testclk_sweet(V(T_GM)));
-    wchar_t w[96]; rows[R_SWEET].sub(&rows[R_SWEET], w, 96); CHECK(wcsstr(w, L"without AutoTDP") && lstrlenW(w) <= 45);
+    wchar_t w[96]; rows[R_SWEET].sub(&rows[R_SWEET], w, 96); CHECK(wcsstr(w, L"not for AutoTDP") && lstrlenW(w) <= 45);
     wchar_t b[64]; rows[R_SWEET].fmt(&rows[R_SWEET], 0, b, 64); CHECK(wcsstr(b, L" MHz"));
     /* a small program beside it is no reason to throw all away, but it is said */
     chip(); m.busy_pct = 4; m.busy_to = 1 << 30; go(); CHECK(V(T_CC) && V(T_GC) && find(L"Another program was at work meanwhile (3"));

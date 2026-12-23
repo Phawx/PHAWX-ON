@@ -635,14 +635,22 @@ static void test_how(void)
     bk_intel.tick();
     CHECK(!wcsstr(sub_of(tdp), L"firmware") && ph_tdp_clk()->max_mhz == 25000);
     second[0] = second[1] = 0;
-    /* insisted on: set again each time, and looked at more often */
+    /* insisted on: set again each time where ours is the lower one, and looked at more often */
+    ph_ctl_apply(tdp, 8000);
     toasts = 0;
     insist = 1;
-    for (int i = 0; i < 40; i++) { msr = 0x00DD80A000DD8050ull; now_ms += 1000; bk_intel.tick(); CHECK(hw_tdp == 25000 && watched == 2); }
+    bk_intel.tick(); CHECK(watched == 1);
+    for (int i = 0; i < 40; i++) { msr = 0x00DD80A000DD8050ull; now_ms += 1000; bk_intel.tick(); CHECK(hw_tdp == 8000 && watched == 2); }
     CHECK(!toasts);
     now_ms += 70000;
     bk_intel.tick(); bk_intel.tick();
     CHECK(watched == 1);
+    /* somebody's lower TDP is not raised by force, also where the bursts beside it are higher */
+    ph_ctl_apply(tdp, 15000);
+    for (int i = 0; i < 40; i++) { msr = 0x00DD80A000DD8050ull; now_ms += 1000; bk_intel.tick(); CHECK(watched == 1); }
+    CHECK(hw_tdp == 10000 && toasts == 1);
+    /* then it goes above ours: that is held off, without waiting for the rest to end */
+    for (int i = 0; i < 40; i++) { msr = 0x00DD80F000DD80E0ull; now_ms += 1000; bk_intel.tick(); CHECK(hw_tdp == 15000); }
     insist = 0;
     ctl_fresh();
 }
@@ -654,13 +662,22 @@ static void test_heat(void)
     int32_t v;
     wchar_t b[64];
     printf("Intel temperature limit\n");
-    CHECK(!(t->flags & CF_HIDDEN) && t->max == 110 && t->min == 47 && t->def == 105 && !t->get(t, &v) && v == 105);
+    CHECK(!(t->flags & CF_HIDDEN) && t->max == 110 && t->min == 47 && t->def == 105 && t->ask == 105 && !t->get(t, &v) && v == 105);
     CHECK(!ph_ctl_apply(t, 80) && tt == ((TT0 & ~0x3F000000ull) | 30u << 24) && watched && tcc_noted);
     /* the firmware puts its own back */
     tt = (tt & ~0x3F000000ull) | 8u << 24;
     now_ms += 5000;
     bk_intel.tick();
     CHECK((tt >> 24 & 0x3F) == 30);
+    /* insisted on where that one is hotter, left alone where it is cooler */
+    now_ms += 70000;
+    bk_intel.tick();
+    insist = 1;
+    for (int i = 0; i < 20; i++) { tt = (tt & ~0x3F000000ull) | 8u << 24; now_ms += 1000; bk_intel.tick(); CHECK((tt >> 24 & 0x3F) == 30 && watched == 2); }
+    for (int i = 0; i < 20; i++) { tt = (tt & ~0x3F000000ull) | 40u << 24; now_ms += 1000; bk_intel.tick(); }
+    CHECK((tt >> 24 & 0x3F) == 40 && watched == 1);
+    insist = 0;
+    tt = (tt & ~0x3F000000ull) | 8u << 24;
     ph_ctl_reset(t);
     CHECK((tt >> 24 & 0x3F) == 8 && !watched && !tcc_noted);
     tt = TT0;

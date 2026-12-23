@@ -5,7 +5,8 @@
      detection and recovery);
    - "Microsoft-Windows-WHEA-Logger" 19: the processor corrected an error of its own; 18: it could not. Event 17
      and the others are about PCI Express and memory modules, which have their own reasons, a Wi-Fi card for one.
-   Only the provider, the number and the time of an event are read.
+   Only the provider, the number and the time of an event are read, and which driver 4101 names: a card's says
+   nothing about the undervolt of the integrated GPU.
 
    The log is read from its newest entry backwards until one is older than the last look, so it costs next to
    nothing: every five minutes while an undervolt is in force, and a few seconds after the screen changed. */
@@ -62,7 +63,13 @@ static int got(void *ctx, const wchar_t *xml)
     p = wcsstr(xml, L"<EventID");
     if (!p || !(p = wcschr(p, L'>'))) return 0;
     int n = number(&p);
-    if (!lstrcmpiW(name, L"Display") && n == 4101) l->bits |= UL_RESET;
+    if (!lstrcmpiW(name, L"Display") && n == 4101) {
+        static const struct { wchar_t head[5]; int bit; } of[] = { { L"nvl", UL_NV }, { L"amd", UL_AMD }, { L"ati", UL_AMD }, { L"igfx", UL_INTEL }, { L"igd", UL_INTEL } };
+        int bit = UL_RESET;
+        if (part(xml, L"<Data>", t, 64)) t[0] = 0;
+        for (int i = 0; i < PH_ARRAY(of); i++) if (!_wcsnicmp(t, of[i].head, (size_t)lstrlenW(of[i].head))) bit = of[i].bit;
+        l->bits |= bit;
+    }
     if (!lstrcmpiW(name, L"Microsoft-Windows-WHEA-Logger") && (n == 18 || n == 19)) l->bits |= UL_CPU_ERR;
     return 0;
 }

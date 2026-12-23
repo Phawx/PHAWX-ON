@@ -338,6 +338,8 @@ int smu_pm_refresh(void)
     return pm_xfer();
 }
 
+int smu_pm_now(void) { return pm_ok ? pm_xfer() : -1; }
+
 int smu_pm_get(int field, float *v)
 {
     int rv = fam == AF_RAVEN || fam == AF_PICASSO || fam == AF_DALI;

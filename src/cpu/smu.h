@@ -37,6 +37,7 @@ int      smu_gfx_top(void);                /* the highest iGPU clock AMD rates t
 int      smu_pm_ok(void);
 int      smu_tctl(int *celsius);     /* Tctl from the SMN thermal register, without the PM table */
 int      smu_pm_refresh(void);
+int      smu_pm_now(void);           /* the same, but anew however fresh it is */
 int      smu_pm_get(int field, float *v);
 int      smu_pm_cores(float *ghz, float *celsius, int max);   /* per-core arrays of known tables: count, or -1 */
 

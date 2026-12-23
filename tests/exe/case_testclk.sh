@@ -29,6 +29,11 @@ cyc() { testclk "Cycle the clocks"; ctl nav 3; ctl nav 4; sleep 4; }
 start; cyc; shot cycle; is "it runs" "$(log 'cycling: CPU')" 1; ok "a low clock limit" [ "$(freqcap)" -gt 0 ] ; f=$(freqcap); is "with its undervolt" "$(uv)" -5; is "and TDP" "$(pl1)" 9
 ctl toggle; sleep 14; ok "the next clock" [ "$(freqcap)" -gt "$f" ]; ctl toggle; sleep 1; shot stoprow; ctl nav 4; sleep 2; shot cycled
 is "stopped" "$(log 'cycling: ended')" 1; is "clock limit" "$(freqcap)" 0; is "undervolt" "$(uv)" -5; quit; is "journal keys left" "$(journal)" 0
+echo "profiles and saving go on meanwhile"
+ini "[global]" "app.migrated=1" "app.profiles=1" "cpu.tdp=20000" "cpu.uv=-5" "ask.cpu.uv=1" "[game:game1.exe]" "cpu.tdp=8000"
+start; cyc; ctl toggle; sleep 0.6; app game1; front game1; is "a game's profile" "$(pl1)" 8; ctl close game1; app browser; front browser; is "ends with the game" "$(pl1)" 20
+ctl hk 3; sleep 3; is "a change is saved" "$(pl1) $(cfg global cpu.tdp)" "19 19000"; is "and it still runs" "$(log 'cycling: CPU') $(log 'cycling: ended')" "2 1"; quit
+ini "[global]" "app.migrated=1" "cpu.tdp=9000" "cpu.uv=-5" "ask.cpu.uv=1"
 start; cyc; kill_app; start; is "ended in the middle: the undervolt waits" "$(uv) $(cfg global uv.wait)" "0 2"; ctl toggle; sleep 1; shot ended; quit
 echo "what the test of 1.7.0 left"
 factory; ini "[global]" "app.migrated=1" "auto.cpuceil=2000" "auto.cpufloor=1400" "auto.uncfloor=900" "tc.result=2000 0 0 6400"

@@ -1744,8 +1744,7 @@ static void fmt_sweet(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 static int sub_sweet(const ph_ctl *c, wchar_t *b, int n)
 {
     (void)c;
-    const ph_ctl *r = sweet_row();
-    ph_swprintf(b, n, L"A: %s %d MHz without AutoTDP", r ? r->label : L"", rec.hi);
+    ph_swprintf(b, n, L"A: %d MHz, not for AutoTDP", rec.hi);
     return TONE_DIM;
 }
 static int act_sweet(ph_ctl *c, int32_t v) { (void)c; (void)v; return sweet_set(rec.hi); }

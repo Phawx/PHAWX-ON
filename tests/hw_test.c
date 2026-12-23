@@ -341,7 +341,7 @@ int smu_has(int s)
     return s != S_MAX_GFXCLK && s != S_MIN_GFXCLK && s < S_POWER_SAVING;
 }
 int smu_gfx_top(void) { return 2800; }
-static int32_t smu_most = 1 << 30;   /* the chip takes no more than this */
+static int32_t smu_most = 1 << 30, smu_least;   /* the chip takes no more than this, and as a power limit no less */
 static int32_t smu_tab[S_COUNT];     /* the power table, only as new as the last transfer */
 static int deny = -1;                /* a message this chip never takes */
 static int sfail, slost, co_bad;     /* so many messages are refused, or done without an answer; the core (from 1) that takes no count */
@@ -354,10 +354,13 @@ int smu_set(int s, uint32_t v)
     if (s == S_CO_PER && co_bad && v >> 20 == (uint32_t)co_bad - 1) return -1;
     if (s == S_CO_ALL) for (int i = 0; i < 8; i++) smu_co_of[i] = (int)(v << 12) >> 12;
     if (s == S_CO_PER) { co_last = (int)(v >> 20); co_val = (int16_t)v; if (v & 0xF0000) co_junk = 1; if (v >> 20 > 7) return 0; smu_co_of[v >> 20] = (int16_t)v; smu_n++; return 0; }
-    smu_v[s] = (int32_t)v < smu_most ? (int32_t)v : smu_most; smu_n++; return 0;
+    smu_v[s] = (int32_t)v < smu_most ? (int32_t)v : smu_most; smu_n++;
+    if (s <= S_APU_SLOW_LIMIT && smu_v[s] < smu_least) smu_v[s] = smu_least;
+    return 0;
 }
 int smu_pm_ok(void) { return table; }
 int smu_pm_refresh(void) { memcpy(smu_tab, smu_v, sizeof smu_v); return table ? 0 : -1; }
+int smu_pm_now(void) { return smu_pm_refresh(); }
 int smu_tctl(int *c) { *c = 50; return 0; }
 int smu_pm_cores(float *g, float *c, int max) { return -1; }
 int smu_pm_get(int f, float *v)
@@ -578,7 +581,9 @@ static void test_amd_new(void)
     /* a run that was ended left it low */
     d->set_max(d, 500);
     restart(&bk_amd);
-    CHECK(smu_v[S_GFX_CLK] == 2800 && journal() == 0);
+    CHECK(smu_v[S_GFX_CLK] == 2800 && journal());               /* still fixed, and known to be */
+    bk_amd.resume();
+    CHECK(journal() == 0);
     set("gpu.igpufix", 1);
     ph_gpu_clk()->refused(ph_gpu_clk());
     CHECK(!ph_gpu_clk() && !t->active && (r->flags & CF_HIDDEN));
@@ -1282,6 +1287,66 @@ static void test_amd_how(void)
     windows_restarts();
 }
 
+/* ten minutes in a game: how often the timer fires, and what goes to the chip; every ms somebody else writes stapm, 0 = never */
+static int wakes, sends;
+static void play(int every, int stapm)
+{
+    uint64_t end = now_ms + 600000, next = now_ms + (uint64_t)every;
+    int n = smu_n;
+    for (wakes = 0; now_ms < end; wakes++) {
+        uint64_t t = now_ms + w_timer;
+        for (; every && next <= t; next += (uint64_t)every) { now_ms = next; firmware(stapm, stapm + 12000, stapm + 7000); }
+        now_ms = t;
+        ph_watch_tick(WT_TIMER);
+    }
+    sends = smu_n - n;
+}
+
+/* "Keep my limits in games": on battery by itself, only against a higher value, and for nothing where nobody fights */
+static void test_keep(void)
+{
+    printf("AMD: limits held against the maker's software\n");
+    ph_ctl *k = ph_ctl_find("cpu.keep");
+    CHECK(k && k->type == CT_CHOICE && k->def == 2 && !lstrcmpW(k->choices[0], L"Off") && !lstrcmpW(k->choices[1], L"Always") && !lstrcmpW(k->choices[2], L"On battery"));
+    int free_wakes = 0;
+    /* who writes: nobody; nobody, but the chip takes no more than 28 W, or no less than 8; one higher value; one lower, on battery and on the charger */
+    static const struct { int most, least, tdp, every, stapm; } c[] = {
+        { 1 << 30, 0, 9000, 0, 0 }, { 28000, 0, 35000, 0, 0 }, { 1 << 30, 8000, 5000, 0, 0 }, { 1 << 30, 0, 9000, 4000, 28000 }, { 1 << 30, 0, 20000, 4000, 9000 },
+    };
+    for (int ac = 0; ac < 2; ac++) for (int keep = 0; keep < 3; keep++) for (int i = 0; i < PH_ARRAY(c); i++) {
+        g_plat.on_ac = ac;
+        memcpy(smu_v, smu_factory, sizeof smu_v);
+        now_ms += 60000;
+        restart(&bk_amd);
+        watch_for(60000);
+        front = on_screen = 1;
+        smu_most = c[i].most; smu_least = c[i].least;
+        set("cpu.keep", keep);
+        set("cpu.tdp", c[i].tdp);
+        toast[0] = 0;
+        play(c[i].every, c[i].stapm);
+        int on = keep == 1 || (keep == 2 && !ac);
+        if (!ac && !keep) printf("  case %d, off: %d wake-ups, %d messages\n", i, wakes, sends);
+        if (!ac && keep == 2) printf("  case %d, on battery: %d wake-ups, %d messages\n", i, wakes, sends);
+        if (!i && !keep && !ac) free_wakes = wakes;
+        if (i < 3) CHECK(wakes == free_wakes && sends < 24 && w_timer == 5000);     /* nobody fights: nothing more than without the row */
+        if (!i) CHECK(!sends && all_limits(9000));
+        if (i == 3) CHECK(on ? wakes > 500 && !toast[0] && w_timer == 1000 : wakes <= free_wakes && sends < 30 && wcsstr(toast, L"Keep my limits"));
+        if (i == 4) CHECK(wakes <= free_wakes && sends < 30 && smu_v[S_STAPM_LIMIT] == 9000);     /* a lower one is somebody's wish */
+        /* left alone on the charger; unplugged in the middle of the game, ours counts at the next look */
+        if (i == 3 && ac && keep == 2) { g_plat.on_ac = 0; watch_for(5000); CHECK(smu_v[S_STAPM_LIMIT] == 9000); }
+        smu_most = 1 << 30; smu_least = 0;
+        reset("cpu.tdp"); reset("cpu.keep");
+        front = on_screen = 0;
+        bk_amd.shutdown();
+        windows_restarts();
+    }
+    g_plat.on_ac = 1;
+    memcpy(smu_v, smu_factory, sizeof smu_v);
+    now_ms += 60000;
+    watch_for(60000);
+}
+
 /* the fixed iGPU clock after a driver restart: let go of only where it is seen to have ended */
 static void test_igpu_free(void)
 {
@@ -1305,7 +1370,7 @@ static void test_igpu_free(void)
     ph_igpu_restart(1);
     CHECK(w_timer == 1000);
     watch_for(20000);
-    CHECK(smu_v[S_GFX_CLK] == 2800 && journal() && wcsstr(toast, L"top clock") && !w_timer);
+    CHECK(smu_v[S_GFX_CLK] == 2800 && journal() && wcsstr(toast, L"at 2800 MHz until sleep") && !w_timer);
     /* it does: nothing is sent any more, not on exit either */
     ph_igpu_restart(0);
     gpu_free = 1;
@@ -1340,6 +1405,67 @@ static void test_igpu_free(void)
     ph_set_igpu_reader(NULL);
     smu_new = 0;
     gpu_free = 0;
+    memcpy(smu_v, smu_factory, sizeof smu_v);
+}
+
+static void source(int ac) { g_plat.on_ac = ac; ph_apply_all(0); bk_amd.tick(); }      /* main.c, when the charger comes or goes */
+
+/* where the fixed iGPU clock stands between games: at the top on the charger, at 70 % of it on battery */
+static void test_igpu_rest(void)
+{
+    printf("AMD: the fixed iGPU clock between games\n");
+    static ph_ctl rs = { .key = "radeon.restart", .label = L"Restart GPU driver", .type = CT_ACTION, .flags = CF_ADVANCED };
+    ph_register_ctl(&rs);
+    memcpy(smu_v, smu_factory, sizeof smu_v);
+    smu_new = 1;
+    g_plat.on_ac = 0;
+    now_ms += 60000;
+    restart(&bk_amd);
+    set("gpu.igpufix", 1);
+    ph_clk *d = ph_gpu_clk();
+    CHECK(!smu_v[S_GFX_CLK] && (rs.flags & CF_ADVANCED) && wcsstr(sub_of("gpu.igpuclk"), L"1950 MHz on battery, 2800"));     /* not used yet */
+    auto_on = 1;
+    d->set_max(d, 900);
+    CHECK(smu_v[S_GFX_CLK] == 900 && wcsstr(sub_of("gpu.igpufix"), L"At a fixed clock"));
+    source(1); source(0);
+    CHECK(smu_v[S_GFX_CLK] == 900);                             /* a game is held: AutoTDP's, whatever the charger does */
+    d->reset(d);
+    CHECK(smu_v[S_GFX_CLK] == 1950 && wcsstr(sub_of("gpu.igpufix"), L"At 1950 MHz. Restart GPU driver"));
+    auto_on = 0;
+    /* what the text names can be pressed */
+    bk_amd.tick();
+    CHECK(!(rs.flags & CF_ADVANCED) && smu_v[S_GFX_CLK] == 1950);
+    /* the charger, and back; also while AutoTDP waits for the next game */
+    for (int i = 0; i < 2; i++) {
+        auto_on = i;
+        source(1); CHECK(smu_v[S_GFX_CLK] == 2800);
+        source(0); CHECK(smu_v[S_GFX_CLK] == 1950);
+    }
+    auto_on = 0;
+    /* a clock of the user's own stays, on both; Default is the one between games again */
+    set("gpu.igpuclk", 2500);
+    source(1); CHECK(smu_v[S_GFX_CLK] == 2500);
+    source(0); CHECK(smu_v[S_GFX_CLK] == 2500);
+    d->set_max(d, 700); d->reset(d); CHECK(smu_v[S_GFX_CLK] == 2500);
+    reset("gpu.igpuclk"); CHECK(smu_v[S_GFX_CLK] == 1950);
+    /* the program was ended in a game */
+    d->set_max(d, 500);
+    restart(&bk_amd);
+    CHECK(smu_v[S_GFX_CLK] == 1950 && journal());
+    source(1); CHECK(smu_v[S_GFX_CLK] == 2800);
+    /* sleep ends it, and nothing brings it back by itself */
+    bk_amd.resume();
+    smu_v[S_GFX_CLK] = 0;
+    source(0);
+    CHECK(!smu_v[S_GFX_CLK] && (rs.flags & CF_ADVANCED) && journal() == 0);
+    /* at the exit it is the highest: nobody is there to raise it on the charger */
+    set("gpu.igpufix", 1);
+    d->set_max(d, 800); d->reset(d); CHECK(smu_v[S_GFX_CLK] == 1950);
+    bk_amd.shutdown();
+    CHECK(smu_v[S_GFX_CLK] == 2800 && journal() == 0);
+    reset("gpu.igpufix");
+    g_plat.on_ac = 1;
+    smu_new = 0;
     memcpy(smu_v, smu_factory, sizeof smu_v);
 }
 
@@ -2019,7 +2145,9 @@ int main(void)
     test_amd_new();
     test_amd_old();
     test_amd_how();
+    test_keep();
     test_igpu_free();
+    test_igpu_rest();
     test_co_cores();
     test_intel();
     test_plan();

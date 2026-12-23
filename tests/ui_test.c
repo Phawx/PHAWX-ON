@@ -416,6 +416,17 @@ int main(void)
     CHECK(text_w(dc, f_small, L"Blocking lets the PC fall asleep. It stops no wake-up") * 108 / 100 <= pw - 2 * S(PAD) - S(IND));
     CHECK(text_w(dc, f_body, L"11 h, 31% used, then hibernated") * 108 / 100 <= pw - 2 * S(PAD) - S(IND));
 
+    printf("second lines beside a switch, a choice or a value\n");
+    static const struct { const wchar_t *beside, *t; } l2[] = {
+        { NULL, L"At 1950 MHz. Restart GPU driver may end it" }, { NULL, L"At a fixed clock until sleep or a restart" }, { NULL, L"For AutoTDP. Test clocks can check it" },
+        { L"\x2039 On battery\x2039 ", L"When other software sets more" }, { L"1050 to 1850 MHz\x2039  ", L"A: 1850 MHz, not for AutoTDP" },
+        { L"", L"Default: 1950 MHz on battery, 2800 plugged in" },
+    };
+    for (int i = 0; i < PH_ARRAY(l2); i++) {
+        int max = pw - 2 * S(PAD) - S(IND) - S(8) - (l2[i].beside ? text_w(dc, f_body, l2[i].beside) : S(44));
+        if (text_w(dc, f_small, l2[i].t) * 108 / 100 > max) { printf("  \"%ls\": %d of %d\n", l2[i].t, text_w(dc, f_small, l2[i].t) * 108 / 100, max); CHECK(!"fits"); }
+    }
+
     printf("a press never acts on a row that is not on the screen\n");
     for (int i = 0; i < 40; i++) tab[i] = (ph_ctl){ .label = L"Info", .type = CT_INFO, .page = PG_SYSTEM, .order = 100, .flags = CF_TABLE };
     ph_register_ctls(sw, 3); ph_register_ctls(tab, 40);

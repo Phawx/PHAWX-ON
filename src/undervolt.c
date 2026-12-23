@@ -216,8 +216,9 @@ void uv_logged(int bits)
             if (u->now != u->orig && (cpu ? u->load != UL_GPU : u->igpu)) { uv_fail(u, UB_ERRORS); n++; }
         }
     if (n) after_fail(L"Windows logged hardware errors. Undervolt off");
-    for (int i = 0; i < n_uv && (bits & UL_RESET); i++) {
+    for (int i = 0; i < n_uv; i++) {
         ph_uv *u = list[i];
+        if (!(bits & (UL_RESET | (u->vendor == 0x1002 ? UL_AMD : UL_INTEL)))) continue;
         if (u->load != UL_GPU || !u->igpu || u->gone || u->now == u->orig) continue;
         uv_fail(u, UB_DRIVER);
         after_fail(L"Graphics driver reset. The GPU undervolt is off");

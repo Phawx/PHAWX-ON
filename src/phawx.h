@@ -215,7 +215,7 @@ int  ph_take(HANDLE mutex);                    /* 0 = go on; ReleaseMutex afterw
 enum { WT_TIMER, WT_START, WT_SOON, WT_PLAN };
 void ph_watch(void (*look)(void), int on);     /* look every few seconds while on, every second while it is 2; any thread */
 void ph_watch_row(void);               /* there are limits that the maker's software may change: the row that insists on them */
-int  ph_watch_insist(void);            /* it is on and a game runs */
+int  ph_watch_insist(void);            /* it counts now, and a game runs */
 void ph_watch_soon(void);              /* a power setting became active: look as soon as Windows is done with it */
 void ph_watch_plan(void);              /* Windows says that another power plan or mode is active */
 void ph_watch_tick(int why);           /* main thread */
@@ -292,7 +292,7 @@ void uv_no_effect(ph_uv *u, int none);
 void uv_logged(int bits);           /* UL_RESET, UL_CPU: found in Windows' log while undervolts are in force */
 void uv_hint_show(void);            /* the line below Power use */
 /* the first signs of too little voltage, in Windows' System log (uvlog.c) */
-enum { UL_RESET = 1, UL_CPU_ERR };
+enum { UL_RESET = 1, UL_CPU_ERR, UL_NV = 4, UL_AMD = 8, UL_INTEL = 16 };     /* a graphics driver's reset: UL_RESET where it is not said whose */
 uint64_t uv_log_now(void);
 int  uv_log_since(uint64_t t);      /* the bits of what was logged since then */
 void uv_log_watch(int on);          /* look now and then; 2: and forget what was logged until now, which a test did. Main thread */
