@@ -53,8 +53,8 @@ signed by namazso, or ship your own (test-signed, needs test mode) driver build.
   **Write whitelist (only these!):** `0x601 VR_CURRENT_CONFIG, 0x610 PKG_POWER_LIMIT,
   0x150 OC_MAILBOX, 0x607 VR_MAILBOX_INTERFACE, 0x608 VR_MAILBOX_DATA, 0x1A4 MISC_FEATURE_CONTROL`.
   → PL1/PL2 (0x610) and undervolt (0x150) writes are supported. **HWP 0x774, PP0 0x638,
-  TURBO_RATIO 0x1AD, POWER_CTL 0x1FC, PERF_CTL 0x199, CONFIG_TDP 0x648-B, TEMP_TARGET 0x1A2 are NOT
-  writable via IntelMSR** → unavailable with stock modules (would need an additional signed module).
+  TURBO_RATIO 0x1AD, POWER_CTL 0x1FC, PERF_CTL 0x199, CONFIG_TDP 0x648-B are NOT
+  writable via IntelMSR** → unavailable with stock modules (would need an additional signed module). The shipped 0.2.12 also writes 0x1A2 and reads 0x64F.
 - **IntelMCHBAR.p** — `ioctl_get_mchbar_addr()→out[addr]`, `ioctl_read_dword(off)`,
   `ioctl_read_qword(off)`. **Read-only** (no MMIO write exposed). MCHBAR discovered from PCI 0:0.0
   off 0x48/0x4C, `&0x3FFFFFF8000`, size 32K/64K/128K by codename. So RAPL MMIO **writes** (PL via
@@ -95,7 +95,7 @@ custom driver for advanced writes and fall back to IntelMSR/AMDFamily17 whitelis
 
 **Verdict on "can PawnIO do everything?"** Via *stock* modules: PL1/PL2 (0x610), Intel undervolt
 (0x150), AMD CpbDis/P-state/CPPC-EPP, AMD SMU (STAPM etc.), EC 0x62/0x66, SuperIO — **yes**. NOT via
-stock modules: Intel HWP/EPP MSR 0x774 write, PP0 0x638, MCHBAR MMIO PL writes, TjMax 0x1A2, arbitrary
+stock modules: Intel HWP/EPP MSR 0x774 write, PP0 0x638, MCHBAR MMIO PL writes, arbitrary
 EC ports → unavailable with stock modules.
 
 ---
