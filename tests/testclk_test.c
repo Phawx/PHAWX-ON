@@ -33,10 +33,12 @@ static struct {
     int uv_deaf, no_mhz, stuck;                                /* it takes the undervolt and ignores it; no clock can be read */
     int uv_ms;                                          /* how long it takes to show */
     int mid_lo, mid_hi;                                 /* where uv_mid counts */
+    int boost, boost_ms;                                /* mW above the TDP that a load may draw when it begins, and how soon that is gone */
+    int cap;                                            /* the TDP that counts is this one, whatever the row says: the highest on battery */
     int flat_at;                                        /* ms after which the battery is down to 20 % */
     int mclk;
 } m;
-static double T, work, noise = 1, slow_mw;
+static double T, work, noise = 1, slow_mw, t_load;
 static int kind = -1, sets, resets, ld_core, errors;
 static uint64_t rng = 88172645463325252ull;
 static double nr(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return ((double)(rng >> 11) / 9007199254740992.0 - 0.5) * 2; }
@@ -85,11 +87,12 @@ static double part(double *rate, double *gpu_mw, double scale)
 
 /* the chip slows itself until it is within its limits */
 static int card_held;
+static double limit(void) { double t = m.cap && m.cap < m.tdp ? m.cap : m.tdp; return m.boost ? t + m.boost * exp((t_load - T) / m.boost_ms) : t; }
 static double draw(double *rate)
 {
     double g, p = part(rate, &g, 1), f = 1;
     card_held = 0;
-    for (; f > 0.05 && ((m.real && p > m.tdp) || (m.card_mw && g > m.card_mw)); f -= 0.004) {
+    for (; f > 0.05 && ((m.real && p > limit()) || (m.card_mw && g > m.card_mw)); f -= 0.004) {
         card_held = m.card_mw && g > m.card_mw;
         p = part(rate, &g, f);
     }
@@ -140,7 +143,7 @@ int ph_winlog(const wchar_t *channel, const wchar_t *query, int max, int (*got)(
     return 1;
 }
 
-int  ld_begin(int k, int v, int i) { (void)i; if ((k == LD_GPU || k == LD_GCOPY) && m.no_gpu_load) return -1; kind = k; ld_core = v; errors = 0; work = 1; jumped = 0; bad_ms = 0; return 0; }
+int  ld_begin(int k, int v, int i) { (void)i; if ((k == LD_GPU || k == LD_GCOPY) && m.no_gpu_load) return -1; kind = k; t_load = T; ld_core = v; errors = 0; work = 1; jumped = 0; bad_ms = 0; return 0; }
 double ld_done(void) { return work; }
 void ld_end(void) { kind = -1; }
 void ld_abandon(void) { }
@@ -218,8 +221,9 @@ int cfg_one_set(ph_ctl *c, int side, int *most) { (void)c; (void)side; (void)mos
 void input_menu_open(int o) { (void)o; }
 static int auto_on, auto_starts;
 int autotdp_running(void) { return auto_on; }
-void autotdp_stop(void) { auto_on = 0; }
-int autotdp_start(void) { auto_starts++; auto_on = 1; return testclk_running() ? -1 : 0; }
+static void auto_row(int on);
+void autotdp_stop(void) { auto_on = 0; auto_row(0); }
+int autotdp_start(void) { if (testclk_running()) return -1; auto_starts++; auto_on = 1; auto_row(1); return 0; }
 /* the settings file, and the journal: of the two only what outlives a restart is there after one */
 static struct { char k[48], v[200]; } ini[32];
 static const char *cfg_of(const char *k) { for (int i = 0; i < 32; i++) if (ini[i].k[0] && !strcmp(ini[i].k, k)) return ini[i].v; return ""; }
@@ -292,6 +296,8 @@ ph_clk *ph_mem_clk(void) { return has_mem ? &k_mem : NULL; }
 int ph_gpu_clk_count(void) { return 1; }
 static ph_clk k_unc = { .name = L"u", .min_mhz = 800, .max_mhz = 4000, .step_mhz = 100, .set_max = s_unc, .reset = r_u };
 static int has_unc;
+static ph_clk k_tdp = { .name = L"TDP", .min_mhz = 4000 };
+ph_clk *ph_tdp_clk(void) { k_tdp.max_mhz = m.cap && m.cap < m.tdp ? m.cap : m.tdp; return &k_tdp; }
 ph_clk *ph_cpu_clk(void) { return &k_cpu; }
 ph_clk *ph_gpu_clk(void) { return k_gpu.off ? NULL : &k_gpu; }
 ph_clk *ph_gpu_clk_at(int i) { return i ? NULL : &k_gpu; }
@@ -306,9 +312,10 @@ static int st_turbo(ph_ctl *c, int32_t v) { (void)c; m.own_turbo = v; return 0; 
 static int st_unc(ph_ctl *c, int32_t v) { (void)c; m.own_unc = v; return 0; }
 static int eager_n, eager[8];     /* what was set of the user's EPP and Calm CPU, in that order */
 static int st_eager(ph_ctl *c, int32_t v) { if (eager_n < 8) eager[eager_n++] = (c->type == CT_TOGGLE ? 1000 : 0) + v; return 0; }
-enum { T_CC, T_CF, T_GC, T_GF, T_UC, T_UF, T_FIX, T_TDP, T_CM, T_TURBO, T_UNC, T_EPP, T_CALM, T_TCTL, T_GM, T_N };
+enum { T_CC, T_CF, T_GC, T_GF, T_UC, T_UF, T_FIX, T_TDP, T_CM, T_TURBO, T_UNC, T_EPP, T_CALM, T_TCTL, T_GM, T_ON, T_N };
 static int applied;
 static int st_own(ph_ctl *c, int32_t v) { (void)c; (void)v; applied++; return 0; }
+static int st_on(ph_ctl *c, int32_t v) { (void)c; if (v) return autotdp_start(); autotdp_stop(); return 0; }
 #define SL(k, mx) { .key = k, .type = CT_SLIDER, .max = mx, .set = st_plain }
 static ph_ctl tab[T_N] = {
     SL("auto.cpuceil", 5100), SL("auto.cpufloor", 5100), SL("auto.gpuceil", 2800), SL("auto.gpufloor", 2800), SL("auto.uncceil", 4000),
@@ -318,9 +325,11 @@ static ph_ctl tab[T_N] = {
     { .key = "cpu.turbo_p", .type = CT_SLIDER, .max = 5100, .set = st_turbo }, { .key = "cpu.uncmax", .type = CT_SLIDER, .max = 4000, .set = st_unc },
     { .key = "power.epp", .type = CT_SLIDER, .max = 100, .set = st_eager }, { .key = "power.calm", .type = CT_TOGGLE, .max = 1, .set = st_eager },
     { .key = "cpu.tctl", .type = CT_SLIDER, .min = 45, .max = 100, .set = st_plain },
-    SL("auto.gpumax", 2800),
+    { .key = "auto.gpumax", .label = L"GPU max clock", .type = CT_SLIDER, .max = 2800, .set = st_plain },
+    { .key = "auto.on", .type = CT_TOGGLE, .max = 1, .set = st_on },
 };
 /* the test may only just have allowed this GPU, and its rows are written after this */
+static void auto_row(int on) { tab[T_ON].active = 1; tab[T_ON].val = on; }      /* autotdp.c, notify */
 void autotdp_limits_of_gpu(void) { lim_calls += !k_gpu.off && !tab[T_GC].active && !tab[T_GF].active ? 1 : 100; }
 ph_ctl *ph_ctl_find(const char *k) { for (int i = 0; i < T_N; i++) if (!strcmp(tab[i].key, k)) return &tab[i]; return NULL; }
 ph_ctl *ph_tdp_ctl(void) { return &tab[T_TDP]; }
@@ -411,6 +420,12 @@ static void more(void)
     CHECK(!(rows[R_FORGET].flags & CF_HIDDEN) && (rows[R_HINT].flags & CF_HIDDEN));
     rows[R_FORGET].set(&rows[R_FORGET], 1);
     CHECK(!V(T_GC) && !V(T_CC) && !V(T_CF) && !cfg_of("tc.result")[0] && (rows[R_FORGET].flags & CF_HIDDEN) && testclk_ceil_ok(1, c));
+    /* the TDP in force is the lower one that counts, not the row's: the highest on battery, or the firmware's second limit */
+    chip(); m.heavy = 160; ph_ctl_apply(&tab[T_TDP], 25000); m.cap = 15000; go();
+    CHECK(!V(T_GC) && find(L"the TDP ends it first") && find(L"your TDP of 15 W") && !strncmp(cfg_of("tc.result"), "3 15000 ", 8));
+    chip(); m.cap = 15000; ph_ctl_apply(&tab[T_TDP], 25000); go(); c = V(T_CC);
+    CHECK(c); T += 9000; CHECK(testclk_ceil_ok(0, c)); m.cap = 0; T += 5000; CHECK(!testclk_ceil_ok(0, c));      /* and on the charger there is more */
+    ph_ctl_reset(&tab[T_TDP]);
     /* a TDP that cannot be read: no end of the GPU is known to be its own */
     chip(); m.heavy = 160; tab[T_TDP].flags |= CF_HIDDEN; go(); tab[T_TDP].flags = 0;
     CHECK(!V(T_GC) && V(T_CC) && find(L"cannot be read"));
@@ -624,6 +639,10 @@ static void from_170(void)
         { "5100 2800 0 6400",    0,    1400, 0,    0,   0,    0,    0,    0,   1 },     /* no end found, a floor only */
         { "4600 2200 0 6400",    4000, 1400, 1800, 700, 4000, 1400, 1800, 700, 0 },
         { "2 15000 20261222 1400 2000 0 0 0 0 6400 0 g", 2000, 1400, 0, 0, 2000, 1400, 0, 0, 0 },
+        /* an iGPU's top clock of 1.8.0 is where the TDP had ended it: not used, so not shown. A card's was its own, and one set by hand stays */
+        { "2 15000 20261222 1400 2000 700 1500 0 0 6400 0 g", 2000, 1400, 1500, 700, 2000, 1400, 0, 700, 1 },
+        { "2 15000 20261222 1400 2000 700 1500 0 0 6400 1 g", 2000, 1400, 1500, 700, 2000, 1400, 1500, 700, 0 },
+        { "2 15000 20261222 1400 2000 700 1500 0 0 6400 0 g", 2000, 1400, 1800, 700, 2000, 1400, 1800, 700, 0 },
     };
     wchar_t b[96];
     printf("  results of 1.7.0\n");
@@ -635,7 +654,7 @@ static void from_170(void)
         for (int k = 0; k < 4; k++) CHECK(V(T_CC + k) == to[k] && cfg_get_int("global", tab[T_CC + k].key, 0) == to[k]);
         for (int go = 0; go < 2; go++) {            /* the page goes on saying so, the start does not */
             rows[R_HINT].fmt(&rows[R_HINT], 0, b, 96);
-            CHECK(!wcsstr(b, L"Test again") == !t[i].says);
+            CHECK(!wcsstr(b, L"Test again") == !(t[i].says && t[i].was[1] != ' '));      /* 1.8.0's other results are still there */
             testclk_register_ctls(); CHECK(!testclk_cfg_loaded());
         }
     }
@@ -767,7 +786,7 @@ static void odd_chips(void)
     int offers = 0;
     for (int i = 0; i < 24; i++) {
         SOUND(); m.stop_at = (int)T + 3000 + i * 17000; int at_end = !search(R_FIND) || why != END_USER;
-        if (!at_end) { CHECK(m.uv == 0 && !k_uv.row.active && ((offer->flags & CF_HIDDEN) || (u_seen && u_good <= -50 && cfg_of("uv.found")[0]))); offers += !(offer->flags & CF_HIDDEN); }
+        if (!at_end) { CHECK(m.uv == 0 && !k_uv.row.active && ((offer->flags & CF_HIDDEN) || (u_seen && u_safe <= -50 && cfg_of("uv.found")[0]))); offers += !(offer->flags & CF_HIDDEN); }
         testclk_nav(IN_BACK);
     }
     CHECK(offers > 12);
@@ -811,6 +830,80 @@ static void odd_chips(void)
     two = 0;
 }
 
+static int offered_v(void) { int v = 0; if (!(quick[2]->flags & CF_HIDDEN)) { const wchar_t *p = quick[2]->label; while (*p && (*p < L'0' || *p > L'9')) p++; v = -_wtoi(p); } return v; }
+
+/* what an offer, the user's own value and a known failure are worth once something else goes wrong */
+static void later(void)
+{
+    printf("  undervolts, an offer that waits while something fails\n");
+    two = 0;
+    /* a second search finds no room, or fails sooner and is stopped: the old offer goes */
+    for (int k = 0; k < 4; k++) {
+        uv_chip(); CHECK(search(R_FIND) && offered_v() == -45); testclk_nav(IN_BACK);
+        if (k == 0) m.uv_mid = -15;
+        if (k == 1) { m.uv_idle = -15; m.uv_ms = 5000; }
+        if (k >= 2) { m.uv_mid = -25; m.stop_at = (int)T + (k == 2 ? 62000 : 150000); }
+        CHECK(search(R_FIND) && why == (k < 2 ? END_NOROOM : END_USER)); testclk_nav(IN_BACK);
+        CHECK(offered_v() > -20); begins(0); CHECK(offered_v() > -20);
+    }
+    /* one in use fails its test: the smaller one that the user sets then does not bring the offer back. The next search stops above it */
+    uv_chip(); CHECK(search(R_FIND)); testclk_nav(IN_BACK); m.uv_mid = m.uv_top = -15; ph_ctl_apply(&k_uv.row, -20);
+    CHECK(search(R_UTEST) && why == END_FAILED && !offered_v()); testclk_nav(IN_BACK);
+    ph_ctl_apply(&k_uv.row, -10); CHECK(m.uv == -10 && !k_uv.bad && !offered_v()); begins(0); CHECK(!offered_v());
+    m.uv_mid = m.uv_top = m.uv_light = m.uv_one = -999; CHECK(search(R_FIND) && u_good > -20); testclk_nav(IN_BACK);
+    /* one that has gone wrong further down, but too near to keep a distance from it */
+    uv_chip(); CHECK(search(R_FIND) && offered_v() == -45); testclk_nav(IN_BACK); ph_ctl_apply(&k_uv.row, -55); uv_fail(&k_uv, UB_DRIVER); CHECK(!offered_v());
+    uv_chip(); CHECK(search(R_FIND) && offered_v() == -45); testclk_nav(IN_BACK); ph_ctl_apply(&k_uv.row, -90); uv_fail(&k_uv, UB_DRIVER); CHECK(offered_v() == -45);
+    /* Windows goes down in a game with -20 */
+    uv_chip(); CHECK(search(R_FIND)); testclk_nav(IN_BACK); ph_ctl_apply(&k_uv.row, -20); begins(1); CHECK(!m.uv && !offered_v());
+    ph_ctl_apply(&k_uv.row, -10); quick[1]->set(quick[1], 1); CHECK(m.uv == -10 && !offered_v()); begins(0); CHECK(!offered_v());
+    /* a search that says "no effect" on one row leaves the offer of another alone */
+    uv_chip(); cfg_set_str("global", "uv.found", "cpu.uv -45 -70 -80 3500"); uv_offer(&k_uv2, 0, 0, 0, 0, 0, 0, 0); CHECK(cfg_of("uv.found")[0]);
+
+    /* the user's own -50, which every part has held, while a deeper one is looked at; ended at any time: it stays in use */
+    int offers = 0;
+    for (int i = 0; i < 40; i++) {
+        uv_chip(); ph_ctl_apply(&k_uv.row, -50); m.stop_at = (int)T + 20000 + i * 14000;
+        if (search(R_FIND) && why == END_USER) { CHECK(m.uv == -50 && !k_uv.bad && !find(L"Your own")); offers += offered_v() != 0; CHECK(offered_v() >= -45); }
+        else CHECK(m.uv == -50 && !k_uv.bad);
+        testclk_nav(IN_BACK);
+    }
+    CHECK(offers > 10);
+    /* two values that the short test let through failed: what it says of the next one is no offer */
+    for (int t = 200; t < 700; t += 40) {
+        uv_chip(); m.uv_top = m.uv_mid = m.uv_light = m.uv_one = -999; m.uv_idle = -55; m.uv_ms = 20000; m.stop_at = (int)T + t * 1000;
+        if (search(R_FIND) && why == END_USER && u_bad && u_bad > -180) CHECK(offered_v() >= -50);
+        testclk_nav(IN_BACK);
+    }
+
+    /* a value that froze the PC is not tried again, whatever the searches after it end with, also once an offer was taken */
+    uv_chip(); m.uv_mid = m.uv_top = m.uv_light = m.uv_one = -999; m.uv_idle = -120; m.uv_ms = 3000; m.down = 1;
+    int froze = 0, again = 0;
+    for (int i = 0; i < 9; i++) {
+        int x;
+        if (i % 3 == 1) m.stop_at = (int)T + 150000;
+        int was = uv_failed_at(&k_uv, &x, &x, &x);
+        if (!search(R_FIND)) { froze++; begins(1); int now = uv_failed_at(&k_uv, &x, &x, &x); again += was && now <= was; }
+        else if (offered_v() && i > 5) { quick[2]->set(quick[2], 1); ph_ctl_reset(&k_uv.row); }
+        testclk_nav(IN_BACK); m.stop_at = 0;
+    }
+    printf("  frozen %d times, %d of them by a value that had done it before\n", froze, again);
+    CHECK(!again && froze <= 4);
+
+    /* the draw settles for seconds after a load has begun: a chip that ignores the undervolt is not told to save anything */
+    static const int bo[][2] = { { 10000, 3000 }, { 10000, 8000 }, { 15000, 20000 }, { 5000, 5000 }, { 15000, 8000 }, { 8000, 12000 } };
+    int no = 0, unsure = 0, yes = 0, told = 0;
+    for (int deaf = 0; deaf < 2; deaf++) for (int c = 0; c < PH_ARRAY(bo); c++) for (int i = 0; i < 8; i++) {
+        uv_chip(); m.uv_top = m.uv_mid = m.uv_light = m.uv_one = deaf ? -999 : -105; m.uv_deaf = deaf;
+        tdp0 = m.tdp = 15000; m.boost = bo[c][0]; m.boost_ms = bo[c][1]; rng += (uint64_t)i * 7919 + 1;
+        CHECK(search(R_FIND)); testclk_nav(IN_BACK); tdp0 = 30000;
+        if (deaf) { yes += why == END_FOUND && u_seen > 0; no += why == END_NOEFFECT; unsure += why == END_FOUND && u_seen < 0; }
+        else { told += why == END_FOUND && u_seen > 0; CHECK(why != END_NOEFFECT); }
+    }
+    printf("  a boost that fades: %d of 48 false savings, %d no effect, %d not to be told; a real one is seen in %d of 48\n", yes, no, unsure, told);
+    CHECK(!yes && no >= 40 && told >= 40);
+}
+
 /* the clocks go round while the user plays */
 static void cycles(void)
 {
@@ -824,6 +917,7 @@ static void cycles(void)
         CHECK(rows[R_CYCLE].set(&rows[R_CYCLE], 1) == 0 && testclk_running() && testclk_cycling() && !testclk_open() && !auto_on);
         CHECK(!(rows[R_CYCLE].flags & CF_CONFIRM) && !lstrcmpW(rows[R_CYCLE].label, L"Stop cycling the clocks") && !(rows[R_STOP].flags & CF_HIDDEN));
         CHECK(m.uv == -40);
+        CHECK(V(T_ON) == 1);                        /* what is saved meanwhile says that AutoTDP is on: it only rests */
         if (k == 0) m.stop_at = (int)T + 700000;
         if (k == 1 || k >= 4) { m.uv_idle = -30; m.uv_ms = 90000; m.down = k >= 4; }
         if (k == 2) logged = 0;
@@ -848,6 +942,17 @@ static void cycles(void)
         if (k == 0) { CHECK(rounds >= 1 && wcsstr(toast, L"Cycling stopped")); printf("  %d rounds in 700 s, %ls\n", rounds, toast); }
         if (k == 3) CHECK(wcsstr(toast, L"Battery low"));
         battery = -1; auto_on = 0;
+    }
+    /* a game with a profile of its own comes meanwhile: whether AutoTDP goes on is what that says */
+    for (int on = 0; on < 2; on++) {
+        uv_chip(); ph_ctl_apply(&k_uv.row, -40); auto_on = !on; auto_starts = 0;
+        CHECK(rows[R_CYCLE].set(&rows[R_CYCLE], 1) == 0);
+        ph_ctl *a = &tab[T_ON]; a->val = on; a->active = 1; a->failed = a->set(a, on) != 0;
+        m.stop_at = (int)T + 40000; todo(NULL);
+        MSG x;
+        while (PeekMessageW(&x, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&x);
+        CHECK(!testclk_running() && auto_starts == on && auto_on == on && !a->failed);
+        auto_on = 0;
     }
 }
 
@@ -876,6 +981,10 @@ static void sweet(void)
     chip(); CHECK(rows[1].set(&rows[1], 1) == 0); todo(NULL); MSG x; while (PeekMessageW(&x, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&x);
     CHECK(can_use() && find(L"Without AutoTDP") && btn_sel == 0); testclk_nav(IN_LEFT); testclk_nav(IN_OK); CHECK(!testclk_open() && V(T_GM) == rec.hi);
     ph_ctl_reset(&tab[T_GM]); rec_read(); rows[R_SWEET].set(&rows[R_SWEET], 1); CHECK(V(T_GM) == rec.hi);
+    /* that one is known for what it is, also at the next start; one that the user sets is not */
+    CHECK(testclk_sweet(V(T_GM)) && !testclk_sweet(V(T_GM) - 50) && !testclk_sweet(0));
+    testclk_register_ctls(); CHECK(testclk_sweet(V(T_GM)));
+    wchar_t w[96]; rows[R_SWEET].sub(&rows[R_SWEET], w, 96); CHECK(wcsstr(w, L"without AutoTDP") && lstrlenW(w) <= 45);
     wchar_t b[64]; rows[R_SWEET].fmt(&rows[R_SWEET], 0, b, 64); CHECK(wcsstr(b, L" MHz"));
     /* a small program beside it is no reason to throw all away, but it is said */
     chip(); m.busy_pct = 4; m.busy_to = 1 << 30; go(); CHECK(V(T_CC) && V(T_GC) && find(L"Another program was at work meanwhile (3"));
@@ -960,6 +1069,7 @@ int main(void)
     undervolts();
     after_a_failure();
     odd_chips();
+    later();
     cycles();
     sweet();
     from_170();

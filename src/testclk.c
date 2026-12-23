@@ -1,4 +1,5 @@
 #include "phawx.h"
+#include <math.h>
 
 /* Test clocks: the clocks between which AutoTDP should look on this very machine.
 
@@ -76,6 +77,7 @@ static int nlines, held, btn_sel;
 
 static int can_use(void);
 static void sweet_use(void);
+static int32_t tdp_now(void);
 
 /* what the battery holds, %; 100 where the charger is connected */
 static int charge(void)
@@ -547,6 +549,7 @@ typedef struct { uint8_t how, kind; int16_t core; int mhz, ms; } step;
 typedef struct { int lo, hi, light; unsigned how; int told; } reach;   /* clocks really reached; a bit for each UH_*; told: they could be read */
 
 static ph_uv *u_now;                    /* the row that is tested */
+static int u_short, u_safe;             /* a search: the deepest that held the short test and is above what failed; what an offer may go by, if it is stopped now */
 static int u_good, u_bad, u_mhz, u_core, u_how, u_found, u_own;     /* u_own: the user's own value is too deep */
 static int u_seen, u_mw, u_of;          /* 1 it saves power, -1 that cannot be told; so much, mW, of what was drawn */
 static reach got;                       /* by the value that held */
@@ -623,7 +626,7 @@ static int plan_ms(const ph_uv *u, int all)
 
 static int find_step(const ph_uv *u) { int s = u->stage * 2 / 5 / u->step * u->step; return s > u->step ? s : u->step; }
 
-#define SAVE_MS 13000                   /* both watts, twice */
+#define SAVE_MS 13000                   /* both watts, twice, where they agree at once */
 
 static int uv_time(int find)
 {
@@ -756,12 +759,16 @@ static int uv_walk(ph_uv *u, int v, int safe, int all, int only)
 }
 
 /* Watts for the same work with v and without, in turn, twice: 1 it saves some, 0 it does not, -1 stopped, -2 that cannot
-   be told, 2 it failed. At a clock well above the lowest voltage, where an undervolt has something to take away. */
+   be told, 2 it failed. At a clock well above the lowest voltage, where an undervolt has something to take away.
+   A load that has just begun may draw far more than the TDP for the first seconds, less each moment, and that alone looks
+   like a saving. So the two readings without it have to agree better than the ones with it differ from them; else it goes
+   on, up to SAVE_N readings, and the last four count. */
+#define SAVE_N 14
 static int saves(ph_uv *u, int v, int good)
 {
     ph_clk *d = uv_clk(u);
-    int kind = uv_kind(u), r = 0;
-    double c[4], w[4], idle = 0;
+    int kind = uv_kind(u), r = 0, yes = 0;
+    double c[SAVE_N], e[SAVE_N], idle = 0;
     if (u->unsure) return -2;                       /* one of twelve cores: lost in what the others draw */
     phase = L"measuring the watts";
     InterlockedExchange(&now_mhz, 0);
@@ -773,7 +780,8 @@ static int saves(ph_uv *u, int v, int good)
     if (ld_begin(kind, uv_arg(u), u->igpu)) return -2;
     for (int i = 0; i < 160 && ld_done() <= 0 && !ld_errors() && !over(); i++) Sleep(50);
     rest(500);
-    for (int k = 0; k < 4 && !r; k++) {
+    int k = 0;
+    for (;; k++) {
         uv_trying t = { .find = UT_FIND, .v = v, .good = good, .how = UH_FULL, .all = good == u->orig };
         lstrcpynA(t.key, u->key, (int)sizeof t.key);
         if (k & 1) uv_note_try(&t);
@@ -783,24 +791,28 @@ static int saves(ph_uv *u, int v, int good)
         double t0 = ph_qpc_ms(), w0 = ld_done(), sum = 0;
         int n = 0, all = 0;
         for (; ph_qpc_ms() - t0 < 2300 && !over(); all++) { Sleep(125); double p = power_now(is_card(d)); if (p > 0) { sum += p; n++; } }
-        w[k] = (ld_done() - w0) / (ph_qpc_ms() - t0);
+        double w = (ld_done() - w0) / (ph_qpc_ms() - t0);
         c[k] = n ? sum / n : 0;
+        e[k] = w > 0 ? c[k] / w : 0;
         if (ld_errors()) r = 2;
         else if (over()) r = -1;
-        else if (n * 2 < all || w[k] <= 0) r = -2;
+        else if (n * 2 < all || w <= 0) r = -2;
+        if (r) break;
+        if (k < 3 || !(k & 1)) continue;
+        double a = (e[k - 3] + e[k - 1]) / 2, b = (e[k - 2] + e[k]) / 2, part = 1 - b / a;
+        u_of = (int)((c[k - 3] + c[k - 1]) / 2);
+        u_mw = (int)(part * u_of);
+        ph_log("undervolt test: %s at %d: %.2f %.2f %.2f %.2f W, %.1f %% less for the same work", u->key, v, c[k - 3] / 1000, c[k - 2] / 1000, c[k - 1] / 1000, c[k] / 1000, part * 100);
+        yes = e[k - 2] < a && e[k] < e[k - 1] && (part >= 0.03 || (part >= 0.01 && u_mw >= 200));
+        if (fabs(e[k - 3] - e[k - 1]) <= (yes ? a - b : a * 0.03)) break;
+        if (k + 2 >= SAVE_N) { r = -2; break; }
+        InterlockedExchangeAdd(&all_ms, SAVE_MS / 2);
     }
     ld_end();
     if (d) d->reset(d);
     if (r) return r;
     /* the loaded part is not in the reading at all (perhaps on a Steam Deck's chip) */
-    if (c[0] < idle * 1.2 + 300) return -2;
-    double e[4];
-    for (int k = 0; k < 4; k++) e[k] = c[k] / w[k];
-    double a = (e[0] + e[2]) / 2, b = (e[1] + e[3]) / 2, part = 1 - b / a;
-    u_of = (int)((c[0] + c[2]) / 2);
-    u_mw = (int)(part * u_of);
-    ph_log("undervolt test: %s at %d: %.2f %.2f %.2f %.2f W, %.1f %% less for the same work", u->key, v, c[0] / 1000, c[1] / 1000, c[2] / 1000, c[3] / 1000, part * 100);
-    return e[1] < a && e[3] < e[2] && (part >= 0.03 || (part >= 0.01 && u_mw >= 200));
+    return c[k] < idle * 1.2 + 300 ? -2 : yes;
 }
 
 /* Down until something fails, then the whole test for the last value that held. */
@@ -813,7 +825,7 @@ static void find_uv(void)
     /* it went down in the whole test, which says little about where it ends: from half of that on */
     if (known && all) last_v = u->orig + (known - u->orig) / 2;
 #define NAME(v) do { wchar_t x[24]; uv_text(u, v, x, PH_ARRAY(x)); ph_swprintf(t, PH_ARRAY(t), L"%s %s", u->label, x); what = t; } while (0)
-    u_good = u->orig;
+    u_good = u_short = u_safe = u->orig;
     for (int v = u->orig + s * st; (last_v - v) * s >= 0 && !over(); v += s * st) {
         /* this one took the PC down the last time, or gave wrong results: once is enough */
         if (known && (v - known) * s >= 0) { u_bad = known; u_mhz = mhz; u_how = how; ph_log("undervolt search: %d failed before", known); break; }
@@ -827,9 +839,10 @@ static void find_uv(void)
             u_bad = v;
             /* the log is a little late: it may have been the one before */
             if (u_how == UH_LOG && u_good != u->orig) u_good -= s * st;
+            u_short = u_safe = u_good;
             break;
         }
-        u_good = v;
+        u_good = u_short = u_safe = v;
         short_i++;
         /* does it do anything? Asked early, for a chip that ignores it, and again where the drop may be larger */
         int deep = (v - u->orig) * s;
@@ -837,7 +850,7 @@ static void find_uv(void)
             asked++;
             int e = saves(u, v, v - s * st);
             if (e == -1) return;
-            if (e == 2) { u_bad = v; u_good = v - s * st; u_how = UH_FULL; r = 1; break; }
+            if (e == 2) { u_bad = v; u_good = u_short = u_safe = v - s * st; u_how = UH_FULL; r = 1; break; }
             u_seen = e == 1 ? 1 : e == -2 ? -1 : 0;
             if (!u_seen && asked == 2) { finish(END_NOEFFECT); return; }
         }
@@ -864,7 +877,7 @@ static void find_uv(void)
         if (!r && last) r = uv_walk(u, v, u_good, 1, -1);
         if (r < 0) { if (r == -2) finish(END_NOTHING); return; }
         if (!r) {
-            u_good = v;
+            u_good = u_safe = v;
             held_i = i;
             if (last) break;
             i = (i + bad_i + 1) / 2;
@@ -875,6 +888,9 @@ static void find_uv(void)
         if (i <= held_i) held_i = 0;                    /* another part of it fails here */
         int first = !bad_i;
         bad_i = i;
+        u_short = v - s * st;
+        /* a second one that the short test let through says that its word is worth little here */
+        u_safe = first ? u_short : u->orig + s * st * held_i;
         i = first ? i - 1 : bad_i - held_i <= 1 ? held_i : (held_i + bad_i) / 2;
     }
     if (i <= 0) u_good = u->orig;
@@ -884,7 +900,13 @@ static void find_uv(void)
     NAME(u_found);
     int e = saves(u, u_found, u->orig);
     if (e == -1) return;
-    if (e == 2) { finish(END_NOROOM); return; }
+    if (e == 2) {
+        u_bad = u_found; u_how = UH_FULL; u_mhz = u_core = 0;
+        u_good = u->orig;
+        u_short = u_found - s * st;
+        finish(END_NOROOM);
+        return;
+    }
     u_seen = e == 1 ? 1 : e == -2 ? -1 : 0;
     finish(u_seen ? END_FOUND : END_NOEFFECT);
 #undef NAME
@@ -1036,6 +1058,15 @@ static void rec_read(void)
     rec.gpu[PH_ARRAY(rec.gpu) - 1] = 0;
 }
 
+/* as it is, in 1.8.0's form */
+static void rec_put(void)
+{
+    char t[256], g[96] = "";
+    WideCharToMultiByte(CP_UTF8, 0, rec.gpu, -1, g, sizeof g - 1, NULL, NULL);
+    ph_snprintf(t, sizeof t, "2 %d %d %d %d %d %d %d %d %d %d %s", rec.tdp, rec.date, rec.f[0], rec.c[0], rec.f[1], rec.c[1], rec.f[2], rec.c[2], rec.ram, rec.card, g);
+    cfg_set_str("global", "tc.result", t);
+}
+
 static void rec_write(void)
 {
     char t[256], g[96] = "";
@@ -1054,7 +1085,7 @@ static void rec_write(void)
    GPU says nothing. 1.8.0 also kept an iGPU's where the TDP had made it, which cannot be told any more. */
 int testclk_ceil_ok(int gpu, int mhz)
 {
-    static volatile LONG tdp_now;
+    static volatile LONG tdp;
     static volatile ULONGLONG when;
     if (!rec.ver || mhz <= 0 || mhz != rec.c[gpu != 0]) return 1;
     if (gpu) {
@@ -1064,13 +1095,10 @@ int testclk_ceil_ok(int gpu, int mhz)
     if (!rec.tdp) return 1;
     ULONGLONG t = ph_ms();
     if (!when || t - when > 2000) {
-        ph_ctl *c = ph_tdp_ctl();
-        int32_t v = 0;
-        if (c && (c->active ? (v = c->val, 0) : !c->get || c->get(c, &v))) v = 0;
-        InterlockedExchange(&tdp_now, v);
+        InterlockedExchange(&tdp, tdp_now());
         when = t;
     }
-    return tdp_now <= rec.tdp + rec.tdp / 10 + 500;
+    return tdp <= rec.tdp + rec.tdp / 10 + 500;
 }
 
 static void rows_show(void);
@@ -1086,6 +1114,21 @@ int testclk_cfg_loaded(void)
     char t[256];
     int r[4] = { 0 }, n = 0, gone = 0;
     old_test = 0;
+    if (rec.ver == 2 && !rec.card && rec.c[1]) {
+        /* 1.8.0 took the clock where the TDP ended an iGPU for the end of the chip. It is not used (testclk_ceil_ok), so
+           it is not shown either, unless the user has set another one since. The rest of that test was right */
+        ph_ctl *c = ph_ctl_find("auto.gpuceil");
+        if (c && c->active && c->val == rec.c[1]) {
+            ph_log("test clocks: auto.gpuceil from 1.8.0 dropped");
+            cfg_set_str("global", "auto.gpuceil", NULL);
+            ph_ctl_reset(c);
+            gone = 1;
+        }
+        rec.c[1] = 0;
+        rec_put();
+        rows_show();
+        return gone;
+    }
     if (rec.ver || !cfg_get_str("global", "tc.result", t, sizeof t)) return 0;
     if (!strcmp(t, "1")) { old_test = 1; return 0; }
     const char *p = t;
@@ -1167,11 +1210,17 @@ static int can_use(void)
     return why == END_FOUND;
 }
 
+/* It is for play without AutoTDP, which finds less than that by itself and may need more in a heavy game. So it is
+   remembered that this clock came from here; another one that the user sets binds AutoTDP as well. */
+static volatile LONG sweet_max;
+int testclk_sweet(int mhz) { return mhz > 0 && mhz == sweet_max; }
+
 static int sweet_set(int mhz)
 {
     ph_ctl *c = sweet_row();
     wchar_t t[80];
     if (!c || ph_ctl_apply(c, mhz)) return -1;
+    if (!lstrcmpA(c->key, "auto.gpumax")) { sweet_max = c->val; cfg_set_int("global", "tc.sweetmax", c->val); }
     cfg_mark_dirty();
     ph_swprintf(t, PH_ARRAY(t), L"%s: %d MHz", c->label, (int)c->val);
     ui_toast(t);
@@ -1199,6 +1248,7 @@ static void uv_results(void)
     ph_uv *u = u_now;
     uv_note_try(NULL);
     if (u_own) say(L"Your own value is deeper than what held, so it is off now");
+    if (u && mode == M_UVFIND && u_bad) uv_failed(u, u_bad, u_mhz, u_how);
     if (!u || why == END_NOTHING) return;
     uv_text(u, u_good, a, PH_ARRAY(a));
     uv_text(u, u_bad, b, PH_ARRAY(b));
@@ -1206,23 +1256,25 @@ static void uv_results(void)
     int cut = mode == M_UVFIND && (why == END_USER || why == END_POWER || why == END_SLEEP || why == END_FLAT);
     if (cut) {
         /* as after a freeze: what has held so far is not lost. Without a look at the watts it is not worth much */
-        int v = uv_pick(u, u_good);
-        if (u_good == u->orig) return;
+        int v = uv_pick(u, u_safe);
+        if (u_safe == u->orig) return;
+        uv_text(u, u_safe, a, PH_ARRAY(a));
         say(L"%s held so far, in the short test", a);
         if (v == u->orig || !u_seen) return;
-        uv_offer(u, v, u_good, 0, 0, UH_CUT, 0, 0);
+        uv_offer(u, v, u_safe, 0, 0, UH_CUT, 0, 0);
         uv_text(u, v, a, PH_ARRAY(a));
         say(L"%s is on offer on the Quick page. Better let the search get to its end", a);
         return;
     }
     if (why == END_NOEFFECT) {
         uv_no_effect(u, 1);
-        uv_offer(NULL, 0, 0, 0, 0, 0, 0, 0);
+        uv_offer(u, u->orig, 0, 0, 0, 0, 0, 0);
         uv_text(u, u_found ? u_found : u_good, a, PH_ARRAY(a));
         say(L"With %s and without, the same work takes the same watts: %d.%d W", a, u_of / 1000, u_of / 100 % 10);
         say(u_found ? L"So little less voltage is not worth the risk" : L"This chip may take the command and ignore it");
         return;
     }
+    if (why == END_NOROOM) uv_offer(u, u->orig, 0, 0, 0, 0, 0, 0);  /* also one from an earlier search */
     if (why == END_FOUND || why == END_NOROOM) {
         if (u_good != u->orig) say_held(u, u_good, &got);
         if (u_bad) say(u_how == UH_LOG ? L"%s%s" : L"%s gave wrong results%s", b, w);
@@ -1291,8 +1343,8 @@ static void put_back(void)
     if (c_unc) c_unc->reset(c_unc);
     if (c_mem) c_mem->reset(c_mem);
     /* first what failed, or it is set once more */
-    if (mode == M_UVTEST && why == END_FAILED && u_now) uv_fail(u_now, u_how == UH_LOG ? UB_ERRORS : UB_TEST);
-    if (mode == M_UVFIND && u_now) u_own = uv_proved(u_now, u_good, u_bad);
+    if (mode == M_UVTEST && why == END_FAILED && u_now) { uv_fail(u_now, u_how == UH_LOG ? UB_ERRORS : UB_TEST); uv_failed(u_now, u_bad, u_mhz, u_how); }
+    if (mode == M_UVFIND && u_now) u_own = uv_proved(u_now, u_short, u_bad);
     if (mode == M_CYCLE && why == END_FAILED)
         for (int i = 0; i < u_n; i++) if (u_how != UH_LOG || u_list[i]->load != UL_GPU) uv_fail(u_list[i], u_how == UH_LOG ? UB_ERRORS : UB_TEST);
     if (mode == M_UVTEST || mode == M_UVFIND) uv_hold(0);
@@ -1327,7 +1379,10 @@ static void ended(void)
     if (mode == M_CYCLE) {
         ph_log("cycling: ended (%ld) after %d rounds, %d to %d MHz", (long)why, rounds, seen_lo, seen_hi);
         cycle_over();
-        if (was_auto) { was_auto = 0; autotdp_start(); }
+        /* a profile may have come or gone meanwhile */
+        ph_ctl *a = ph_ctl_find("auto.on");
+        if (a ? a->active && a->val : was_auto) { int r = autotdp_start(); if (a) a->failed = r != 0; }
+        was_auto = 0;
         ui_refresh();
         return;
     }
@@ -1515,18 +1570,26 @@ void testclk_nav(int action)
     }
 }
 
+/* The TDP in force: the row's, or the lower one that counts: the highest on battery, or the firmware's second limit */
+static int32_t tdp_now(void)
+{
+    const ph_ctl *c = ph_tdp_ctl();
+    const ph_clk *d = ph_tdp_clk();
+    int32_t v = 0;
+    if (!c || (c->flags & CF_HIDDEN)) return 0;
+    if (c->active) v = c->val;
+    else if (!c->get || c->get((ph_ctl *)c, &v)) v = 0;
+    return d && !d->rated && (v <= 0 || d->max_mhz < v) ? d->max_mhz : v;
+}
+
 /* The TDP is left as it is: that is what the PC is played at. A low one makes the upper clocks look slow,
    and what it ends is not taken for the chip's end. */
 static void read_tdp(void)
 {
-    ph_ctl *t = ph_tdp_ctl();
-    int32_t v = 0;
-    tdp_low = tdp_at = 0;
-    if (!t || (t->flags & CF_HIDDEN)) return;
-    if (t->active) v = t->val;
-    else if (!t->get || t->get(t, &v)) return;
+    const ph_ctl *t = ph_tdp_ctl();
+    int32_t v = tdp_now();
     tdp_at = v;
-    tdp_low = tdp_ask > 0 && v < (tdp_ask < t->max ? tdp_ask : t->max);
+    tdp_low = t && v > 0 && tdp_ask > 0 && v < (tdp_ask < t->max ? tdp_ask : t->max);
 }
 
 /* The temperature limit is the user's to keep. Where it is low the chip slows itself there and never gets to
@@ -1564,7 +1627,7 @@ static int start(int m)
     sweet_lo = sweet_hi = others_n = 0;
     others_sum = 0;
     u_now = NULL;
-    u_good = u_bad = u_mhz = u_core = u_found = u_own = u_how = u_seen = u_mw = u_of = seen_lo = seen_hi = rounds = 0;
+    u_good = u_short = u_safe = u_bad = u_mhz = u_core = u_found = u_own = u_how = u_seen = u_mw = u_of = seen_lo = seen_hi = rounds = 0;
     memset(&got, 0, sizeof got);
     stop_tc = why = spent_ms = now_mhz = now_mw = 0;
     all_ms = 5000 + (c_cpu ? 2 * N_CPU * (2 * SETTLE_MS + 1300) : 0) + (c_gpu ? 2 * N_GPU * (SETTLE_MS + 900) : 0) + (c_unc ? 2 * N_UNC * (2 * SETTLE_MS + 900) : 0) +
@@ -1583,6 +1646,9 @@ static int start(int m)
         win = CreateWindowExW(0, L"PhawxON.test", L"", WS_POPUP, 0, 0, 0, 0, NULL, NULL, GetModuleHandleW(NULL), NULL);
         if (!win) return -1;
         InterlockedExchange(&state, TC_RUN);
+        /* settings are saved meanwhile, and AutoTDP is only resting */
+        ph_ctl *a = ph_ctl_find("auto.on");
+        if (a && was_auto) a->val = 1;
         ph_log("cycling: CPU %ls, GPU %ls, uncore %s", c_cpu ? c_cpu->name : L"-", c_gpu ? c_gpu->name : L"-", c_unc ? "yes" : "no");
         rows_show();
         ui_refresh();
@@ -1678,7 +1744,8 @@ static void fmt_sweet(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 static int sub_sweet(const ph_ctl *c, wchar_t *b, int n)
 {
     (void)c;
-    ph_swprintf(b, n, L"A makes %d MHz the GPU max clock", rec.hi);
+    const ph_ctl *r = sweet_row();
+    ph_swprintf(b, n, L"A: %s %d MHz without AutoTDP", r ? r->label : L"", rec.hi);
     return TONE_DIM;
 }
 static int act_sweet(ph_ctl *c, int32_t v) { (void)c; (void)v; return sweet_set(rec.hi); }
@@ -1793,7 +1860,8 @@ static ph_ctl rows[R_N] = {
       .flags = CF_NOSAVE | CF_CONFIRM,
       .desc = L"The highest clocks go up step by step, 15 seconds each, again and again until you stop it, while you play or leave the PC alone. "
               L"It tries the undervolts in use at every step. If one is too deep, the PC may freeze or restart: do not play a game that has "
-              L"not been saved. AutoTDP rests meanwhile. To stop it, open the menu: the row is on the Quick page." },
+              L"not been saved. AutoTDP rests meanwhile. To stop it, open the menu: the row is on the Quick page. It also ends when the PC "
+              L"goes to sleep, which it does by itself on battery, or when the charger comes or goes." },
     [R_STOP] = { .key = "uv.cyclestop", .label = L"Stop cycling the clocks", .type = CT_ACTION, .page = PG_QUICK, .order = -2, .set = act_cycle, .sub = sub_cycle,
       .flags = CF_NOSAVE | CF_NOPIN | CF_HIDDEN },
 };
@@ -1808,6 +1876,7 @@ void testclk_register_ctls(void)
     ph_ctl *t = ph_tdp_ctl();
     int n = 0;
     tdp_ask = t ? t->ask : 0;
+    sweet_max = cfg_get_int("global", "tc.sweetmax", 0);
     rec_read();
     rows_show();
     for (int i = 0; i < uv_count() && n < PH_ARRAY(part_ch) - 1; i++) if (!(uv_at(i)->row.flags & CF_HIDDEN)) part_ch[n++] = uv_at(i)->label;

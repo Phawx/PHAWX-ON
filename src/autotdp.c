@@ -232,7 +232,7 @@ static void dom_limits(dom *x, int floor_cfg, int ceil_cfg, const ph_ctl *top)
 {
     if (ceil_cfg > 0 && !testclk_ceil_ok(x == &dg, ceil_cfg)) ceil_cfg = 0;
     if (x == &dc) ceil_cfg = less(turbo_top, ceil_cfg);
-    int own = top->active ? less(top->val, ceil_cfg) : 0;
+    int own = top->active && !(x == &dg && testclk_sweet(top->val)) ? less(top->val, ceil_cfg) : 0;    /* the sweet spot is for play without AutoTDP */
     x->by_top = own > 0 && own != ceil_cfg;
     if (own) ceil_cfg = own;
     ph_clk *d = x->d;

@@ -284,7 +284,8 @@ enum { UH_FULL, UH_LIGHT, UH_JUMP, UH_IDLE, UH_MEM, UH_BOTH, UH_LOG, UH_CUT };
 typedef struct { char key[24]; int32_t find, v, mhz, good, how, all; } uv_trying;    /* all: in the whole test, not the short one */
 void uv_note_try(const uv_trying *t);       /* NULL = over */
 int  uv_take(void);                 /* use what uv_offer keeps */
-void uv_offer(const ph_uv *u, int v, int good, int bad, int mhz, int how, int mw, int all);  /* v 0 = none; mw: what it saved in the test, 0 = not known; all: it held the whole test */
+void uv_offer(const ph_uv *u, int v, int good, int bad, int mhz, int how, int mw, int all);  /* v 0 = none, or none for this row; mw: what it saved in the test, 0 = not known; all: it held the whole test */
+void uv_failed(const ph_uv *u, int v, int mhz, int how);   /* a test saw v go wrong: remembered, and no offer stands that is as deep */
 int  uv_failed_at(const ph_uv *u, int *mhz, int *how, int *all);   /* a value that is known to be too deep: a search need not try it again. 0 = none */
 void uv_where(int how, int mhz, wchar_t *b, int n);        /* " at 3500 MHz", " at light load" ... */
 void uv_no_effect(ph_uv *u, int none);
@@ -498,8 +499,9 @@ int  autotdp_live(const ph_ctl *c, int32_t *out); /* the value it holds it at: 1
 /* ---------- Test clocks (testclk.c, loads.c) ---------- */
 int  testclk_running(void);                      /* it has the clocks: nothing else may move them */
 int  testclk_cycling(void);                      /* ... but only their limits, while the user plays: no window, and the menu works */
+int  testclk_sweet(int mhz);                    /* this GPU max clock is the sweet spot that it set, for play without AutoTDP */
 int  testclk_ceil_ok(int gpu, int mhz);         /* 0: it found this ceiling under a lower TDP, or on another GPU */
-int  testclk_cfg_loaded(void);                  /* 1: dropped what the test of 1.7.0 had found */
+int  testclk_cfg_loaded(void);                  /* 1: dropped what the test of 1.7.0 or 1.8.0 had found */
 int  testclk_open(void);                         /* its window is there */
 void testclk_nav(int action);                    /* IN_* from a gamepad */
 void testclk_abort(int sleep);                   /* stop now; the clocks are back when it returns. Main thread. */
