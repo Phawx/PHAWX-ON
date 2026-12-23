@@ -369,7 +369,7 @@ static ph_ctl ctls[] = {
       .get = get_mw, .fmt = fmt_watts_mw, .order = 204 },
     { .key = NULL, .label = L"GPU temperature", .type = CT_INFO, .page = PG_GPU,
       .get = get_temp, .fmt = fmt_temp, .order = 205 },
-    { .key = "nvidia.maxclk", .label = L"GPU max clock", .type = CT_SLIDER, .page = PG_GPU,
+    { .key = "nvidia.maxclk", .label = L"GPU max clock (driver)", .type = CT_SLIDER, .page = PG_GPU,
       .flags = NVF | CF_AUTOTDP, .step = 15, .unit = L"MHz", .set = set_clk, .release = release, .fmt = fmt_mhz,
       .arg = 1, .order = 206 },
     { .key = "nvidia.minclk", .label = L"GPU min clock", .type = CT_SLIDER, .page = PG_GPU,
