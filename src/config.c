@@ -921,6 +921,8 @@ static void load_sec(const wchar_t *ws, int what, const ph_ctl *only)
         } else if (on) {
             x = parse_int(a, c->def);
             if (old && x > c->max) on = 0;
+            /* what up to 1.8 was left of the value in a run without a range; the lowest there is would be used */
+            if (!x && c->type == CT_SLIDER && c->min > 0) on = 0;
             /* no undervolt is better than the deepest one there is */
             if (uv_is(c) && (x < c->min || x > c->max)) { ph_log("settings: %s=%s is out of range", c->key, a); on = 0; odd = 1; }
             x = PH_CLAMP(x, c->min, c->max);

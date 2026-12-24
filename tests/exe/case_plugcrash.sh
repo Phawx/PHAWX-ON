@@ -12,3 +12,6 @@ echo "a thread of the plugin ends up nowhere"
 plug lost; sleep 3; is "TDP after the crash" "$(pl1)" 15; off lost
 echo "the same on one of Windows' threads while the plugin starts"
 plug early; sleep 1; off early
+echo "a slider whose range comes later gets its saved value then"
+factory; mkdir -p "$APP/plugins/range"; cp "$WINEPREFIX/drive_c/fakes/plug.dll" "$APP/plugins/range/range.dll"; ini "[global]" "app.migrated=1" "range.lvl=40" "[plugins]" "range=1"
+start; sleep 2.5; is "set" "$(logged 'level 40')" 1; quit; is "and kept" "$(cfg global range.lvl)" 40

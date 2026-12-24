@@ -51,6 +51,7 @@ static dev_id known[DEVS];          /* the last look; dl; written under both */
 static int nknown;
 static choice pick[WK_DEVS];        /* dl */
 static int npick;
+static uint64_t off_at;             /* the last time that one lost the right; dl */
 
 static const wchar_t *id_of(const dev_id *d) { return d->dup ? L"?" : d->hw; }      /* to write down */
 static int is_it(const wchar_t *hw, const wchar_t *name, const dev_id *d)
@@ -132,7 +133,7 @@ static int walk(dev_id *v)
     for (int k = 0; k < 2; k++)
         for (int pass = 0, found = 0; pass < 2 && !found; pass++)
             for (ULONG i = 0; i < 512 && n < DEVS; i++) {
-                wchar_t b[256] = L"", id[256] = L"";
+                wchar_t b[256] = L"", id[1024] = L"";      /* may be all of its ids: only the first counts */
                 ULONG q = pass ? 0 : CAN_WAKE, z = sizeof b - sizeof b[0];
                 if (!p_enum(i, what[k], q, (PBYTE)b, &z)) {
                     if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) continue;
@@ -306,6 +307,7 @@ static void sync(int end)
         if (!v[i].armed && chosen[i] && !was[i]) add(&j[1], &v[i]);
     }
     journal(j);
+    for (int i = 0; i < n; i++) if (!was[i] && has(&j[0], &v[i])) { ph_lock(&dl); off_at = ph_ms(); LeaveCriticalSection(&dl); break; }
     /* one there was no room for in the journal is left alone */
     for (int i = 0; i < n; i++) {
         int to = want[i] && was[i] ? ARM : !want[i] && has(&j[0], &v[i]) ? DISARM :
@@ -354,6 +356,7 @@ int wake_devices(wk_dev *out, int max)
             d->armed = v[i].armed;
             d->cls = v[i].cls;
             d->ours = has(&mine[0], &v[i]) || has(&mine[1], &v[i]);
+            d->off_at = off_at;
             d->stuck = d->armed && has(&mine[0], &v[i]);
         }
         LeaveCriticalSection(&dl);
@@ -511,6 +514,17 @@ static void hibernate(void)
     else p_sleep(FALSE, FALSE, FALSE);
 }
 
+/* Signing in is what only the user does. From the first waking on: with a finger on the reader it takes a second */
+static void hear_sign_in(void)
+{
+    static int asked;
+    if (asked || !g_main) return;
+    asked = 1;
+    HMODULE m = LoadLibraryExW(L"wtsapi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    BOOL (WINAPI *reg)(HWND, DWORD) = m ? (BOOL (WINAPI *)(HWND, DWORD))(void *)GetProcAddress(m, "WTSRegisterSessionNotification") : NULL;
+    if (reg) reg(g_main, 0 /* NOTIFY_FOR_THIS_SESSION */);
+}
+
 static void bag_stop(void)
 {
     if (g_main && (bag.woke || unsure)) KillTimer(g_main, TM_BAG);
@@ -521,16 +535,8 @@ static void bag_stop(void)
 /* since: when it woke */
 static void bag_start(uint64_t since)
 {
-    static int asked;
     bag_stop();
     if (!bag_minutes() || platform_on_ac() || !g_main) return;
-    if (!asked) {
-        /* signing in is what only the user does */
-        HMODULE m = LoadLibraryExW(L"wtsapi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        BOOL (WINAPI *reg)(HWND, DWORD) = m ? (BOOL (WINAPI *)(HWND, DWORD))(void *)GetProcAddress(m, "WTSRegisterSessionNotification") : NULL;
-        if (reg) reg(g_main, 0 /* NOTIFY_FOR_THIS_SESSION */);
-        asked = 1;
-    }
     input_played();
     bag = (sf_bag){ .woke = since, .from = since };
     SetTimer(g_main, TM_BAG, 5000, NULL);
@@ -550,7 +556,8 @@ void wake_tick(void)
     if (!wait || !screen_on || platform_on_ac()) { bag_stop(); return; }       /* asleep again by itself, or on the charger */
     if (has_lid && !lid_open && !other_screen()) wait = SHUT_MS;
     else if (st > 0 && st & RQ_SCREEN && wait < FILM_MS) wait = FILM_MS;
-    int r = sf_bag_tick(&bag, now, last_input(), unlocked || input_played(), wait);
+    /* a test of the clocks is started by hand, and then the PC is to be left alone */
+    int r = sf_bag_tick(&bag, now, last_input(), unlocked || input_played() || testclk_running(), wait);
     if (was && r != SB_NOTE && r != SB_GO) ui_toast(L"Staying awake");
     if (r == SB_USER) { bag_stop(); return; }
     if (r == SB_GO) { bag_stop(); hibernate(); return; }
@@ -573,6 +580,7 @@ void wake_event(int what)
     if (what == PBT_APMSUSPEND) { bag_stop(); return; }
     last_woke = ph_ms();
     unlocked = 0;
+    if (bag_minutes()) hear_sign_in();
     if (what == PBT_APMRESUMEAUTOMATIC) bag_start(last_woke);
     else if (!what && bag_minutes() && !platform_on_ac()) { bag_stop(); unsure = 1; SetTimer(g_main, TM_BAG, 5000, NULL); }
     if (p_open) sleep_work(SJ_SYNC);

@@ -95,6 +95,7 @@ enum { DC_OTHER, DC_POINTER, DC_KEYS, DC_PAD, DC_USB, DC_NET, DC_FINGER, DC_BUTT
 typedef struct wk_dev {
     wchar_t name[RQ_NAME];
     uint8_t armed, ours, stuck, cls;    /* may wake it; Phawx ON changed that; it did not take a change; DC_* */
+    uint64_t off_at;                    /* ph_ms when a device last lost the right to; 0 = none did */
 } wk_dev;
 int  wake_devices(wk_dev *out, int max);                /* slow */
 void wake_pick(const wchar_t *name, int may);           /* the user's choice for one */

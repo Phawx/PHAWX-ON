@@ -88,11 +88,11 @@ static void take(sf_facts *f)
 }
 
 /* "Plugged in" is told of the end only, and plugging the charger in is itself what ends many a night: before
-   that it was the other way round. And what it lost it lost on battery. */
+   that it was the other way round. And what it lost it lost on battery; a full one loses a little beside the charger too. */
 static void energy(sf_nap *p, int from, int to, int full)
 {
     if (p->reason == 5 || p->reason == 28) p->ac = !p->ac;
-    if (from > 0 && to >= 0 && to < from) p->ac = 0;
+    if (from > 0 && to >= 0 && from - to > full / 100) p->ac = 0;
     if (p->ac || from <= 0 || to < 0 || full <= 0 || from < to || from > full * 2 || p->secs <= 0) return;
     p->used = (int)((from - to) * 1000ll / full);
     p->mw = (int)((from - to) * 3600ll / p->secs);

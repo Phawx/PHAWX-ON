@@ -519,11 +519,11 @@ static void f_worst(const ph_ctl *c, int32_t v, wchar_t *b, int n) { (void)c; (v
 
 static const wchar_t fix_ask[] =
     L"Asleep, the PC has no network, and after an hour on battery it hibernates: waking up then takes 10 to 15 seconds. Only the power "
-    L"button, the lid and the charger wake it. Woken on battery and left alone for 2 minutes, it hibernates too. What you have set "
+    L"button, the lid, the charger and a fingerprint reader wake it. Woken on battery and left alone for 2 minutes, it hibernates too. What you have set "
     L"yourself on this page stays. All of it goes back when you turn this off or close Phawx ON.";
 static const wchar_t fix_ask_nohiber[] =
-    L"Asleep, the PC has no network, and only the power button, the lid and the charger wake it. Hibernation is off in Windows, so a long sleep "
-    L"still drains the battery: turn it on in the row below. What you have set yourself on this page stays. All of it goes back when "
+    L"Asleep, the PC has no network, and only the power button, the lid, the charger and a fingerprint reader wake it. Hibernation is off in "
+    L"Windows, so a long sleep still drains the battery: turn it on in the row below. What you have set yourself on this page stays. All of it goes back when "
     L"you turn this off or close Phawx ON.";
 
 static int set_fix(ph_ctl *c, int32_t on)
@@ -609,9 +609,10 @@ static int set_dev(ph_ctl *c, int32_t v)
     return 0;
 }
 
-/* did a device of this kind end the last sleep, though it may not wake the PC? */
+/* did a device of this kind end the last sleep, though it might not wake the PC even then? */
 static int woke_anyway(const wk_dev *x)
 {
+    if (!x->off_at || clock_now() - u.f.last.end + u.f.last.secs >= (int64_t)((ph_ms() - x->off_at) / 1000)) return 0;
     int k = u.f.last.end && u.f.last.reason >= 0 ? sf_kind(u.f.last.reason) : SK_USER;
     return !x->armed && x->ours && ((x->cls == DC_POINTER && k == SK_POINTER) || (x->cls == DC_KEYS && k == SK_KEYS) || (x->cls == DC_PAD && k == SK_PAD));
 }
@@ -914,7 +915,7 @@ void sleep_event(int why)
         char v[96];
         /* plugged in at one end only: what it lost says that it slept on battery */
         if (s > 60 && used >= 0) {
-            ph_snprintf(v, sizeof v, "%d|%d|%d|%d|%d", (int)(t / 86400), (int)(t % 86400), (int)(used * 1000ll / full), (int)(used * 3600ll / s), !used && (ac || nap.ac));
+            ph_snprintf(v, sizeof v, "%d|%d|%d|%d|%d", (int)(t / 86400), (int)(t % 86400), (int)(used * 1000ll / full), (int)(used * 3600ll / s), used <= full / 100 && (ac || nap.ac));
             cfg_set_str("sleep", "nap", v);
         }
     }

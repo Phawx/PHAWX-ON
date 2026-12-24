@@ -107,7 +107,8 @@ static void test_facts(void)
     static const struct { int from, to, ac, reason; const wchar_t *t; int tone; } e2[] = {
         { 45000, 25000, 1, 5, L"8 h, 40% used, 2.5 W", TONE_BAD }, { 45000, 25000, 1, 32, L"8 h, 40% used, 2.5 W", TONE_BAD },
         { 45000, 45000, 1, 28, L"8 h, 0% used, 0.0 W", TONE_GOOD }, { 45000, 46000, 1, 5, L"8 h", TONE_DIM },
-        { 45000, 45000, 0, 5, L"8 h, plugged in", TONE_DIM }, { 45000, 45000, 1, 1, L"8 h, plugged in", TONE_DIM } };
+        { 45000, 45000, 0, 5, L"8 h, plugged in", TONE_DIM }, { 45000, 45000, 1, 1, L"8 h, plugged in", TONE_DIM },
+        { 50000, 49700, 1, 1, L"8 h, plugged in", TONE_DIM }, { 50000, 49700, 0, 28, L"8 h, plugged in", TONE_DIM } };      /* it lost a little beside the charger */
     for (int i = 0; i < PH_ARRAY(e2); i++) {
         sf_facts k = { 0 };
         nap(&k, 9 * 3600, 8 * 3600, e2[i].from, e2[i].to, e2[i].ac, e2[i].reason, 950, 12);
