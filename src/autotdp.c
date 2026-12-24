@@ -132,7 +132,8 @@ static uint64_t last_change;        /* when AutoTDP last changed a cap or a sett
 #define CHECK_MS      1000          /* for Windows to park cores after a new limit */
 #define LATE_MIN      7             /* late frames a minute that V-Sync may have in a steady scene: fewer cost a good deal more power */
 #define CHAIN_MS      180000
-#define LIGHT_ROOM    1.15f         /* found in simulations: with less, light games fall short more often */
+#define LIGHT_FROM    1.25f         /* a light game: so many times the target's frames with the GPU at its lowest clock */
+#define LIGHT_ROOM    1.15f         /* found in simulations: with less, it falls short more often */
 #define TM_CAPS       15            /* the main window's timers: for caps_timer */
 #define TM_FOLLOW     19            /* and for follow_timer */
 #define EPP_HOME      50            /* 0 is "as fast as it can" on every chip; the clock limit says how fast it need be */
@@ -374,13 +375,17 @@ static void follow_check(uint64_t now, int busy)
 
 /* Outside a game: only a maximum the user set stays. A clock that is fixed and not capped goes back to the
    one between games (cpu/amd.c): the ceiling that Test clocks found would be more than that, or the first one.
-   There it runs at a maximum of the user's all the time, so that one counts only where it is lower. */
+   It runs at a maximum of the user's all the time then, so that one counts only where it is the lower one. */
 static void dom_idle(dom *x, int force)
 {
-    if (x->d && x->ceil < x->d->max_mhz && (!x->d->fixed || x->by_top)) {
-        if (x->d->fixed && x->d->rest) x->cur = PH_CLAMP(x->d->rest(x->d), x->low, x->ceil);
-        dom_apply(x, force);
-    } else dom_release(x);
+    int cap = x->d && x->ceil < x->d->max_mhz;
+    if (x->d && x->d->fixed) {
+        int q, top = user_top(x, &q);
+        cap = top > 0 && top < x->d->max_mhz;
+        if (cap) x->cur = IMAX(x->d->rest ? IMIN(top, x->d->rest(x->d)) : top, x->low);
+    }
+    if (cap) dom_apply(x, force);
+    else dom_release(x);
 }
 
 /* To v, unless that is so little that it is only the scene's own ups and downs. `under`: also below
@@ -1470,6 +1475,7 @@ static int steer(uint64_t now, const ph_fps *f, float eff, float rate, float cs_
     float cms = cs_ * 1000.0f / f->fps, gms = gs * 1000.0f / f->fps;     /* what a frame costs each */
     uint64_t last = last_change;
     static uint64_t up_t, late_t, miss_t;
+    static int light;
     int known = cs_ >= 0.0f && gs >= 0.0f, tdp = at_tdp(), gpu = 0, chain = 0;
     float up = PH_CLAMP(goal / IMAX(rate, 1.0f), 0.5f, 2.0f), cf, gf;
     if (!below) late_t = 0;
@@ -1551,11 +1557,14 @@ static int steer(uint64_t now, const ph_fps *f, float eff, float rate, float cs_
             else if (now > lid_t && now - last > TDP_DOWN_MS && cap_target <= 0.0f) move(x, x->cur * 24 / 25, 0.0f, 0);
             continue;
         }
-        /* A light game: the GPU has nothing left to give, and the CPU at its floor still makes far too many frames.
-           Below that it is what the frame rate hangs on, so it keeps some time in hand.
+        /* A light game: the GPU is what holds it back, at its lowest clock, and there are still far too many frames.
+           Then the CPU goes below its floor, to where the frame rate hangs on it, and keeps some time in hand there.
            Not before the GPU was seen to follow: one that does not is only found out while it is busy. */
-        int light = !i && !gpu && dg.d && !dg.mw && dg.cur <= dg.low && (!dg.d->cur || heard == dg.d);
-        if (light && x->cur <= x->base && (fac *= LIGHT_ROOM) < 1.0f && f->fps < eff * LIGHT_ROOM) continue;
+        if (!i) {
+            if (gpu || !dg.d || dg.mw || dg.cur > dg.low || x->cur > x->base) light = 0;
+            else if (cs_ <= gs && f->fps > eff * LIGHT_FROM && (!dg.d->cur || heard == dg.d)) light = 1;
+            if (light && fac < 1.0f && (fac *= LIGHT_ROOM) >= 1.0f) continue;
+        }
         if (fac < 1.0f) {
             /* a TDP well below what the chip draws even so holds nothing back any more, but starves the next scene */
             if (!down || (x->mw && (now - last < TDP_DOWN_MS || used_max() > x->cur * 6 / 5))) continue;

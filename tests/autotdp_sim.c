@@ -411,6 +411,7 @@ typedef struct {
     int   unc;                  /* the machine has an uncore clock */
     float unc_c, unc_g;         /* how much longer the CPU's and the GPU's part take at half of it */
     int   deaf;                 /* the chip ignores the GPU clock: 1 = a fixed one, 2 = a limit, and there is a TDP */
+    int   tells;                /* a GPU that tells its clock and load */
     int   tdp_clk;              /* no GPU clock, and AutoTDP may lower the TDP, tdp W without it */
     int   gceil, stale;         /* a GPU ceiling of the user's or Test clocks'; it is no longer true */
     int   turbo;                /* the user's turbo limit */
@@ -1048,6 +1049,10 @@ static const scen scens[] = {
       .over = 0.1f },
     { "a very light game, target 40: the GPU at its lowest clock, the CPU below its floor", 0, 8, 5, 4.3f, 2, 0, 40, 2000, 1, 1, 0, 1, 0, 600, 1, .from = 120,
       .fmax = 56, .sht = 0.03f },
+    { "the same, and the GPU tells its clock and load", 0, 8, 5, 4.3f, 2, 0, 40, 2000, 1, 1, 0, 1, 0, 600, 1, .from = 120, .tells = 1,
+      .fmax = 56, .sht = 0.03f },
+    { "a heavy CPU beside a GPU at its lowest clock: no more frames than asked for", 0, 28, 5, 3, 2, 0, 40, 2000, 1, 1, 0, 1, 0, 600, 1, .from = 120,
+      .gceil = 300, .fmax = 42, .sht = 0.03f },
     { "a GPU ceiling that is too low for the target", 0, 9, 16, 24, 4, 0, 60, 2000, 1, 1, 0, 1, 0, 300, 0, .gceil = 900, .from = 60 },
     { "the same ceiling, found under another TDP", 0, 9, 16, 24, 4, 0, 60, 2000, 1, 1, 0, 1, 0, 500, 1, .gceil = 900, .stale = 1,
       .from = 240, .over = 0.12f },
@@ -1228,8 +1233,8 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
     gpu_refused = gpu_clk.off = 0;
     gpu_deaf = s->deaf;
     gpu_clk.fixed = s->deaf == 1;
-    gpu_clk.cur = s->deaf ? gpu_cur : NULL;
-    gpu_clk.util = s->deaf ? gpu_util : NULL;
+    gpu_clk.cur = s->deaf || s->tells ? gpu_cur : NULL;
+    gpu_clk.util = s->deaf || s->tells ? gpu_util : NULL;
     gpu_clk.refused = s->deaf == 1 ? gpu_gone : NULL;
     has_profile = s->profile;
     clk_broken = gpu_broken = broken_tries = 0;
@@ -1315,7 +1320,7 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
         printf("    FAIL no GPU clock control: %d, told: %d, status \"%ls\"\n", no_gpu, told, st1);
         ok = 0;
     }
-    if (s->gceil && !wcsstr(st1, L"ceiling") == !s->stale) { printf("    FAIL a ceiling in the way, status \"%ls\"\n", st1); ok = 0; }
+    if (s->gceil && !s->fmax && !wcsstr(st1, L"ceiling") == !s->stale) { printf("    FAIL a ceiling in the way, status \"%ls\"\n", st1); ok = 0; }
     if ((s->topc && (dc.ceil != s->topc || cap_cpu > s->topc)) || (s->topg && (dg.ceil != s->topg || cap_gpu > s->topg || !wcsstr(st1, L"GPU max clock")))) {
         printf("    FAIL the user's max clocks: %d %d, status \"%ls\"\n", cap_cpu, cap_gpu, st1);
         ok = 0;
@@ -1575,6 +1580,8 @@ static int targets(void)
     rest_mhz = 900; full_speed(); dom_idle(&dg, 0); ok &= cap_gpu == 900;
     dom_limits(&dg, 0, 1500); full_speed(); dom_idle(&dg, 0); ok &= cap_gpu == 900 && dg.ceil == 1200;
     rest_mhz = 2000; full_speed(); dom_idle(&dg, 0); ok &= cap_gpu == 1200;
+    /* also where Test clocks found a lower ceiling than that: it is not the user's */
+    dom_limits(&dg, 0, 1000); full_speed(); dom_idle(&dg, 0); ok &= cap_gpu == 1200 && dg.ceil == 1000 && !dg.by_top;
     gpu_clk.rest = NULL;
     gm->active = gm->val = 0; dom_limits(&dg, 0, 0); dom_release(&dg); gpu_clk.fixed = 0;
     /* a TDP that goes up, as on the charger: the lever that was at the top goes with it, one below stays */
