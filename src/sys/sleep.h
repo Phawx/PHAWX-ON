@@ -41,27 +41,43 @@ void    sf_len(int64_t secs, wchar_t *b, int n);
 void    sf_text(const sf_nap *p, wchar_t *b, int n);    /* "7 h 12 min, 9% used, 0.9 W" */
 void    sf_reason(int reason, wchar_t *b, int n);
 int     sf_kind(int reason);                            /* SK_* */
+/* awake on battery, and nobody there? In a bag something presses a button now and then, so one input only
+   starts the count anew; inputs in three different pieces of ten seconds are somebody */
+#define SF_TOUCH_MS 2000    /* the press that woke it is not somebody using it */
+#define SF_PIECE_MS 10000
+#define SF_NOTE_MS  20000   /* how long it says so before it hibernates */
+typedef struct sf_bag {
+    uint64_t woke, from, note;      /* ph_ms: awake since; the count goes from here; it says so since, 0 = not yet */
+    uint64_t piece;
+    int pieces;
+} sf_bag;
+enum { SB_WAIT, SB_NOTE, SB_GO, SB_USER };
+int     sf_bag_tick(sf_bag *b, uint64_t now, uint64_t input, int user, uint64_t wait);     /* input: when the last one was; user: somebody is there for sure */
 enum { SK_USER, SK_POINTER, SK_KEYS, SK_PAD, SK_NET, SK_OTHER };  /* the user or the charger; a device; anything else */
 
 /* ---------- requests.c ---------- */
 enum { RQ_DRIVER, RQ_PROCESS, RQ_SERVICE };             /* as Windows counts them */
 enum { RQ_SCREEN = 1, RQ_SYSTEM = 2, RQ_AWAY = 4, RQ_RUN = 8 };     /* what is asked for; the bits of an override too */
+#define RQ_ANY (RQ_SCREEN | RQ_SYSTEM | RQ_RUN)
 #define RQ_NAME 120
+#define RQ_MANY 20
 typedef struct rq_ask {
     uint8_t type, bits;
     uint32_t pid, tag;
     wchar_t name[RQ_NAME];
 } rq_ask;
 #define RQ_LEGACY L"Legacy Kernel Caller"
-/* none of these three calls Windows */
+/* none of these calls Windows */
 int  rq_list(const uint8_t *b, size_t len, rq_ask *out, int max);       /* the kernel's list; how many ask, -1 = not a layout that is known */
 int  rq_words(const wchar_t *text, rq_ask *out, int max);               /* what powercfg /requests prints; -1 = not understood */
 int  rq_junk(int type, const wchar_t *name, DWORD mask);                /* an entry as the scripts for handhelds write them */
+int  rq_tally(void *of, int type, const wchar_t *name, DWORD mask);    /* for rq_each: counts them into of[4] */
+int  rq_script(const int of[4], int type, const wchar_t *name, DWORD mask);
 
 int   rq_now(rq_ask *out, int max, int slow);           /* who asks now, -1 = Windows does not say; slow: powercfg may be run */
 int   rq_state(void);                                   /* the bits that count now, -1 */
 DWORD rq_mask(int type, const wchar_t *name);           /* the override Windows has for it, 0 = none */
-int   rq_block(int type, const wchar_t *name, int block);   /* 1 = block, 0 = none, also where somebody else did, -1 = as it was, -2 = the same without Windows' tool; returns 0 = Windows has it */
+int   rq_block(int type, const wchar_t *name, int block);   /* the bits to block, 0 = none, also where somebody else did, -1 = as it was, -2 = the same without Windows' tool; returns 0 = Windows has it */
 int   rq_ours(int type, const wchar_t *name);
 void  rq_end(int crashed);                              /* all of ours as they were */
 int   rq_each(int (*got)(void *ctx, int type, const wchar_t *name, DWORD mask), void *ctx);  /* every override there is */
@@ -75,25 +91,27 @@ int   rq_run(const wchar_t *args, char *out, int n, DWORD ms);  /* powercfg.exe;
 
 /* ---------- wake.c ---------- */
 #define WK_DEVS 32
-enum { DC_OTHER, DC_POINTER, DC_KEYS, DC_PAD, DC_USB, DC_NET, DC_FINGER };
+enum { DC_OTHER, DC_POINTER, DC_KEYS, DC_PAD, DC_USB, DC_NET, DC_FINGER, DC_BUTTON };
 typedef struct wk_dev {
     wchar_t name[RQ_NAME];
-    uint8_t armed, ours, stuck, cls, picked;  /* may wake it; Phawx ON changed that; it did not take a change; DC_*; the user chose */
+    uint8_t armed, ours, stuck, cls;    /* may wake it; Phawx ON changed that; it did not take a change; DC_* */
 } wk_dev;
 int  wake_devices(wk_dev *out, int max);                /* slow */
 void wake_pick(const wchar_t *name, int may);           /* the user's choice for one */
+int  wake_picks(void);                                  /* how many devices the user chose for */
 void wake_sync(void);                                   /* devices that came later, or armed themselves again */
 void wake_fix(int on);                                  /* Fix standby drain is on: it stands in for rows at Default */
 void wake_forget(void);
 int  wake_late(void);                                   /* the screen came on after a while and nothing told of waking up */
+void wake_slept(void);                                  /* it did sleep before it woke last */
 
 /* ---------- sleep.c ---------- */
 void sleep_init(void);
 void sleep_stop(void);
 void sleep_event(int what);                             /* PBT_*, main thread */
 void sleep_news(int what);                              /* any thread: the main one looks (WM_PH_SLEEP) */
-enum { SN_PAGE, SN_SCREEN };
+enum { SN_PAGE, SN_SCREEN, SN_SLEPT };
 void sleep_work(int job);                               /* SJ_* */
 enum { SJ_LOG = 1, SJ_LIST = 2, SJ_DEVS = 4, SJ_REPORT = 8, SJ_HIBER = 16, SJ_NOHIBER = 32, SJ_WIFI = 64, SJ_NOWIFI = 128, SJ_CLEAN = 256,
-       SJ_UNCLEAN = 512, SJ_SYNC = 1024, SJ_REQS = 2048 };
+       SJ_UNCLEAN = 512, SJ_SYNC = 1024, SJ_REQS = 2048, SJ_SLEPT = 4096 };
 #endif

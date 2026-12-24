@@ -121,31 +121,39 @@ X BOOLEAN WINAPI GetPwrCapabilities(void *p)
         q->SystemS3 = flag("s3");
         q->SystemS4 = 1;
         q->HiberFilePresent = !flag("nohiber");
+        q->spare3[0] = flag("nohiber") ? 0 : flag("reduced") ? 1 : 2; /* HiberFileType */
         q->LidPresent = !flag("nolid");
         q->SystemBatteriesPresent = 1;
     }
     return TRUE;
 }
 /* four devices; "wake_<n> 1" = it may wake the PC, as the first two do at the start; 2 = and its driver does not
- * give that up. "plugged 1": a fifth one is there, a controller that may */
-static const wchar_t *const wk[] = {L"HID Keyboard Device", L"Realtek 2.5GbE", L"USB Root Hub", L"Mouse", L"Xbox Controller"};
-#define NWK (4 + flag("plugged"))
+ * give that up. "plugged 1": a fifth one is there, a controller that may. "dock 1": a dock's keyboard, listed last, or 2,
+ * first: then it has the name and the built-in one is the "(002)". "button 1": the power button is a device.
+ * "wakeret 1": success is not 0, which is what Microsoft's page says */
+#define NWK 7
+static const wchar_t *const wk[NWK] = {L"HID Keyboard Device", L"Realtek 2.5GbE", L"USB Root Hub", L"Mouse", L"Xbox Controller", L"HID Keyboard Device", L"Intel(R) HID Event Filter"},
+                     *const wkid[NWK] = {L"HID\\VID_0B05", L"PCI\\VEN_10EC", L"USB\\ROOT_HUB30", L"HID\\VID_046D", L"HID\\VID_045E&PID_0B13", L"HID\\VID_17EF&PID_6099", L"ACPI\\VEN_INT&DEV_33D5"};
+static unsigned long long num(const char *k) { unsigned long long v = 0; st_get(k, &v); return v; }
+static int wk_here(int i) { return i < 4 || flag(i == 4 ? "plugged" : i == 5 ? "dock" : "button"); }
+static const wchar_t *wk_name(int i) { return num("dock") && i == (num("dock") == 2 ? 0 : 5) ? L"HID Keyboard Device (002)" : wk[i]; }
 static unsigned long long wk_on(int i)
 {
     char k[16];
-    unsigned long long v = i < 2 || i == 4;
+    unsigned long long v = i < 2 || i > 3;
     sprintf(k, "wake_%d", i);
     st_get(k, &v);
     return v;
 }
-X BOOLEAN WINAPI DevicePowerOpen(ULONG d) { return TRUE; }
+X BOOLEAN WINAPI DevicePowerOpen(ULONG d) { Sleep((DWORD)num("slowdev")); return TRUE; }
 X BOOLEAN WINAPI DevicePowerClose(void) { return TRUE; }
 X BOOLEAN WINAPI DevicePowerEnumDevices(ULONG n, ULONG interp, ULONG q, PBYTE b, PULONG sz)
 {
-    for (int i = 0; i < NWK; i++) {
-        if ((interp & 0x08000000) && !wk_on(i)) continue;
+    for (int j = 0; j < NWK; j++) {
+        int i = num("dock") == 2 ? (j + 5) % NWK : j;
+        if (!wk_here(i) || ((interp & 0x08000000) && !wk_on(i))) continue;
         if (n--) continue;
-        lstrcpyW((wchar_t *)b, wk[i]);
+        lstrcpyW((wchar_t *)b, interp & 0x80000000 ? wkid[i] : wk_name(i));
         return TRUE;
     }
     SetLastError(ERROR_NO_MORE_ITEMS);
@@ -153,16 +161,17 @@ X BOOLEAN WINAPI DevicePowerEnumDevices(ULONG n, ULONG interp, ULONG q, PBYTE b,
 }
 X DWORD WINAPI DevicePowerSetDeviceState(LPCWSTR name, ULONG f, void *d)
 {
+    int good = flag("wakeret");
     for (int i = 0; i < NWK; i++)
-        if (!lstrcmpW(name, wk[i])) {
+        if (wk_here(i) && !lstrcmpW(name, wk_name(i))) {
             char k[16];
             sprintf(k, "wake_%d", i);
-            if (wk_on(i) == 2) { hlog("WAKE %s stays", k); return 0; }
+            if (wk_on(i) == 2) { hlog("WAKE %s stays", k); return good; }
             st_set(k, f == 1);
             hlog("WAKE %s = %d", k, f == 1);
-            return 0;
+            return good;
         }
-    return 2;
+    return good ? 0 : 2;
 }
 /* Windows calls when a setting changes: here a thread looks at state.txt for the active plan, the lid ("lidshut 1") and
  * the screen ("dark 1") */

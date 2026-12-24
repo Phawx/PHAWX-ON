@@ -917,7 +917,7 @@ static int asleep;
 static void woke(int what)
 {
     static uint64_t last;
-    if (!asleep && last && ph_ms() - last <= 3000) return;
+    if (!asleep && last && ph_ms() - last <= 3000) { if (what == PBT_APMRESUMEAUTOMATIC) wake_slept(); return; }
     asleep = 0;
     last = ph_ms();
     wake_event(what);
@@ -993,7 +993,10 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         else input_on_timer();
         return 0;
     case WM_PH_SLEEP:
-        if (!cleaned && sleep_msg((int)w)) woke(PBT_APMRESUMEAUTOMATIC);
+        if (!cleaned && sleep_msg((int)w)) woke(asleep ? PBT_APMRESUMEAUTOMATIC : 0);
+        return 0;
+    case WM_WTSSESSION_CHANGE:
+        if (w == WTS_SESSION_UNLOCK || w == WTS_SESSION_LOGON) wake_user();
         return 0;
     case WM_DEVICECHANGE:
         if (w == DBT_DEVNODES_CHANGED && !cleaned) SetTimer(h, TM_DEVICES, 2000, NULL);     /* it comes many times in a row */
@@ -1108,11 +1111,14 @@ static void uninstall(void)
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\PhawxON");
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\PhawxON");
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\PhawxON.Boot");
-    wchar_t m[512];
-    ph_swprintf(m, PH_ARRAY(m), L"%s\n\nThis folder has your settings and profiles:\n%s",
+    wchar_t m[1400], dev[600];
+    int gone = wake_left(dev, PH_ARRAY(dev));       /* read out of the journal at the start, still there */
+    ph_swprintf(m, PH_ARRAY(m), L"%s%s%s%s\n\nThis folder has your settings and profiles:\n%s",
                 left ? L"The startup task PhawxON could not be removed. Delete it in Windows' Task Scheduler, "
                        L"then delete the PhawxON folder."
-                     : L"Phawx ON no longer starts with Windows. You can delete the PhawxON folder now.", cfg_dir());
+                     : L"Phawx ON no longer starts with Windows. You can delete the PhawxON folder now.",
+                gone ? L"\n\nThese devices did not get back what they had, most likely because they are not plugged in: " : L"", dev,
+                gone ? L".\nWhether one may wake the PC is a box in Windows' Device Manager, on its Power Management page." : L"", cfg_dir());
     MessageBoxW(NULL, m, PH_APPNAME_W, MB_OK | MB_SETFOREGROUND);
 }
 

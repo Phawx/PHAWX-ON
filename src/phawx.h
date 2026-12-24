@@ -364,8 +364,9 @@ extern ph_platform g_plat;
 void platform_detect(void);
 int  platform_on_ac(void);
 int  ph_win_build(void);                /* tweaks.c; 0 = not known */
-enum { PC_MODERN = 1, PC_S3 = 2, PC_HIBER = 4, PC_LID = 8, PC_BATTERY = 16 };
-int  ph_sleep_caps(void);               /* tweaks.c: the kinds of sleep of this PC, PC_*; -1 = Windows does not say */
+enum { PC_MODERN = 1, PC_S3 = 2, PC_HIBER = 4, PC_LID = 8, PC_BATTERY = 16, PC_REDUCED = 32 };
+int  ph_sleep_caps(void);               /* tweaks.c: the kinds of sleep of this PC, PC_*; -1 = Windows does not say.
+                                          PC_REDUCED: a hibernation file that is only good for a fast start, so no PC_HIBER */
 void cpuidex(uint32_t leaf, uint32_t sub, uint32_t r[4]);
 
 /* ---------- Windows power settings (sys/winpower.c) ---------- */
@@ -616,6 +617,7 @@ int  input_combo_has(uint32_t mask);    /* these buttons open the menu, or are p
 int  input_combo_ok(uint32_t mask);     /* a game hardly ever sees it by chance: Back, Start or Guide with another button */
 int  input_has_pad(void);
 uint64_t input_pressed(void);           /* ph_ms when a pad's button or stick last changed, 0 = not yet */
+int  input_played(void);                /* since the last call a pad was used as a hand does: ten changes of four buttons in ten seconds */
 void input_on_rawinput(HWND h, LPARAM lp);
 void input_on_timer(void);
 void input_on_devchange(void);
@@ -672,7 +674,10 @@ void intel_display_shutdown(void);
 
 /* ---------- sleep and waking (sys/sleep.c, wake.c; more in sys/sleep.h) ---------- */
 #define TM_BAG 23           /* timer of the main window: awake, and nobody there */
-void wake_event(int what);                 /* PBT_APMSUSPEND, PBT_APMRESUME* */
+void wake_event(int what);                 /* PBT_APMSUSPEND, PBT_APMRESUME*, 0 = only the screen came on */
+void wake_user(void);                      /* somebody signed in or unlocked Windows */
+void wake_slept(void);
+int  wake_left(wchar_t *b, int n);         /* the devices whose right to wake the PC is not as it was; 0 = none */
 void wake_tick(void);                      /* TM_BAG */
 void sleep_page(int open);                 /* the Sleep page is shown or not: nothing is read while it is not */
 int  sleep_msg(int what);                  /* WM_PH_SLEEP; 1 = the PC may have been asleep and nothing said so */
@@ -754,6 +759,7 @@ int  ph_advanced(void);
 /* TASK_OLD starts this exe, but not on battery (made by 1.5 or older); TASK_MOVED and
    TASK_OTHER start another path, one that is gone and one that is there */
 enum { TASK_NONE, TASK_ON, TASK_OLD, TASK_MOVED, TASK_OTHER };
+int  task_script(int on);               /* the scripts' task that hibernates after waking: 1, 0 = off, -1 = none; on: 1, 0, -1 = as it is */
 int  task_state(void);                  /* TASK_*, -1 = Windows did not say */
 int  task_set(int on);                  /* make it, or replace what is there, for this exe; or delete it */
 

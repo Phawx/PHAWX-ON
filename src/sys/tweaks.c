@@ -114,7 +114,9 @@ int ph_sleep_caps(void)
 {
     SYSTEM_POWER_CAPABILITIES pc = { 0 };
     if (!GetPwrCapabilities(&pc)) return -1;
-    return (pc.spare2[2] ? PC_MODERN : 0) | (pc.SystemS3 ? PC_S3 : 0) | (pc.SystemS4 && pc.HiberFilePresent ? PC_HIBER : 0) |
+    /* HiberFileType, since Windows 10: 1 = HIBERFILE_TYPE_REDUCED, which Windows does not hibernate into */
+    int small = pc.HiberFilePresent && pc.spare3[0] == 1;
+    return (pc.spare2[2] ? PC_MODERN : 0) | (pc.SystemS3 ? PC_S3 : 0) | (pc.SystemS4 && pc.HiberFilePresent && !small ? PC_HIBER : 0) | (small ? PC_REDUCED : 0) |
            (pc.LidPresent ? PC_LID : 0) | (pc.SystemBatteriesPresent ? PC_BATTERY : 0);
 }
 

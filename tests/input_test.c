@@ -145,6 +145,12 @@ static void combos(void)
     input_capture_combo(1); SAYS(HP_A, ""); SAYS(0, ""); refuse = 1; SAYS(HP_GUIDE, ""); SAYS(0, ""); if (recorded != HP_GUIDE || !cap_phase) { bad++; puts("  FAIL refused"); }
     refuse = 0; SAYS(HP_GUIDE, ""); SAYS(HP_GUIDE | HP_LB, ""); SAYS(0, ""); if (recorded != (HP_GUIDE | HP_LB) || cap_phase) { bad++; puts("  FAIL recorded"); }
     if (!input_combo_ok(HP_BACK | HP_UP) || !input_combo_ok(HP_GUIDE | HP_A) || input_combo_ok(HP_A | HP_LB) || input_combo_ok(HP_START)) { bad++; puts("  FAIL input_combo_ok"); }
+    /* a hand that plays, and a button that something in a bag presses over and over */
+    input_played(); play_at = 0;
+    for (int i = 0; i < 30; i++) { poll(i & 1 ? 0 : HP_X); }
+    if (input_played()) { bad++; puts("  FAIL one button is no hand"); }
+    for (int i = 0; i < 30; i++) { static const uint32_t b[] = { HP_A, HP_X, HP_LEFT, HP_RIGHT, HP_RB }; poll(i & 1 ? 0 : b[i / 2 % 5]); }
+    if (!input_played() || input_played()) { bad++; puts("  FAIL a hand"); }
     if (!input_combo_has(HP_BACK | HP_START) || input_combo_has(HP_BACK | HP_UP)) { bad++; puts("  FAIL input_combo_has"); }
     while (hid_n) hid_drop(0);
     CloseHandle(srv[0]);

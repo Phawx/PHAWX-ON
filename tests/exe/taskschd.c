@@ -1,5 +1,6 @@
 /* fake taskschd.dll: one folder and the task PhawxON, whose XML is kept word for word in C:\hw\task.xml (UTF-8). Only
- * what Phawx ON calls; anything else is a null call and shows at once. "task_off 1": disabled in the Task Scheduler */
+ * what Phawx ON calls; anything else is a null call and shows at once. "task_off 1": disabled in the Task Scheduler.
+ * "lidtask 1": the scripts' task TDP\Sleep_Lid_Fix is there and on, 0 = off */
 #define COBJMACROS
 #include "hw.h"
 #include <ole2.h>
@@ -26,11 +27,28 @@ static HRESULT WINAPI t_en(IRegisteredTask *t, VARIANT_BOOL *e)
     *e = v ? VARIANT_FALSE : VARIANT_TRUE;
     return S_OK;
 }
+static HRESULT WINAPI l_en(IRegisteredTask *t, VARIANT_BOOL *e)
+{
+    unsigned long long v = 0;
+    st_get("lidtask", &v);
+    *e = v ? VARIANT_TRUE : VARIANT_FALSE;
+    return S_OK;
+}
+static HRESULT WINAPI l_put(IRegisteredTask *t, VARIANT_BOOL e) { hlog("TASK lid %d", e != 0); st_set("lidtask", e != 0); return S_OK; }
+static IRegisteredTaskVtbl lv = {.QueryInterface = (void *)qi, .AddRef = (void *)one, .Release = (void *)one,
+                                 .get_Enabled = l_en, .put_Enabled = l_put};
+static IRegisteredTask lid = {&lv};
 static IRegisteredTaskVtbl tv = {.QueryInterface = (void *)qi, .AddRef = (void *)one, .Release = (void *)one,
                                  .get_Xml = t_xml, .get_Enabled = t_en};
 static IRegisteredTask task = {&tv};
 static HRESULT WINAPI f_get(ITaskFolder *f, BSTR p, IRegisteredTask **t)
 {
+    unsigned long long v;
+    if (!lstrcmpiW(p, L"TDP\\Sleep_Lid_Fix")) {
+        if (!st_get("lidtask", &v)) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+        *t = &lid;
+        return S_OK;
+    }
     hlog("TASK read %ls", p);
     if (GetFileAttributesA(TASK) == INVALID_FILE_ATTRIBUTES) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
     *t = &task;

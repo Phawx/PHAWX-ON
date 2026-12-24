@@ -405,12 +405,13 @@ int main(void)
     CHECK(questions_fit(dc, "src/gpu/amd.c", ".desc = L\"") >= 1);
     CHECK(questions_fit(dc, "src/sys/tweaks.c", "restart\",\n      L\"") >= 3);
     CHECK(questions_fit(dc, "src/sys/sleep.c", ".desc = L\"") >= 1 && questions_fit(dc, "src/sys/sleep.c", "fix_ask[] =\n    L\"") == 1 &&
-          questions_fit(dc, "src/sys/sleep.c", "nohiber[] =\n    L\"") == 1 && questions_fit(dc, "src/sys/sleep.c", "PH_ARRAY(q), L\"") >= 2 && questions_fit(dc, "src/sys/sleep.c", "? L\"") > 4);
+          questions_fit(dc, "src/sys/sleep.c", "nohiber[] =\n    L\"") == 1 && questions_fit(dc, "src/sys/sleep.c", "PH_ARRAY(q), L\"") >= 2 && questions_fit(dc, "src/sys/sleep.c", "lstrcpyW(q, L\"") == 1 && questions_fit(dc, "src/sys/sleep.c", "? L\"") > 4);
 
     printf("the Sleep page: words beside Allowed, advice in the footer, facts\n");
     int beside = pw - 2 * S(PAD) - S(IND) - S(8) - text_w(dc, f_body, L"\x2039 Allowed\x2039 ");
     CHECK(widest(dc, f_small, "src/sys/sleep.c", "lstrcpynW(b, x->stuck", beside) >= 1);
-    static const wchar_t *const by[] = { L"Asked when it last went to sleep", L"It asks, Windows does not listen", L"Blocked, but one like it woke the PC", L"Blocked, not by Phawx ON" };
+    static const wchar_t *const by[] = { L"Asked when it last went to sleep", L"It asks, Windows does not listen", L"Blocked, but one like it woke the PC", L"Blocked, not by Phawx ON",
+                                          L"A script made Windows ignore them all", L"A script hibernates the PC by its own rule", L"More drivers, services, programs" };
     for (int i = 0; i < PH_ARRAY(by); i++) CHECK(text_w(dc, f_small, by[i]) * 108 / 100 <= beside);
     CHECK(widest(dc, f_small, "src/sys/sleep.c", "[K_", pw - S(2 * PAD)) >= 9 && widest(dc, f_small, "src/sys/sleep.c", "[DC_", pw - S(2 * PAD)) >= 7);
     CHECK(text_w(dc, f_small, L"Blocking lets the PC fall asleep. It stops no wake-up") * 108 / 100 <= pw - 2 * S(PAD) - S(IND));

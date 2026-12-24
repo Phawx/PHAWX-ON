@@ -20,7 +20,7 @@ typedef struct { rq_ask a; uint8_t mask, ours; } seen;
 static struct found {
     int      read;              /* 0 = not yet, 1 = the log is read, -1 = it cannot be */
     sf_facts f;
-    int      ndev, nnow, nover, nmore, group, state, junk, wifi, asks;   /* asks: the list of requests, as read */
+    int      ndev, nnow, nover, nmore, group, state, junk, task, wifi, asks;   /* asks: the list of requests, as read */
     wk_dev   dev[WK_DEVS];
     seen     now[NASK], over[NASK], more[NMORE];
 } d, u;                         /* the thread's, under the lock; the main thread's copy */
@@ -30,9 +30,9 @@ static volatile LONG jobs, stopping, page_on, group;
 static int caps;
 
 /* ---------- the user's choices and who is remembered ----------
-   [sleep] req.N = type, 0 blocked or 1 allowed, name; ask.N = type|bits|day|asleep then|name */
+   [sleep] req.N = type, 0 blocked, 1 allowed or 2 blocked with its execution requests, name; ask.N = type|bits|day|asleep then|name */
 
-typedef struct { uint8_t type, may; wchar_t name[RQ_NAME]; } choice;
+typedef struct { uint8_t type, may, run; wchar_t name[RQ_NAME]; } choice;
 typedef struct { uint8_t type, bits, slept; int day; wchar_t name[RQ_NAME]; } memory;
 #define NCHOICE 64
 static choice ch[NCHOICE];
@@ -54,7 +54,7 @@ static void lists_save(int choices)
     for (int i = 0; i < (choices ? NCHOICE : NMEM); i++) {
         ph_snprintf(k, sizeof k, choices ? "req.%d" : "ask.%d", i);
         int at = 0, on = i < (choices ? nch : nmem);
-        if (on && choices) at = ph_snprintf(v, sizeof v, "%d%d", ch[i].type, ch[i].may);
+        if (on && choices) at = ph_snprintf(v, sizeof v, "%d%d", ch[i].type, ch[i].may ? 1 : ch[i].run * 2);
         else if (on) at = ph_snprintf(v, sizeof v, "%d|%d|%d|%d|", mem[i].type, mem[i].bits, mem[i].day, mem[i].slept);
         on = at > 0 && WideCharToMultiByte(CP_UTF8, 0, choices ? ch[i].name : mem[i].name, -1, v + at, (int)sizeof v - at, NULL, NULL);
         cfg_set_str("sleep", k, on ? v : NULL);
@@ -76,9 +76,10 @@ static void lists_load(void)
     nch = nmem = 0;
     for (int i = 0; i < NCHOICE; i++) {
         ph_snprintf(k, sizeof k, "req.%d", i);
-        if (!cfg_get_str("sleep", k, v, sizeof v) || v[0] < '0' || v[0] > '2' || (v[1] != '0' && v[1] != '1')) continue;
+        if (!cfg_get_str("sleep", k, v, sizeof v) || v[0] < '0' || v[0] > '2' || v[1] < '0' || v[1] > '2') continue;
         if (!MultiByteToWideChar(CP_UTF8, 0, v + 2, -1, ch[nch].name, RQ_NAME) || !ch[nch].name[0]) continue;
         ch[nch].type = (uint8_t)(v[0] - '0');
+        ch[nch].run = v[1] == '2';
         ch[nch++].may = v[1] == '1';
     }
     for (int i = 0; i < NMEM; i++) {
@@ -101,14 +102,15 @@ static choice *choice_of(int type, const wchar_t *name)
     return NULL;
 }
 
-/* may: 0 or 1, -1 = none */
-static void choose(int type, const wchar_t *name, int may)
+/* may: 0 or 1, -1 = none; run: it asks for execution too, which is a bit of its own */
+static void choose(int type, const wchar_t *name, int may, int run)
 {
     EnterCriticalSection(&sl);
     choice *c = choice_of(type, name);
     if (may < 0) { if (c) { *c = ch[nch - 1]; nch--; } }
-    else if (c) c->may = may != 0;
+    else if (c) { c->may = may != 0; c->run |= (uint8_t)run; }
     else if (nch < NCHOICE) {
+        ch[nch].run = (uint8_t)run;
         ch[nch].type = (uint8_t)type;
         ch[nch].may = may != 0;
         lstrcpynW(ch[nch++].name, name, RQ_NAME);
@@ -120,8 +122,14 @@ static void choose(int type, const wchar_t *name, int may)
 /* Written down only when it says something new: one line a day for each at most. */
 static void remember(const rq_ask *a, int n, int asleep)
 {
-    int t = today(), new = 0;
+    int t = today(), new = 0, more = 0;
     EnterCriticalSection(&sl);
+    /* blocked before it asked for execution as well */
+    for (int k = 0; k < n; k++) {
+        choice *c = a[k].bits & RQ_RUN ? choice_of(a[k].type, a[k].name) : NULL;
+        if (c && !c->may && !c->run) c->run = (uint8_t)(more = 1);
+    }
+    if (more) lists_save(1);
     for (int i = 0; asleep && i < nmem; i++) {
         int is = 0;
         for (int k = 0; k < n; k++) is |= a[k].type == mem[i].type && !lstrcmpiW(a[k].name, mem[i].name);
@@ -142,6 +150,7 @@ static void remember(const rq_ask *a, int n, int asleep)
     }
     if (new) lists_save(0);
     LeaveCriticalSection(&sl);
+    if (more) sleep_work(SJ_REQS);
 }
 
 /* ---------- Wi-Fi ----------
@@ -247,11 +256,10 @@ static void look(seen *s, const rq_ask *a)
     s->ours = s->mask && rq_ours(a->type, a->name);
 }
 
-static int over(void *ctx, int type, const wchar_t *name, DWORD mask)
+static int over(void *of, int type, const wchar_t *name, DWORD mask)
 {
-    (void)ctx;
-    if (rq_junk(type, name, mask)) { w.junk++; return 0; }
-    if (w.nover >= NASK || lstrlenW(name) >= RQ_NAME || !(mask & 3)) return 0;
+    if (rq_script(of, type, name, mask)) { w.junk++; return 0; }
+    if (w.nover >= NASK || lstrlenW(name) >= RQ_NAME || !(mask & RQ_ANY)) return 0;
     rq_ask a = { .type = (uint8_t)type };
     lstrcpyW(a.name, name);
     look(&w.over[w.nover++], &a);
@@ -275,7 +283,9 @@ static void read_asks(int now)
     w.state = rq_state();
     w.junk = w.nover = 0;
     ZeroMemory(w.over, sizeof w.over);
-    rq_each(over, NULL);
+    int of[4] = { 0 };
+    rq_each(rq_tally, of);
+    rq_each(over, of);
 }
 
 static void read_more(void)
@@ -319,7 +329,7 @@ static void choices_apply(void)
         if (in) c = ch[i];
         LeaveCriticalSection(&sl);
         if (!in) break;
-        if (rq_block(c.type, c.name, !c.may)) {
+        if (rq_block(c.type, c.name, c.may ? 0 : RQ_SCREEN | RQ_SYSTEM | (c.run ? RQ_RUN : 0))) {
             wchar_t m[160];
             ph_swprintf(m, PH_ARRAY(m), L"Windows did not take it: %s", c.name);
             ph_log("sleep: %ls", m);
@@ -344,10 +354,12 @@ static void report(void)
 #define JHIBER L"HiberOn"
 static void hiber(int on)
 {
-    BYTE one = 1;
-    if (on) jr_put(JR_ANY, JHIBER, &one, 1);
-    int r = rq_run(on ? L"/hibernate on" : L"/hibernate off", NULL, 0, 30000);
+    BYTE was = 1;                   /* 1 = off, 2 = a reduced file, which only a fast start can use */
+    if (on) { was += caps > 0 && caps & PC_REDUCED; jr_put(JR_ANY, JHIBER, &was, 1); }
+    else jr_get(JR_ANY, JHIBER, &was, 1);
+    int r = rq_run(on ? L"/hibernate on" : was == 2 ? L"/hibernate /type reduced" : L"/hibernate off", NULL, 0, 30000);
     caps = ph_sleep_caps();
+    if (on && caps > 0 && caps & PC_REDUCED) { r = rq_run(L"/hibernate /type full", NULL, 0, 30000); caps = ph_sleep_caps(); }
     if (!on || !(caps & PC_HIBER)) jr_put(JR_ANY, JHIBER, NULL, 0);
     if (on) ui_toast(caps & PC_HIBER ? L"Hibernation is on" : L"Windows did not turn hibernation on");
     ph_log("sleep: hibernation %s: %d", on ? "on" : "off", r);
@@ -355,14 +367,55 @@ static void hiber(int on)
 
 static void toast_n(const wchar_t *f, int n) { wchar_t m[96]; ph_swprintf(m, PH_ARRAY(m), f, n); ui_toast(m); }
 
+/* what a script left: its overrides, and its task */
+#define JTASK L"ScriptTask"
+static void clean(int back)
+{
+    BYTE one = 1;
+    if (back) {
+        int k = rq_clean_back();
+        if (k) toast_n(L"%d entries are back", k);
+        else ui_toast(L"The script's task is on again");
+        if (jr_get(JR_ANY, JTASK, &one, 1) && task_script(1) != 0) jr_put(JR_ANY, JTASK, NULL, 0);
+        w.task = task_script(-1);
+        return;
+    }
+    int k = rq_clean(), task = task_script(-1) == 1;
+    if (task) {
+        jr_put(JR_ANY, JTASK, &one, 1);
+        w.task = task_script(0);
+        if (w.task) { jr_put(JR_ANY, JTASK, NULL, 0); ui_toast(L"Windows did not turn the script's task off"); return; }
+    }
+    if (k) toast_n(L"%d entries taken out. Restart Windows once", k);
+    else if (task) ui_toast(L"The script's task is off");
+}
+static int cleaned(void) { BYTE b; return rq_cleaned() > 0 || jr_get(JR_ANY, JTASK, &b, 1) > 0; }
+
+/* The screen came on and nothing told of waking up. Windows writes 506 and 507 also when only the screen was
+   off; since 2020 the event says whether it slept, older ones show it by the deepest state */
+static int slept_event(void *ctx, const wchar_t *x)
+{
+    uint64_t v;
+    *(int *)ctx = (sf_num(x, L"SleepEntered", &v) || sf_num(x, L"DripsResidencyInUs", &v)) && v;
+    return 1;
+}
+static int slept(void)
+{
+    int yes = 0;
+    ph_winlog(L"System", L"*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and EventID=507 and TimeCreated[timediff(@SystemTime) <= 60000]]]",
+              1, slept_event, &yes);
+    return yes;
+}
+
 static void do_jobs(LONG j)
 {
     if (j & SJ_SYNC) wake_sync();
     if (j & SJ_REQS) choices_apply();
     if (j & SJ_HIBER) hiber(1);
     if (j & SJ_NOHIBER) hiber(0);
-    if (j & SJ_CLEAN) toast_n(L"%d entries taken out. Restart Windows once", rq_clean());
-    if (j & SJ_UNCLEAN) toast_n(L"%d entries are back", rq_clean_back());
+    if (j & SJ_CLEAN) clean(0);
+    if (j & SJ_UNCLEAN) clean(1);
+    if (j & SJ_SLEPT && slept()) sleep_news(SN_SLEPT);
     if (j & SJ_WIFI) wifi(1);
     if (j & SJ_NOWIFI) wifi(-1);
 }
@@ -375,7 +428,7 @@ static DWORD WINAPI work(LPVOID p)
         LONG j = InterlockedExchange(&jobs, 0);
         do_jobs(j);
         if (page_on || j & (SJ_CLEAN | SJ_UNCLEAN | SJ_WIFI | SJ_NOWIFI | SJ_HIBER | SJ_NOHIBER)) {
-            if (j & SJ_LOG) read_log();
+            if (j & SJ_LOG) { read_log(); w.task = task_script(-1); }
             read_asks(j != 0);
             if (j & (SJ_LIST | SJ_REQS | SJ_CLEAN | SJ_UNCLEAN) || w.group != group) read_more();
             if (j & (SJ_DEVS | SJ_SYNC)) { ZeroMemory(w.dev, sizeof w.dev); w.ndev = wake_devices(w.dev, WK_DEVS); }
@@ -406,7 +459,7 @@ void sleep_work(int job)
 
 static const wchar_t *const may_ch[] = { L"Blocked", L"Allowed", NULL };
 static ph_ctl dev_row[WK_DEVS], ask_row[NASK], more_row[NMORE];
-static struct { rq_ask a; uint8_t mask, ours, now, slept, group; int day; } who[NASK], what[NMORE];    /* what the rows stand for */
+static struct { rq_ask a; uint8_t mask, ours, now, ever, slept, group; int day; } who[NASK], what[NMORE];    /* what the rows stand for */
 static wk_dev dev[WK_DEVS];
 static int nwho, ndev;
 static struct { int type, want; uint64_t at; wchar_t name[RQ_NAME]; } last_set;     /* the last change of the user's */
@@ -466,10 +519,10 @@ static void f_worst(const ph_ctl *c, int32_t v, wchar_t *b, int n) { (void)c; (v
 
 static const wchar_t fix_ask[] =
     L"Asleep, the PC has no network, and after an hour on battery it hibernates: waking up then takes 10 to 15 seconds. Only the power "
-    L"button and the lid wake it. Woken on battery and left alone for 2 minutes, it hibernates too. What you have set "
+    L"button, the lid and the charger wake it. Woken on battery and left alone for 2 minutes, it hibernates too. What you have set "
     L"yourself on this page stays. All of it goes back when you turn this off or close Phawx ON.";
 static const wchar_t fix_ask_nohiber[] =
-    L"Asleep, the PC has no network, and only the power button and the lid wake it. Hibernation is off in Windows, so a long sleep "
+    L"Asleep, the PC has no network, and only the power button, the lid and the charger wake it. Hibernation is off in Windows, so a long sleep "
     L"still drains the battery: turn it on in the row below. What you have set yourself on this page stays. All of it goes back when "
     L"you turn this off or close Phawx ON.";
 
@@ -502,7 +555,8 @@ static void rel_junk(ph_ctl *c) { (void)c; sleep_work(SJ_UNCLEAN); }
 static void f_junk(const ph_ctl *c, int32_t v, wchar_t *b, int n) { (void)c; (void)v; if (u.junk) ph_swprintf(b, n, L"%d", u.junk); else b[0] = 0; }
 static int sub_junk(const ph_ctl *c, wchar_t *b, int n)
 {
-    lstrcpynW(b, c->active && u.junk < 20 ? L"Taken out. Hold X to put them back" : L"A script made Windows ignore them all", n);
+    lstrcpynW(b, u.junk ? L"A script made Windows ignore them all" : u.task == 1 ? L"A script hibernates the PC by its own rule" :
+              L"Taken out. Hold X to put them back", n);
     return TONE_DIM;
 }
 
@@ -517,6 +571,11 @@ static int net_off(void)
     int32_t v;
     return c && !(c->flags & CF_HIDDEN) && !(c->active ? (v = c->val, 0) : c->get(c, &v)) && !v;
 }
+static int forced(void)
+{
+    DWORD v;
+    return !reg_get_dword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Power", L"EnforceDisconnectedStandby", &v) && v == 1;
+}
 static int sub_net(const ph_ctl *c, wchar_t *b, int n)
 {
     (void)c;
@@ -528,6 +587,14 @@ static int set_wifi(ph_ctl *c, int32_t on) { (void)c; sleep_work(on ? SJ_WIFI : 
 static int get_wifi(ph_ctl *c, int32_t *o) { (void)c; wifi_was j[4]; *o = jr_get(JR_ANY, JWIFI, j, sizeof j) > 0; return 0; }
 static void rel_wifi(ph_ctl *c) { (void)c; sleep_work(SJ_NOWIFI); }
 static int sub_wifi(const ph_ctl *c, wchar_t *b, int n) { (void)c; lstrcpynW(b, L"Its driver ignores wake packets. Stays set", n); return TONE_DIM; }
+
+/* it was there before, or it is Phawx ON's */
+static int sub_force(const ph_ctl *c, wchar_t *b, int n)
+{
+    lstrcpynW(b, c->active ? L"Off in every sleep. Needs a restart" : forced() ? L"A script turned it on. Needs a restart" :
+              L"It stayed on last time. Needs a restart", n);
+    return TONE_DIM;
+}
 
 /* ----- devices ----- */
 
@@ -560,12 +627,15 @@ static int sub_dev(const ph_ctl *c, wchar_t *b, int n)
 
 /* ----- who keeps it awake ----- */
 
+/* is what it asks for blocked? One that asks for nothing now: is anything of it blocked */
+static int held(int asks, int mask) { asks &= RQ_ANY; return asks ? !(asks & ~mask) : (mask & RQ_ANY) != 0; }
+
 static int g_asks(ph_ctl *c, int32_t *o) { (void)c; *o = u.asks == -1 ? TONE_BAD : TONE_DIM; return 0; }
 static void f_asks(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 {
     int k = 0;
     (void)c; (void)v;
-    for (int i = 0; i < u.nnow; i++) k += !(u.now[i].mask & 3);
+    for (int i = 0; i < u.nnow; i++) k += !held(u.now[i].a.bits, u.now[i].mask);
     if (u.asks == -2) lstrcpynW(b, L"Looking", n);
     else if (u.asks < 0) lstrcpynW(b, L"Windows does not say who asks", n);
     else if (!k) lstrcpynW(b, L"Nothing keeps it awake right now", n);
@@ -578,7 +648,8 @@ static int get_ask(ph_ctl *c, int32_t *o)
 {
     int m = c >= more_row && c < more_row + NMORE;
     const rq_ask *a = m ? &what[c->arg].a : &who[c->arg].a;
-    *o = just_set(a->type, a->name) && ph_ms() - last_set.at < 3000 ? last_set.want : !((m ? what[c->arg].mask : who[c->arg].mask) & 3);
+    *o = just_set(a->type, a->name) && ph_ms() - last_set.at < 3000 ? last_set.want :
+         !(m ? held(what[c->arg].now, what[c->arg].mask) : held(who[c->arg].now, who[c->arg].mask));
     return 0;
 }
 
@@ -589,7 +660,7 @@ static int set_ask(ph_ctl *c, int32_t may)
     DWORD now = rq_mask(a->type, a->name);
     int ours = rq_ours(a->type, a->name);
     /* allowed again: without a choice, unless somebody else had blocked it */
-    choose(a->type, a->name, may ? (now & 3 && !ours ? 1 : -1) : 0);
+    choose(a->type, a->name, may ? (now & RQ_ANY && !ours ? 1 : -1) : 0, ((m ? what[c->arg].now : who[c->arg].now | who[c->arg].ever) & RQ_RUN) != 0);
     last_set.type = a->type;
     last_set.want = may;
     last_set.at = ph_ms();
@@ -605,18 +676,18 @@ static int sub_ask(const ph_ctl *c, wchar_t *b, int n)
     int mask = m ? what[i].mask : who[i].mask, ours = m ? what[i].ours : who[i].ours, now = m ? what[i].now : who[i].now;
     int fresh = just_set(a->type, a->name) && ph_ms() - last_set.at < 4000;
     if (fresh) { lstrcpynW(b, last_set.want ? L"Allowed again" : L"Blocked", n); return TONE_DIM; }
-    if (just_set(a->type, a->name) && !last_set.want && !(mask & 3)) { lstrcpynW(b, L"Windows still lets it", n); return TONE_BAD; }
-    if (mask & 3) {
+    if (just_set(a->type, a->name) && !last_set.want && !held(now, mask)) { lstrcpynW(b, L"Windows still lets it", n); return TONE_BAD; }
+    if (held(now, mask)) {
         /* it may go on asking: what Windows makes of it shows in the state of the whole PC, unless another asks too */
         int others = 0;
-        for (int k = 0; k < u.nnow; k++) if (!(u.now[k].mask & 3)) others |= u.now[k].a.bits;
+        for (int k = 0; k < u.nnow; k++) others |= u.now[k].a.bits & ~u.now[k].mask;
         if (now & 3 && u.state >= 0 && !(u.state & now & 3)) lstrcpynW(b, L"It asks, Windows does not listen", n);
         else if (now & 3 && u.state >= 0 && !(others & now & 3)) { lstrcpynW(b, L"Windows still lets it", n); return TONE_BAD; }
         else if (now) lstrcpynW(b, L"Blocked. It still asks", n);
         else lstrcpynW(b, ours ? L"Blocked by Phawx ON" : L"Blocked, not by Phawx ON", n);
         return TONE_DIM;
     }
-    if (now) { lstrcpynW(b, now & RQ_SCREEN ? L"Keeps the screen on now" : L"Keeps the PC awake now", n); return TONE_BAD; }
+    if (now) { lstrcpynW(b, now & ~mask & RQ_SCREEN ? L"Keeps the screen on now" : L"Keeps the PC awake now", n); return TONE_BAD; }
     int day = m ? 0 : who[i].day, ago = today() - day;
     if (!day) lstrcpynW(b, L"Does not ask right now", n);
     else if (who[i].slept) lstrcpynW(b, L"Asked when it last went to sleep", n);
@@ -632,8 +703,8 @@ static int sub_more(const ph_ctl *c, wchar_t *b, int n)
 {
     int k = 0;
     (void)c;
-    for (int i = 0; i < u.nmore && i < NMORE; i++) k += (u.more[i].mask & 3) != 0;
-    if (!group) lstrcpynW(b, L"Every driver, service, program", n);
+    for (int i = 0; i < u.nmore && i < NMORE; i++) k += (u.more[i].mask & RQ_ANY) != 0;
+    if (!group) lstrcpynW(b, L"More drivers, services, programs", n);
     else if (u.group != group) lstrcpynW(b, L"Looking", n);
     else if (u.nmore > NMORE) ph_swprintf(b, n, L"The first %d of %d", NMORE, u.nmore);
     else if (!u.nmore) lstrcpynW(b, L"None here", n);
@@ -674,7 +745,7 @@ int sleep_help(const ph_ctl *c, wchar_t *b, int n)
         [DC_OTHER] = L"Blocked saves battery, unless you wake the PC with it", [DC_POINTER] = L"Better blocked: a nudge in the bag wakes the PC",
         [DC_KEYS] = L"Better blocked, unless you wake it from a dock keyboard", [DC_PAD] = L"Better blocked: a button pressed in the bag wakes it",
         [DC_USB] = L"Better blocked: it wakes the PC for what is plugged in", [DC_NET] = L"Better blocked: the network can wake the PC any time",
-        [DC_FINGER] = L"Leave it allowed: it is often in the power button",
+        [DC_FINGER] = L"Leave it allowed: it is often in the power button", [DC_BUTTON] = L"Leave it allowed: it may be the power button itself",
     };
     if (c >= dev_row && c < dev_row + WK_DEVS) lstrcpynW(b, wk[dev[c->arg].cls], n);
     else if (c >= ask_row && c < ask_row + NASK) lstrcpynW(b, ask[sort_of(&who[c->arg].a, 0)], n);
@@ -684,14 +755,14 @@ int sleep_help(const ph_ctl *c, wchar_t *b, int n)
 }
 
 /* the question before something is blocked that may be missed; none before it is allowed */
-static void question(ph_ctl *c, const rq_ask *a, int mask, int grp)
+static void question(ph_ctl *c, const rq_ask *a, int blocked, int grp)
 {
     int k = sort_of(a, grp);
     c->desc = k == K_GAME ? L"A gamepad is no input to Windows, so a game asks for the screen to stay on. Blocked, the screen may go off while you play. Block it?" :
               k == K_SERVICE ? L"Windows or a program may be in the middle of an update, a backup or a download when the PC falls asleep. Block it?" :
               k == K_AUDIO ? L"While music or a film plays and nobody touches the PC, it may now fall asleep. Block it?" :
               k == K_LEGACY ? L"Windows does not know which driver this is, and blocking it does not always work. Block it?" : NULL;
-    c->flags = (uint16_t)(c->desc && !(mask & 3) ? c->flags | CF_CONFIRM : c->flags & ~CF_CONFIRM);
+    c->flags = (uint16_t)(c->desc && !blocked ? c->flags | CF_CONFIRM : c->flags & ~CF_CONFIRM);
 }
 
 /* ----- what the thread found, into the rows ----- */
@@ -724,13 +795,15 @@ static void fill(void)
         int32_t v;
         if (c) show(c, hib && !c->get(c, &v));
     }
-    if (u.read) rows[R_JUNK].active = rq_cleaned() > 0;
-    show(&rows[R_JUNK], u.junk >= 20 || rows[R_JUNK].active);
-    if (u.junk >= 20) {
-        static wchar_t q[480];
-        ph_swprintf(q, PH_ARRAY(q), L"A script for handhelds told Windows to ignore %d drivers, services and programs that want the PC to stay awake. Most of these names "
-                    L"do nothing, but with the rest a download or an update can be cut off by sleep. Take them all out? What you block on this page stays, "
-                    L"and holding this row puts them back.", u.junk);
+    if (u.read) rows[R_JUNK].active = cleaned();
+    show(&rows[R_JUNK], u.junk || u.task == 1 || rows[R_JUNK].active);
+    if (u.junk || u.task == 1) {
+        static wchar_t q[560];
+        if (u.junk) ph_swprintf(q, PH_ARRAY(q), L"A script for handhelds told Windows to ignore %d drivers, services and programs that want the PC to stay awake, so sleep can "
+                                L"cut off a download or an update. Take all %d out? One of your own goes too if it looks the same. What you block on this page stays.%s "
+                                L"Holding this row puts all of it back.", u.junk, u.junk, u.task == 1 ? L" The script's task, which hibernates the PC after waking, is turned off." : L"");
+        else lstrcpyW(q, L"A script for handhelds left the task Sleep_Lid_Fix in Windows. After each waking it hibernates the PC on battery where it finds no screen on, "
+                         L"whatever is set on this page. Turn it off? Holding this row turns it on again.");
         rows[R_JUNK].desc = q;
         rows[R_JUNK].flags |= CF_CONFIRM;
     }
@@ -743,7 +816,8 @@ static void fill(void)
     ph_ctl *force = ph_ctl_find("sleep.netforce");
     int off = net_off(), since = cfg_get_int("sleep", "netoff", 0);
     if (begun && off != (since != 0)) { since = off ? (int)(clock_now() / 60) : 0; cfg_set_int("sleep", "netoff", since); }
-    show(force, force && (force->active || (since && l->end && l->net == 0 && l->secs >= SF_SHORT && (l->end - l->secs) / 60 > since)));
+    if (force) force->sub = sub_force;
+    show(force, force && (force->active || forced() || (since && l->end && l->net == 0 && l->secs >= SF_SHORT && (l->end - l->secs) / 60 > since)));
 
     /* devices: the ones shown keep their places, the others follow */
     uint8_t here[WK_DEVS] = { 0 };
@@ -764,12 +838,12 @@ static void fill(void)
     for (int i = 0; u.asks != -2 && i < nmem; i++) {
         rq_ask a = { .type = mem[i].type };
         lstrcpyW(a.name, mem[i].name);
-        if ((k = slot(&a)) >= 0) { who[k].day = mem[i].day; who[k].slept = mem[i].slept; }
+        if ((k = slot(&a)) >= 0) { who[k].day = mem[i].day; who[k].ever = mem[i].bits; who[k].slept = mem[i].slept; }
     }
     LeaveCriticalSection(&sl);
     for (k = 0; k < nwho; k++) {
         ask_row[k].label = who[k].a.name;
-        question(&ask_row[k], &who[k].a, who[k].mask, 0);
+        question(&ask_row[k], &who[k].a, held(who[k].now, who[k].mask), 0);
         show(&ask_row[k], 1);
     }
 
@@ -784,7 +858,7 @@ static void fill(void)
         what[k].now = 0;
         for (int i = 0; i < u.nnow; i++) if (u.now[i].a.type == what[k].a.type && !lstrcmpiW(u.now[i].a.name, what[k].a.name)) what[k].now = u.now[i].a.bits;
         more_row[k].label = what[k].a.name;
-        question(&more_row[k], &what[k].a, what[k].mask, u.group);
+        question(&more_row[k], &what[k].a, held(what[k].now, what[k].mask), u.group);
     }
 }
 
@@ -792,6 +866,7 @@ static int shown_group;
 int sleep_msg(int why)
 {
     if (why == SN_SCREEN) return wake_late();
+    if (why == SN_SLEPT) { wake_slept(); return 0; }
     EnterCriticalSection(&sl);
     u = d;
     LeaveCriticalSection(&sl);
@@ -808,6 +883,8 @@ void sleep_page(int open)
     if (!!open == page_on) return;
     InterlockedExchange(&page_on, open != 0);
     if (!open) return;
+    int now = ph_sleep_caps();      /* hibernation can have been turned off since the start */
+    if (now >= 0) caps = now;
     nwho = ndev = u.nnow = u.nover = 0;
     u.asks = -2;
     group = 0;
@@ -835,8 +912,9 @@ void sleep_event(int why)
         int64_t t = clock_now();
         int s = (int)(t - nap.at), used = nap.left - left;
         char v[96];
+        /* plugged in at one end only: what it lost says that it slept on battery */
         if (s > 60 && used >= 0) {
-            ph_snprintf(v, sizeof v, "%d|%d|%d|%d|%d", (int)(t / 86400), (int)(t % 86400), (int)(used * 1000ll / full), (int)(used * 3600ll / s), ac || nap.ac);
+            ph_snprintf(v, sizeof v, "%d|%d|%d|%d|%d", (int)(t / 86400), (int)(t % 86400), (int)(used * 1000ll / full), (int)(used * 3600ll / s), !used && (ac || nap.ac));
             cfg_set_str("sleep", "nap", v);
         }
     }
@@ -919,7 +997,7 @@ void sleep_init(void)
                 L"Phawx ON is closed; holding this row turns it off again.", (int)((ms.ullTotalPhys * 2 / 5 + (1u << 29)) >> 30));
     rows[R_HIBER].desc = q;
     rows[R_HIBER].active = jr_get(JR_ANY, JHIBER, &one, 1) == 1;
-    rows[R_JUNK].active = rq_cleaned() > 0;
+    rows[R_JUNK].active = cleaned();
     if (!get_wifi(NULL, &on) && on) rows[R_WIFI].active = rows[R_WIFI].val = 1;
     if (caps >= 0 && !(caps & PC_MODERN)) show(&rows[R_REPORT], 0);
     ph_register_ctls(rows, R_N);
@@ -939,6 +1017,7 @@ void sleep_start(void)
     choice left = { 0 };
     rq_each(stray, &left);
     if (nch || left.name[0]) sleep_work(SJ_REQS);
+    if (wake_picks()) sleep_work(SJ_SYNC);
 }
 
 void sleep_stop(void)

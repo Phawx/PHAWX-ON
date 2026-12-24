@@ -281,13 +281,14 @@ DWORD PowerReadACValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g,
 DWORD PowerReadDCValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD *v) { *v = pws(s, g)[1]; return 0; }
 DWORD PowerWriteACValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD v) { if (!deaf || !is_mode_guid(s)) pws(s, g)[0] = v; return 0; }
 DWORD PowerWriteDCValueIndex(HKEY r, const GUID *s, const GUID *u, const GUID *g, DWORD v) { if (!deaf || !is_mode_guid(s)) pws(s, g)[1] = v; return 0; }
-static int no_aoac, no_s3 = 1, no_hiber;
+static int no_aoac, no_s3 = 1, no_hiber, reduced;
 BOOLEAN GetPwrCapabilities(SYSTEM_POWER_CAPABILITIES *c)
 {
     memset(c, 1, sizeof *c);
     c->spare2[2] = !no_aoac;
     c->SystemS3 = !no_s3;
     c->HiberFilePresent = !no_hiber;
+    c->spare3[0] = reduced ? 1 : 2;             /* HiberFileType: winnt.h's HIBERFILE_TYPE_REDUCED and _FULL */
     return TRUE;
 }
 /* the old calls work on the source in use; this machine's ABI passes a GUID by value differently
@@ -1745,6 +1746,7 @@ static void test_standby(void)
     set("sleep.fix", 1); killed(); fix.active = 0; restart(&bk_winpower); CHECK(V(HIBER, 0, 10800) && V(NET, 1, 2) && V(USB, 2, 2) && journal() == 0);
     /* no hibernation; the old kind of sleep */
     no_hiber = 1; set("sleep.fix", 1); CHECK(V(HIBER, 0, 10800) && V(NET, 0, 0)); reset("sleep.fix"); no_hiber = 0;
+    CHECK(ph_sleep_caps() & PC_HIBER); reduced = 1; CHECK((ph_sleep_caps() & (PC_HIBER | PC_REDUCED)) == PC_REDUCED); reduced = 0;
     no_aoac = 1; no_s3 = 0; set("sleep.fix", 1); CHECK(V(HIBER, 0, 3600) && V(NET, 1, 2) && V(HYB, 1, 0)); reset("sleep.fix"); no_aoac = 0; no_s3 = 1;
     wchar_t b[32]; h->fmt(h, 0, b, 32); CHECK(!wcscmp(b, L"Windows decides")); no_aoac = 1; h->fmt(h, 0, b, 32); CHECK(!wcscmp(b, L"Never")); no_aoac = 0;
     CHECK(journal() == 0);

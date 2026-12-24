@@ -330,6 +330,27 @@ static int task_do(int what)
     return r;
 }
 
+/* TDP\Sleep_Lid_Fix, which the scripts for handhelds register: at every waking it looks and hibernates, beside
+   the app's own rule. Only switched off, never deleted: it is theirs */
+int task_script(int on)
+{
+    HRESULT co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    ITaskFolder *f = task_root();
+    IRegisteredTask *t = NULL;
+    BSTR name = SysAllocString(L"TDP\\Sleep_Lid_Fix");
+    VARIANT_BOOL en;
+    int r = -1;
+    if (f && name && SUCCEEDED(ITaskFolder_GetTask(f, name, &t)) && t) {
+        if (on >= 0) IRegisteredTask_put_Enabled(t, on ? VARIANT_TRUE : VARIANT_FALSE);
+        if (SUCCEEDED(IRegisteredTask_get_Enabled(t, &en))) r = en != VARIANT_FALSE;
+        IRegisteredTask_Release(t);
+    }
+    SysFreeString(name);
+    if (f) ITaskFolder_Release(f);
+    if (SUCCEEDED(co)) CoUninitialize();
+    return r;
+}
+
 int task_state(void) { return task_do(T_READ); }
 int task_set(int on) { return task_do(on ? T_WRITE : T_DELETE); }
 

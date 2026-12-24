@@ -1,5 +1,5 @@
 /* ctl.exe <command>: does to a running Phawx ON what Windows, a pad or a user would.
-   suspend | wake: as Windows tells of them, and only if the program asked for it; twice each. touch: somebody touches the PC
+   suspend | wake: as Windows tells of them, and only if the program asked for it; twice each. touch: somebody touches the PC; unlock: signs in
    devices: a device came or went
    power | resume | endsession | profile | toggle | quit | hk <2..5> | nav <IN_*> | hold <ms> | fg <title> | box [ok] | msg <n> <w> <l>
    crash: a thread of it that runs into a bad address | holdec <ms>: another program holds the fan controller's mutex | mutex <name> <ms>
@@ -176,7 +176,8 @@ int main(int c, char **v)
         for (int i = 0; i < 2 && IS("wake"); i++) SendMessageW(w, WM_POWERBROADCAST, PBT_APMRESUMESUSPEND, 0);
         return 0;
     }
-    if (IS("devices")) SendMessageW(w, WM_DEVICECHANGE, 7, 0);
+    if (IS("unlock")) SendMessageW(w, 0x2B1, 8, 0);                     /* WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK */
+    else if (IS("devices")) SendMessageW(w, WM_DEVICECHANGE, 7, 0);
     else if (IS("display")) SendMessageW(w, WM_DISPLAYCHANGE, 32, 0);
     else if (IS("power")) SendMessageW(w, WM_POWERBROADCAST, PBT_APMPOWERSTATUSCHANGE, 0);
     else if (IS("resume")) SendMessageW(w, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC, 0);
