@@ -1377,6 +1377,15 @@ static void ended(void)
     if (mode == M_CYCLE) {
         ph_log("cycling: ended (%ld) after %d rounds, %d to %d MHz", (long)why, rounds, seen_lo, seen_hi);
         cycle_over();
+        /* the limits of the user's own went with the ones that were cycled */
+        for (int i = 0; i < PH_ARRAY(own); i++) {
+            ph_ctl *c = ph_ctl_find(own[i]);
+            if (!c || !c->active || !c->set || !(c->flags & CF_AUTOTDP) || (c->flags & CF_HIDDEN)) continue;
+            uint8_t d = c->dirty;
+            ph_ctl_apply(c, c->val);
+            c->dirty = d;
+        }
+        wp_commit();
         /* a profile may have come or gone meanwhile */
         ph_ctl *a = ph_ctl_find("auto.on");
         if (a ? a->active && a->val : was_auto) { int r = autotdp_start(); if (a) a->failed = r != 0; }

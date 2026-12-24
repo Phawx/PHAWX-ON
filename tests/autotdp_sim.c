@@ -1080,6 +1080,10 @@ static const scen scens[] = {
       .from = 30, .to = 300, .sht = 0.04f, .epp_free = 700, .epp_back = 420 },
     /* the two parts work at the same time and each has time to spare: a late frame is no reason to raise both */
     { "V-Sync at 40 Hz, both parts busy", 0, 24, 40, 22, 5, 40, 40, 2000, 1, 1, 0, 1, 0, 700, 1, .vsync = 1, .miss = 15, .from = 240, .over = 0.07f },
+    /* a GPU that has time to spare draws all of the TDP that is left: a CPU that has just what it needs does not keep it there, nor below that */
+    { "V-Sync, the TDP, both parts busy", 0, 20, 30, 18, 5, 60, 60, 2000, 1, 1, 0, 1, 0, 700, 1, TDPCLK, .tdp = 25, .vsync = 1, .miss = 20, .from = 240, .over = 0.22f },
+    { "V-Sync, a TDP of 15 W that is all needed at times", 0, 28, 40, 18, 5, 60, 60, 2000, 1, 1, 0, 1, 0, 700, 1, TDPCLK, .tdp = 15, .vsync = 1, .miss = 22,
+      .from = 240, .over = 0.30f },
     { "max clocks of Windows and of the GPU page are ceilings", 0, 9, 16, 24, 4, 0, 60, 2000, 1, 1, 0, 1, 0, 300, 0, .winc = 3000, .drvg = 900, .from = 60 },
     { "Windows keeps one P-core awake, hybrid", 1, 6, 12, 18, 4, 60, 60, 2000, 1, 1, 0, 1, 0, 400, 1, .keep_p = 1, .from = 200, .over = 0.12f },
 };
@@ -1530,6 +1534,10 @@ static int targets(void)
     tdp_hold(1); ok &= cap_tdp == 1;
     tdp_clk.rated = 0;
     tdp_hold(1); ok &= cap_tdp == 15000;
+    /* the user's own TDP goes in the middle of a game: what was held for it goes too */
+    tdp_clk.max_mhz = 9000; tdp_hold(1); ok &= cap_tdp == 9000;
+    tdp_clk.max_mhz = 15000; tdp_clk.rated = 1; tdp_hold(1); ok &= cap_tdp == 15000;
+    tdp_clk.rated = 0;
     tdp_hold(0);
     /* the sweet spot of Test clocks is a limit for play without AutoTDP; the same clock set by hand is one for both */
     ctls[K_GPUMAX].active = 1; ctls[K_GPUMAX].val = sweet_mhz = 1500;
@@ -1538,7 +1546,26 @@ static int targets(void)
     sweet_mhz = 0;
     dom_limits(&dg, 0, 0);
     ok &= dg.ceil == 1500 && dg.by_top;
+    /* Keep these clocks counts for AutoTDP beside a sweet spot, above it as well as at just that clock, and gives it back */
+    for (int at = 1500; at <= 1650; at += 150) {
+        gm->active = 1; gm->val = sweet_mhz = 1500; st.gpu_mhz = at;
+        set_keep(&ctls[K_KEEP], 0);
+        dom_limits(&dg, 0, 0);
+        ok &= gm->val == at && dg.ceil == at && dg.by_top == 1;
+        set_keep(&ctls[K_KEEP], 0);
+        dom_limits(&dg, 0, 0);
+        ok &= gm->active && gm->val == 1500 && dg.ceil == gpu_clk.max_mhz;
+    }
+    cm->active = cm->val = sweet_mhz = 0;
     ctls[K_GPUMAX].active = 0; ctls[K_GPUMAX].val = 0;
+    /* without a game a fixed clock goes back to what the driver has for that time, whatever ceiling Test clocks found;
+       it is not fixed for that alone, and a maximum of the user's own stays */
+    gpu_clk.fixed = 1; dom_start(&dg, &gpu_clk); dom_limits(&dg, 0, 1500); cap_gpu = 777;
+    full_speed(); dom_idle(&dg, 1); ok &= cap_gpu == 777;
+    dg.cur = 600; dom_apply(&dg, 0); ok &= cap_gpu == 600;
+    full_speed(); dom_idle(&dg, 0); ok &= cap_gpu == gpu_clk.max_mhz;
+    gm->active = 1; gm->val = 1200; dom_limits(&dg, 0, 1500); full_speed(); dom_idle(&dg, 0); ok &= cap_gpu == 1200;
+    gm->active = gm->val = 0; dom_limits(&dg, 0, 0); dom_release(&dg); gpu_clk.fixed = 0;
     /* a TDP that goes up, as on the charger: the lever that was at the top goes with it, one below stays */
     has_tdp = 1;
     tdp_clk.max_mhz = 11000;
@@ -1551,6 +1578,19 @@ static int targets(void)
     tdp_clk.max_mhz = 25000;
     dom_limits(&dg, 0, 0);
     ok &= dg.cur == 9000;
+    /* tries of EPP 0 that gave nothing make the next one wait, but not in another game */
+    kn[KN_EPP].on = 1; kn[KN_EPP].home = kn[KN_EPP].cur = EPP_HOME; dc.cur = dc.ceil;
+    for (int g = 0; g < 2; g++) {
+        uint64_t t = 1000000 + (uint64_t)g * 9000000, end;
+        kn_reset();
+        for (int n = g ? 1 : 5; n; n--) {
+            while (!brake) epp_brake(t += 250, 50.0f, 1);
+            while (brake) epp_brake(t += 250, 50.0f, 1);
+        }
+        end = brake_next - t;
+        ok &= g ? end <= 5000 : end > 300000;
+    }
+    kn_reset();
     has_tdp = 0;
     InterlockedExchange(&running, 0);
     memset(&st, 0, sizeof st);
