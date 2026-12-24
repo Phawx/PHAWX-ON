@@ -721,6 +721,17 @@ static void test_tdp_clk(void)
     bk_intel.tick();
     CHECK(hw_tdp == 8000 && hw_boost == 8000 && d->max_mhz == 12000);
     CHECK(d->reset(d) == 0 && msr == 0x00DD80A000DD8060ull && !watched);
+    /* a second limit that is lower stays as it is */
+    ctl_fresh();
+    msr = 0x00DD805000DD8078ull;            /* 15 W, 10 W */
+    now_ms += 5000;
+    bk_intel.tick();
+    CHECK(d->set_max(d, 14000) == 0 && hw_tdp == 14000 && hw_boost == 10000);
+    CHECK(d->set_max(d, 8000) == 0 && hw_tdp == 8000 && hw_boost == 8000);
+    CHECK(d->reset(d) == 0 && msr == 0x00DD805000DD8078ull);
+    msr = FACTORY;
+    now_ms += 5000;
+    bk_intel.tick();
     /* the user's TDP is the most, also when it changes meanwhile */
     ctl_fresh();
     ph_ctl_apply(tdp, 20000);

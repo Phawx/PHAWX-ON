@@ -124,7 +124,7 @@ typedef struct ph_clk {
     int  fixed;                                   /* set_max fixes the clock instead of capping it; `cur` then shows whether it follows */
     uint16_t vendor;                              /* a GPU's PCI vendor, 0 = not known: whose adapter Test clocks loads */
     uint8_t igpu;                                 /* it is the integrated one */
-    uint8_t rated;                                /* the TDP in force cannot be read: max_mhz is what the chip is rated for */
+    uint8_t rated;                                /* the TDP in force cannot be read: max_mhz is what this device is known to have */
     void (*refused)(struct ph_clk *d);            /* optional: the hardware takes the value but does not follow it */
     const unsigned int *list;                     /* optional: the only clocks it takes, the highest first */
     int  nlist;
@@ -425,6 +425,7 @@ typedef struct ph_fps {
     float  low1;         /* 1% low over ~3 s */
     float  frametime_ms; /* latest */
     float  ft_p99_ms;
+    float  ft_top;       /* the longest of the last 0.5 s, two frames in a row together as one */
     float  gpu_busy_ms;  /* PresentMon only, else 0 */
     float  cpu_busy_ms;  /* PresentMon only, else 0 */
     float  gpu_p95, cpu_p95;    /* what 19 of 20 frames in 2 s stay under, 0 = not known */
@@ -465,7 +466,7 @@ typedef struct ph_auto_state {
     int   target;             /* what is held: less than `asked` where that is out of reach */
     int   asked;
     int   limit;              /* what keeps it there: 1 the CPU, 2 the GPU, 3 the game, +4 = by the ceiling the user set */
-    int   ceil_mhz, turbo;    /* that ceiling; 1 = it is the turbo limit, 2 = the user's max clock */
+    int   ceil_mhz, turbo;    /* that ceiling; 1 = it is the turbo limit, 2 = the max clock on the Quick page, 3 = the one on the part's own page */
     int   easier;             /* out of reach: a lower target that is not, 0 = none */
     float fps;
     int   cpu_util, gpu_util;

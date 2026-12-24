@@ -222,7 +222,8 @@ static int32_t dc_cap(int32_t mw) { return capped() && mw > ctls[C_DCMAX].val ? 
 
 /* the TDP as the user or the firmware has it, whatever AutoTDP holds; 0 = not known */
 static int32_t tdp_set_to(void) { return ctls[C_TDP].active ? ctls[C_TDP].val : orig[S_STAPM_LIMIT] > 0 ? orig[S_STAPM_LIMIT] : 0; }
-/* Van Gogh and Mendocino do not tell their limits: until the user sets one, AutoTDP counts what they are rated for */
+/* Van Gogh and Mendocino do not tell their limits. A Steam Deck has 15 W: that counts for AutoTDP until the user
+   sets a TDP. What other makers set there is not known, and could not be put back. */
 static int32_t rated;
 static int32_t tdp_now(void) { int32_t t = tdp_set_to(); return dc_cap(t ? t : rated); }
 
@@ -242,11 +243,11 @@ static int32_t rows_want(int s)
     return dc_cap(v);
 }
 
-/* what AutoTDP holds goes for all power limits, up to the user's TDP */
+/* what AutoTDP holds goes for all power limits, up to the user's TDP; one that is lower stays as it is */
 static int32_t want(int s)
 {
-    if (!held_mw || !is_tdp(s)) return rows_want(s);
-    return tdp_now() && held_mw > tdp_now() ? tdp_now() : held_mw;
+    int32_t v = rows_want(s), top = tdp_now(), h = top && held_mw > top ? top : held_mw;
+    return !held_mw || !is_tdp(s) || (v > 0 && v < h) ? v : h;
 }
 
 /* a row asks for this limit: then it is watched, also where it equals the original */
@@ -1306,7 +1307,7 @@ static void limits_init(const saved *j)
     else hide(C_FCLK);
     if (!smu_has(S_MIN_GFXCLK)) { hide(C_GMIN); gpu_clk.set_min = NULL; }
     tdp_clk.min_mhz = lo;
-    rated = (fam == AF_VANGOGH || fam == AF_MENDOCINO) && orig[S_STAPM_LIMIT] <= 0 ? 15000 : 0;
+    rated = (fam == AF_VANGOGH || fam == AF_MENDOCINO) && !wcsncmp(g_plat.maker, L"Valve", 5) && orig[S_STAPM_LIMIT] <= 0 ? 15000 : 0;
     if (smu_has(S_STAPM_LIMIT)) ph_register_tdp_clk(&tdp_clk);
 }
 
