@@ -1574,6 +1574,19 @@ static int targets(void)
     tdp_clk.max_mhz = 25000;
     dom_limits(&dg, 0, 0);
     ok &= dg.cur == 9000;
+    /* tries of EPP 0 that gave nothing make the next one wait, but not in another game */
+    kn[KN_EPP].on = 1; kn[KN_EPP].home = kn[KN_EPP].cur = EPP_HOME; dc.cur = dc.ceil;
+    for (int g = 0; g < 2; g++) {
+        uint64_t t = 1000000 + (uint64_t)g * 9000000, end;
+        kn_reset();
+        for (int n = g ? 1 : 5; n; n--) {
+            while (!brake) epp_brake(t += 250, 50.0f, 1);
+            while (brake) epp_brake(t += 250, 50.0f, 1);
+        }
+        end = brake_next - t;
+        ok &= g ? end <= 5000 : end > 300000;
+    }
+    kn_reset();
     has_tdp = 0;
     InterlockedExchange(&running, 0);
     memset(&st, 0, sizeof st);
