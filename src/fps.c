@@ -487,6 +487,7 @@ static void publish(int running)
                 frame *f = back(i);
                 if (f->qpc <= w3) break;
                 if (f->qpc > w05) {
+                    s.ft_top = f->ft + back(i + 1)->ft > s.ft_top * 2 ? (f->ft + back(i + 1)->ft) / 2 : s.ft_top;
                     if (f->cpu >= 0) { cs += f->cpu; cn++; }
                     if (f->gpu >= 0) { gs += f->gpu; gn++; }
                 }

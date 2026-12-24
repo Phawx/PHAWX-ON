@@ -1131,10 +1131,10 @@ static int cpu_max_mhz(void)
 
 /* Where the CPU max clock on Quick works through these caps, it and the row of a kind of core set
    the same thing: the lower one counts, whichever came last. v is one of them, the other is looked
-   up here. AutoTDP and Test clocks have the user's own put aside. */
+   up here. AutoTDP stays under the row of each kind of core; Test clocks has both put aside. */
 static DWORD freq_low(const GUID *g, DWORD v, int quick)
 {
-    if (autotdp_running() || testclk_running()) return v;
+    if (testclk_running() || (!quick && autotdp_running())) return v;
     ph_ctl *x = quick ? NULL : ph_ctl_find("auto.cpumax");
     for (int i = 0; quick && i < PH_ARRAY(ctls) && !x; i++) if (ctls[i].ctx == (g == &G_FREQMAX ? &M_FREQ0 : &M_FREQ1)) x = &ctls[i];
     if (!x || !x->active || x->val <= 0 || (x->flags & CF_HIDDEN) || (!quick && ph_cpu_clk() != &winclk)) return v;
@@ -1199,7 +1199,7 @@ static ph_clk winclk = {
     .set_max = clk_set_max,
     .reset = clk_reset,
     .util = clk_util,
-    .prio = 10,
+    .prio = 10, .costly = 1,
 };
 
 /* ---------- backend ---------- */
