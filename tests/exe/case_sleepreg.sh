@@ -20,3 +20,5 @@ ini "[global]" "app.migrated=1" "power.sleepnet=0" "[sleep]" "netoff=100"; start
 echo "uninstall puts all of it back"
 (cd "$APP" && exec setsid wine PhawxON.exe /uninstall >/dev/null 2>&1) & sleep 7; ctl box ok >/dev/null; gone
 is "Wi-Fi" "$(v '*WakeOnPattern') $(v '*WakeOnMagicPacket')" "1 1"; is "the force" "$(reg_get "$P" EnforceDisconnectedStandby)" ""; is "the script's value" "$(reg_get "$P\\ModernSleep" EnabledActions)" 0x0; is "journal keys left" "$(journal)" 0
+echo "a script had forced the network off: there is a row for it"
+reg_set "$P" EnforceDisconnectedStandby 1; ini "[global]" "app.migrated=1"; start; page; to_row "Force the network off asleep"; shot byscript; ctl nav 2; sleep 0.8; is "off" "$(reg_get "$P" EnforceDisconnectedStandby)" ""; ctl hold 700; sleep 0.6; is "held: as it was" "$(reg_get "$P" EnforceDisconnectedStandby)" 0x1; quit

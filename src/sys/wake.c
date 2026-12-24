@@ -8,7 +8,7 @@
    - Devices: Windows' own per-device switch, the box "Allow this device to wake the computer" in the
      Device Manager. One row turns it off for all of them, and each has a row of its own that counts
      more. What Phawx ON changed is in the journal, by name, and goes back. The power button and the
-     lid are no such devices.
+     lid are no such devices, or are left out where they are.
    - Awake, and nobody there: on battery it hibernates after a while without a button, a touch or a key. */
 
 typedef BOOLEAN (WINAPI *open_fn)(ULONG);
@@ -29,78 +29,205 @@ static unnotify_fn p_unnotify;
 static sleep_fn p_sleep;
 
 #define F_PRESENT   0x20000000u     /* DEVICEPOWER_FILTER_DEVICES_PRESENT */
+#define F_ID        0x80000000u     /* DEVICEPOWER_HARDWAREID: the same walk tells the hardware id for the name */
 #define F_ARMED     0x08000000u     /* DEVICEPOWER_FILTER_WAKEENABLED */
 #define F_CAN       0x04000000u     /* DEVICEPOWER_FILTER_WAKEPROGRAMMABLE: the user may choose */
 #define CAN_WAKE    0x00F000F0u     /* PDCAP_WAKE_FROM_D0 ... D3, S0 ... S3 */
 #define ARM         1u              /* DEVICEPOWER_SET_WAKEENABLED */
 #define DISARM      2u              /* DEVICEPOWER_CLEAR_WAKEENABLED */
-#define NAMES       4096            /* characters, for the journal */
+#define NAMES       8192            /* characters, for the journal */
+#define DEVS        96
 
-/* name\0name\0\0. The journal: [0] had the right to wake and lost it, [1] did not have it and got it */
-typedef struct { wchar_t s[NAMES]; } names;
-static const wchar_t *const jname[2] = { L"WakeDevices", L"WakeDevicesOn" };
-static names mine[2];
-static CRITICAL_SECTION dl;         /* them, and the choices */
-static int dl_ready;
+/* Two locks: Windows takes its time to walk over the PC's devices. That goes on under wl, on the sleep
+   page's thread; dl is held for moments only, since the window's own thread waits for it. */
+static CRITICAL_SECTION wl, dl;
+static int locks_ready;
 
-#define EACH(p, l) for (wchar_t *p = (l)->s; *p; p += lstrlenW(p) + 1)
+/* A device goes by its hardware id: a dock with an equal one can change who is "HID Keyboard Device" and who
+   "... (002)". hw: "?" = not told; dup: another one has the same, so only the name is left */
+typedef struct { wchar_t name[RQ_NAME], hw[80]; uint8_t cls, armed, dup; } dev_id;
+typedef struct { wchar_t name[RQ_NAME], hw[80]; int8_t may; } choice;
+static dev_id known[DEVS];          /* the last look; dl; written under both */
+static int nknown;
+static choice pick[WK_DEVS];        /* dl */
+static int npick;
 
-static int has(const names *l, const wchar_t *n) { EACH(p, (names *)l) if (!lstrcmpiW(p, n)) return 1; return 0; }
-
-static void add(names *l, const wchar_t *n)
+static const wchar_t *id_of(const dev_id *d) { return d->dup ? L"?" : d->hw; }      /* to write down */
+static int is_it(const wchar_t *hw, const wchar_t *name, const dev_id *d)
 {
-    int at = 0, k = lstrlenW(n);
-    EACH(p, l) at += lstrlenW(p) + 1;
-    if (!k || has(l, n) || at + k + 2 > NAMES) return;
-    lstrcpyW(l->s + at, n);
-    l->s[at + k + 1] = 0;
+    int id = hw[0] && hw[0] != L'?' && d->hw[0] != L'?';
+    return id ? !lstrcmpiW(hw, d->hw) && (!d->dup || !lstrcmpiW(name, d->name)) : !lstrcmpiW(name, d->name);
 }
 
-static void drop(names *l, const wchar_t *n)
+/* The journal: id|name\0id|name\0\0, up to 1.8.0 only the names. [0] had the right to wake and lost it, [1] did
+   not have it and got it */
+typedef struct { wchar_t s[NAMES]; } names;
+static const wchar_t *const jname[2] = { L"WakeDevices", L"WakeDevicesOn" };
+static names mine[2];               /* dl; written under both */
+
+#define EACH(p, l) for (wchar_t *p = (l)->s; *p; p += lstrlenW(p) + 1)
+static const wchar_t *name_in(const wchar_t *e) { const wchar_t *b = wcschr(e, L'|'); return b ? b + 1 : e; }
+
+static wchar_t *has(names *l, const dev_id *d)
+{
+    EACH(p, l) {
+        wchar_t hw[80] = L"";
+        const wchar_t *n = name_in(p);
+        if (n > p) lstrcpynW(hw, p, n - p < PH_ARRAY(hw) ? (int)(n - p) : PH_ARRAY(hw));
+        if (is_it(hw, n, d)) return p;
+    }
+    return NULL;
+}
+
+static void add(names *l, const dev_id *d)
 {
     int at = 0;
-    wchar_t *hit = NULL;
-    EACH(p, l) { if (!lstrcmpiW(p, n)) hit = p; at += lstrlenW(p) + 1; }
+    const wchar_t *hw = id_of(d);
+    EACH(p, l) at += lstrlenW(p) + 1;
+    if (has(l, d) || at + lstrlenW(hw) + lstrlenW(d->name) + 3 > NAMES) return;
+    at += ph_swprintf(l->s + at, NAMES - at, L"%s|%s", hw, d->name);
+    l->s[at + 1] = 0;
+}
+
+static void drop(names *l, const dev_id *d)
+{
+    wchar_t *hit = has(l, d);
+    int end = 0;
     if (!hit) return;
+    EACH(p, l) end += lstrlenW(p) + 1;
     int k = lstrlenW(hit) + 1, from = (int)(hit - l->s);
-    MoveMemory(hit, hit + k, (size_t)(at + 1 - from - k) * sizeof *hit);
+    MoveMemory(hit, hit + k, (size_t)(end + 1 - from - k) * sizeof *hit);
 }
 
 static int count(names *l) { int n = 0; EACH(p, l) n++; return n; }
 
-static void journal(int i)
+static void journal(const names j[2])
 {
-    int at = 0;
-    EACH(p, &mine[i]) at += lstrlenW(p) + 1;
-    jr_put(JR_ANY, jname[i], mine[i].s, at ? (DWORD)(at + 1) * sizeof(wchar_t) : 0);
+    for (int i = 0; i < 2; i++) {
+        int at = 0;
+        if (!memcmp(&mine[i], &j[i], sizeof j[i])) continue;
+        EACH(p, (names *)&j[i]) at += lstrlenW(p) + 1;
+        jr_put(JR_ANY, jname[i], j[i].s, at ? (DWORD)(at + 1) * sizeof(wchar_t) : 0);
+        ph_lock(&dl);
+        mine[i] = j[i];
+        LeaveCriticalSection(&dl);
+    }
 }
 
-/* the devices with this property that are there now, added to `to`; between p_open and p_close */
-static void list(ULONG what, names *to)
+/* ---------- which devices there are ---------- */
+
+static dev_id *dev_of(dev_id *v, int n, const wchar_t *name)
 {
-    wchar_t b[256];
-    for (int pass = 0; pass < 2; pass++) {
-        int found = 0;
-        for (ULONG i = 0; i < 512; i++) {
-            ULONG n = sizeof b - sizeof b[0];
-            ZeroMemory(b, sizeof b);
-            if (!p_enum(i, what | F_PRESENT, pass ? 0 : CAN_WAKE, (PBYTE)b, &n)) {
-                if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) continue;
-                break;
+    for (int i = 0; i < n; i++) if (!lstrcmpiW(v[i].name, name)) return &v[i];
+    return NULL;
+}
+
+/* Between p_open and p_close: all that are plugged in and may wake the PC, or could. Of equal devices
+   Windows calls the later ones "... (002)", in the order of its own list, so the id is asked for by the
+   place in that list. */
+static int walk(dev_id *v)
+{
+    static const ULONG what[] = { F_ARMED | F_PRESENT, F_CAN | F_PRESENT };
+    int n = 0;
+    for (int k = 0; k < 2; k++)
+        for (int pass = 0, found = 0; pass < 2 && !found; pass++)
+            for (ULONG i = 0; i < 512 && n < DEVS; i++) {
+                wchar_t b[256] = L"", id[256] = L"";
+                ULONG q = pass ? 0 : CAN_WAKE, z = sizeof b - sizeof b[0];
+                if (!p_enum(i, what[k], q, (PBYTE)b, &z)) {
+                    if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) continue;
+                    break;
+                }
+                found = 1;
+                if (!b[0] || lstrlenW(b) >= RQ_NAME || dev_of(v, n, b)) continue;
+                dev_id *d = &v[n++];
+                ZeroMemory(d, sizeof *d);
+                lstrcpyW(d->name, b);
+                d->armed = !k;
+                z = sizeof id - sizeof id[0];
+                lstrcpynW(d->hw, p_enum(i, what[k] | F_ID, q, (PBYTE)id, &z) && id[0] ? id : L"?", PH_ARRAY(d->hw));
             }
-            found = 1;
-            if (lstrlenW(b) < RQ_NAME) add(to, b);
+    for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) v[i].dup |= i != j && !lstrcmpiW(v[i].hw, v[j].hw);
+    return n;
+}
+
+/* Must stay as it is: on some PCs the power button is a device like a keyboard. ACPI's buttons and lid,
+   Microsoft's button array, Intel's HID event filter, and what a HID device calls "system control" */
+static int is_button(const wchar_t *id)
+{
+    static const wchar_t *const b[] = { L"PNP0C0C", L"PNP0C0D", L"PNP0C0E", L"PNP0C40", L"PNP&DEV_0C0C", L"PNP&DEV_0C0D", L"PNP&DEV_0C0E", L"PNP&DEV_0C40",
+                                        L"FIXEDBUTTON", L"INT33D5", L"INT&DEV_33D5", L"INTC10", L"INTC&DEV_10", L"UP:0001_U:008" };
+    wchar_t t[256];
+    CharUpperW(lstrcpynW(t, id, PH_ARRAY(t)));
+    for (int i = 0; i < PH_ARRAY(b); i++) if (wcsstr(t, b[i])) return 1;
+    return 0;
+}
+
+static int same_name(const wchar_t *name, const wchar_t *dev)
+{
+    int l = lstrlenW(dev);
+    return CompareStringOrdinal(name, l < lstrlenW(name) ? l : lstrlenW(name), dev, l, TRUE) == CSTR_EQUAL &&
+           (!name[l] || (name[l] == L' ' && name[l + 1] == L'(' && name[l + 2] >= L'0' && name[l + 2] <= L'9' && lstrlenW(name + l) == 6));
+}
+
+/* What kind each is: by its id, else by its name. Slow: one walk over everything there is in the PC. */
+static void kinds(dev_id *v, int nv)
+{
+    static const struct { const wchar_t *g; uint8_t c; } k[] = {
+        { L"{4d36e96f", DC_POINTER }, { L"{4d36e96b", DC_KEYS }, { L"{d61ca365", DC_PAD }, { L"{36fc9e60", DC_USB },
+        { L"{4d36e972", DC_NET }, { L"{e0cbf06c", DC_NET }, { L"{53d29ef7", DC_FINGER } };
+    uint8_t by[DEVS] = { 0 };       /* how sure: 1 = the name fits, 2 = the id */
+    SP_DEVINFO_DATA d = { .cbSize = sizeof d };
+    HDEVINFO h = SetupDiGetClassDevsW(NULL, NULL, NULL, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+    for (int j = 0; j < nv; j++) v[j].cls = is_button(v[j].hw) ? DC_BUTTON : DC_OTHER;
+    if (h == INVALID_HANDLE_VALUE) return;
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(h, i, &d); i++) {
+        wchar_t a[256] = L"", b[256] = L"", g[48] = L"", ids[512] = L"";
+        int c = DC_OTHER;
+        SetupDiGetDeviceRegistryPropertyW(h, &d, SPDRP_FRIENDLYNAME, NULL, (BYTE *)a, sizeof a - 2, NULL);
+        SetupDiGetDeviceRegistryPropertyW(h, &d, SPDRP_DEVICEDESC, NULL, (BYTE *)b, sizeof b - 2, NULL);
+        SetupDiGetDeviceRegistryPropertyW(h, &d, SPDRP_HARDWAREID, NULL, (BYTE *)ids, sizeof ids - 4, NULL);
+        SetupDiGetDeviceRegistryPropertyW(h, &d, SPDRP_CLASSGUID, NULL, (BYTE *)g, sizeof g - 2, NULL);
+        CharLowerW(g);
+        for (int j = 0; j < PH_ARRAY(k); j++) if (!wcsncmp(g, k[j].g, 9)) c = k[j].c;
+        /* game controllers are plain HID devices: usage page 1, usage 4 or 5 */
+        for (wchar_t *p = ids; *p; p += lstrlenW(p) + 1) {
+            if (!lstrcmpiW(p, L"HID_DEVICE_SYSTEM_GAME") || !lstrcmpiW(p, L"HID_DEVICE_UP:0001_U:0005") || !lstrcmpiW(p, L"HID_DEVICE_UP:0001_U:0004")) c = DC_PAD;
+            if (is_button(p)) { c = DC_BUTTON; break; }
         }
-        if (found) break;
+        for (int j = 0; j < nv; j++) {
+            int fit = v[j].cls != DC_BUTTON && ((a[0] && same_name(v[j].name, a)) || (b[0] && same_name(v[j].name, b)));
+            for (wchar_t *p = ids; fit == 1 && *p; p += lstrlenW(p) + 1) if (!lstrcmpiW(p, v[j].hw)) fit = 2;
+            /* not told apart by an id: one of them being a button is enough */
+            if (fit > by[j] || (fit == 1 && by[j] == 1 && c == DC_BUTTON)) { by[j] = (uint8_t)fit; v[j].cls = (uint8_t)c; }
+        }
     }
+    SetupDiDestroyDeviceInfoList(h);
+}
+
+static int look(dev_id *v)
+{
+    int n = walk(v), new = 0;
+    for (int i = 0; i < n; i++) {
+        const dev_id *o = dev_of(known, nknown, v[i].name);
+        if (o && !lstrcmpiW(o->hw, v[i].hw)) v[i].cls = o->cls;
+        else new = 1;
+    }
+    if (new) kinds(v, n);
+    return n;
+}
+
+static void publish(const dev_id *v, int n)
+{
+    ph_lock(&dl);
+    memcpy(known, v, (size_t)n * sizeof *v);
+    nknown = n;
+    LeaveCriticalSection(&dl);
 }
 
 /* ---------- the user's choice for single devices ----------
    [sleep] dev.N = 0 or 1, the hardware id, the name. The name is what Windows' calls take, but it
-   changes with the driver or the language; then the hardware id says which one it was. */
-
-static struct { wchar_t name[RQ_NAME], hw[80]; int8_t may; } pick[WK_DEVS];
-static int npick;
+   changes with the driver, the language or a dock; the hardware id says which one it was. */
 
 static void picks_save(void)
 {
@@ -136,165 +263,102 @@ static void picks_load(void)
     }
 }
 
-static int picked(const wchar_t *n) { for (int i = 0; i < npick; i++) if (!lstrcmpiW(pick[i].name, n)) return pick[i].may; return -1; }
-
-/* The devices behind names: the hardware id and what kind it is. Of several with one name Windows calls
-   the later ones "... (002)". Slow: all of them are looked up in one walk over the PC's devices. */
-typedef struct { const wchar_t *name; wchar_t hw[80]; uint8_t cls; } dev_id;
-
-static int same_name(const wchar_t *name, const wchar_t *dev)
-{
-    int l = lstrlenW(dev);
-    return CompareStringOrdinal(name, l < lstrlenW(name) ? l : lstrlenW(name), dev, l, TRUE) == CSTR_EQUAL &&
-           (!name[l] || (name[l] == L' ' && name[l + 1] == L'(' && name[l + 2] >= L'0' && name[l + 2] <= L'9' && lstrlenW(name + l) == 6));
-}
-
-static void look_up(dev_id *v, int nv)
-{
-    static const struct { const wchar_t *g; uint8_t c; } k[] = {
-        { L"{4d36e96f", DC_POINTER }, { L"{4d36e96b", DC_KEYS }, { L"{d61ca365", DC_PAD }, { L"{36fc9e60", DC_USB },
-        { L"{4d36e972", DC_NET }, { L"{e0cbf06c", DC_NET }, { L"{53d29ef7", DC_FINGER } };
-    SP_DEVINFO_DATA d = { .cbSize = sizeof d };
-    HDEVINFO h = SetupDiGetClassDevsW(NULL, NULL, NULL, DIGCF_ALLCLASSES | DIGCF_PRESENT);
-    for (int j = 0; j < nv; j++) { v[j].hw[0] = 0; v[j].cls = DC_OTHER; }
-    if (h == INVALID_HANDLE_VALUE) return;
-    for (DWORD i = 0; SetupDiEnumDeviceInfo(h, i, &d); i++) {
-        wchar_t a[256] = L"", b[256] = L"", ids[512] = L"";
-        SetupDiGetDeviceRegistryPropertyW(h, &d, SPDRP_FRIENDLYNAME, NULL, (BYTE *)a, sizeof a - 2, NULL);
-        SetupDiGetDeviceRegistryPropertyW(h, &d, SPDRP_DEVICEDESC, NULL, (BYTE *)b, sizeof b - 2, NULL);
-        for (int j = 0; j < nv; j++) {
-            if (v[j].hw[0] || !((a[0] && same_name(v[j].name, a)) || (b[0] && same_name(v[j].name, b)))) continue;
-            SetupDiGetDeviceRegistryPropertyW(h, &d, SPDRP_HARDWAREID, NULL, (BYTE *)ids, sizeof ids - 4, NULL);
-            lstrcpynW(v[j].hw, ids[0] ? ids : L"?", PH_ARRAY(v[j].hw));
-            b[0] = 0;
-            SetupDiGetDeviceRegistryPropertyW(h, &d, SPDRP_CLASSGUID, NULL, (BYTE *)b, sizeof b - 2, NULL);
-            CharLowerW(b);
-            for (int c = 0; c < PH_ARRAY(k); c++) if (!wcsncmp(b, k[c].g, 9)) v[j].cls = k[c].c;
-            /* game controllers are plain HID devices: usage page 1, usage 4 or 5 */
-            for (wchar_t *p = ids; *p; p += lstrlenW(p) + 1)
-                if (!lstrcmpiW(p, L"HID_DEVICE_SYSTEM_GAME") || !lstrcmpiW(p, L"HID_DEVICE_UP:0001_U:0005") || !lstrcmpiW(p, L"HID_DEVICE_UP:0001_U:0004")) v[j].cls = DC_PAD;
-            break;
-        }
-    }
-    SetupDiDestroyDeviceInfoList(h);
-}
+/* the choice for this device; under dl */
+static choice *pick_of(const dev_id *d) { for (int i = 0; i < npick; i++) if (is_it(pick[i].hw, pick[i].name, d)) return &pick[i]; return NULL; }
 
 /* ---------- making it so ---------- */
 
 enum { C_NOWAKE, C_RESLEEP };
 static volatile LONG fixing;        /* Fix standby drain is on */
+static volatile LONG none_may;      /* what sync makes so */
 static int nowake(void) { return ctls[C_NOWAKE].active ? ctls[C_NOWAKE].val : fixing; }
 
-static names now_armed, stuck;      /* the last look, under the lock */
+/* what may wake it although nothing else may: a finger on the reader is somebody there, and it is often
+   in the power button */
+static int stays(const dev_id *d) { return d->cls == DC_BUTTON || d->cls == DC_FINGER; }
 
 /* Every device as it should be. A driver may give itself the right again at any time, and new devices
-   come with it: one that is in the journal already is taken it again without a second entry. */
-static int wanted(const wchar_t *p, int none, int off)
+   come with it: one that is in the journal already is taken it again without a second entry. Whether a
+   call did anything is looked up afterwards; Microsoft's page and its example differ on what it returns.
+   end: everything goes back. */
+static void sync(int end)
 {
-    int c = none ? -1 : picked(p);
-    return c >= 0 ? c : !off;
-}
-
-static void sync(int none, int off)
-{
-    static names a, back;
-    ZeroMemory(&a, sizeof a);
-    if (!p_open(0)) return;
-    list(F_ARMED, &a);
-    back = mine[0];
-    int j0 = 0, j1 = 0;
-    EACH(p, &a) {
-        if (wanted(p, none, off) || has(&mine[1], p) || has(&mine[0], p)) continue;
-        add(&mine[0], p);
-        j0 = 1;
+    static dev_id v[DEVS];
+    static uint8_t want[DEVS], chosen[DEVS], was[DEVS];
+    static names j[2];
+    int off = none_may, renamed = 0, did = 0, sure = 1;
+    ph_lock(&wl);
+    if (!p_open(0)) { LeaveCriticalSection(&wl); return; }
+    int n = look(v);
+    ph_lock(&dl);
+    memcpy(j, mine, sizeof j);
+    for (int i = 0; i < n; i++) {
+        choice *c = end ? NULL : pick_of(&v[i]);
+        chosen[i] = c && c->may;
+        was[i] = has(&j[0], &v[i]) != NULL;
+        want[i] = end || (c ? c->may : !off || stays(&v[i]));
+        if (c && lstrcmpiW(c->name, v[i].name)) { lstrcpyW(c->name, v[i].name); renamed = 1; }
     }
-    if (j0) journal(0);
+    if (renamed) picks_save();
+    LeaveCriticalSection(&dl);
+    for (int i = 0; i < n; i++) {
+        if (v[i].armed && !want[i] && !has(&j[1], &v[i])) add(&j[0], &v[i]);
+        if (!v[i].armed && chosen[i] && !was[i]) add(&j[1], &v[i]);
+    }
+    journal(j);
     /* one there was no room for in the journal is left alone */
-    EACH(p, &a) if (has(&mine[0], p) && !wanted(p, none, off)) p_state(p, DISARM, NULL);
-    /* back: everything of ours that may again. One that is unplugged now stays in the journal, a later run gives it back */
-    EACH(p, &back) {
-        if (wanted(p, none, off) && p_state(p, ARM, NULL) == ERROR_SUCCESS) { drop(&mine[0], p); j0 = 1; }
+    for (int i = 0; i < n; i++) {
+        int to = want[i] && was[i] ? ARM : !want[i] && has(&j[0], &v[i]) ? DISARM :
+                 has(&j[1], &v[i]) ? chosen[i] ? ARM : DISARM : 0;
+        if (to && v[i].armed != (to == ARM)) { p_state(v[i].name, (ULONG)to, NULL); did = 1; }
     }
-    if (j0) journal(0);
-    for (int i = 0; !none && i < npick; i++) {
-        if (!pick[i].may || has(&a, pick[i].name) || has(&back, pick[i].name)) continue;
-        if (!has(&mine[1], pick[i].name)) { add(&mine[1], pick[i].name); journal(1); }
-        if (p_state(pick[i].name, ARM, NULL) != ERROR_SUCCESS) { drop(&mine[1], pick[i].name); journal(1); }
-    }
-    back = mine[1];
-    EACH(p, &back) if ((none || picked(p) != 1) && p_state(p, DISARM, NULL) == ERROR_SUCCESS) { drop(&mine[1], p); j1 = 1; }
-    if (j1) journal(1);
-    ZeroMemory(&now_armed, sizeof now_armed);
-    list(F_ARMED, &now_armed);
+    /* one that is unplugged: tried, but nothing tells whether Windows took it. It stays in the journal, for a later run */
+    if (end) for (int i = 0; i < 2; i++) EACH(p, &j[i]) if (!dev_of(v, n, name_in(p))) p_state(name_in(p), i ? DISARM : ARM, NULL);
     p_close();
-    ZeroMemory(&stuck, sizeof stuck);
-    EACH(p, &mine[0]) if (has(&now_armed, p)) add(&stuck, p);
-    if (stuck.s[0]) ph_log("wake: %ls did not give up waking the PC", stuck.s);
-}
-
-/* a device that is here under another name than when it was chosen */
-static void renamed(void)
-{
-    int any = 0;
-    if (!npick) return;
-    static names can;
-    ZeroMemory(&can, sizeof can);
-    if (!p_open(0)) return;
-    list(F_CAN, &can);
-    p_close();
-    for (int i = 0; i < npick; i++) {
-        if (has(&can, pick[i].name) || !pick[i].hw[0] || pick[i].hw[0] == L'?') continue;
-        EACH(p, &can) {
-            dev_id id = { .name = p };
-            if (picked(p) >= 0) continue;
-            look_up(&id, 1);
-            if (lstrcmpiW(id.hw, pick[i].hw)) continue;
-            lstrcpyW(pick[i].name, p);
-            any = 1;
-            break;
-        }
+    if (did && (sure = p_open(0)) != 0) {
+        static dev_id now[DEVS];
+        int m = walk(now);
+        p_close();
+        for (int i = 0; i < n; i++) { const dev_id *d = dev_of(now, m, v[i].name); v[i].armed = d && d->armed; }
     }
-    if (any) picks_save();
+    for (int i = 0; sure && i < n; i++) {
+        if (want[i] && v[i].armed) drop(&j[0], &v[i]);
+        if (!v[i].armed) drop(&j[1], &v[i]);
+        if (!want[i] && v[i].armed) ph_log("wake: %ls did not give up waking the PC", v[i].name);
+    }
+    journal(j);
+    publish(v, n);
+    LeaveCriticalSection(&wl);
 }
 
 void wake_sync(void)
 {
-    if (!p_open) return;
-    ph_lock(&dl);
-    if (nowake() || npick || mine[0].s[0] || mine[1].s[0]) { renamed(); sync(0, nowake()); }
-    LeaveCriticalSection(&dl);
+    if (p_open && (none_may || npick || mine[0].s[0] || mine[1].s[0])) sync(0);
 }
 
 int wake_devices(wk_dev *out, int max)
 {
-    static names all;
+    static dev_id v[DEVS];
     int n = 0;
     if (!p_open) return 0;
-    ph_lock(&dl);
-    ZeroMemory(&now_armed, sizeof now_armed);
+    ph_lock(&wl);
     if (p_open(0)) {
-        list(F_ARMED, &now_armed);
-        all = now_armed;
-        EACH(p, &mine[0]) add(&all, p);
-        list(F_CAN, &all);
+        int m = look(v);
         p_close();
-        EACH(p, &all) {
-            if (n >= max) break;
+        publish(v, m);
+        ph_lock(&dl);
+        for (int i = 0; i < m && n < max; i++) {
             wk_dev *d = &out[n++];
             ZeroMemory(d, sizeof *d);
-            lstrcpynW(d->name, p, RQ_NAME);
-            d->armed = (uint8_t)has(&now_armed, p);
-            d->ours = has(&mine[0], p) || has(&mine[1], p);
-            d->stuck = d->armed && has(&mine[0], p);
-            d->picked = picked(p) >= 0;
+            lstrcpyW(d->name, v[i].name);
+            d->armed = v[i].armed;
+            d->cls = v[i].cls;
+            d->ours = has(&mine[0], &v[i]) || has(&mine[1], &v[i]);
+            d->stuck = d->armed && has(&mine[0], &v[i]);
         }
+        LeaveCriticalSection(&dl);
     }
-    LeaveCriticalSection(&dl);
-    dev_id *id = ph_alloc((size_t)(n + 1) * sizeof *id);
-    for (int i = 0; id && i < n; i++) id[i].name = out[i].name;
-    if (id) look_up(id, n);
-    for (int i = 0; id && i < n; i++) out[i].cls = id[i].cls;
-    ph_free(id);
+    LeaveCriticalSection(&wl);
     return n;
 }
 
@@ -302,23 +366,24 @@ int wake_devices(wk_dev *out, int max)
    what it took. */
 void wake_pick(const wchar_t *name, int may)
 {
-    dev_id id = { .name = name };
-    look_up(&id, 1);
     ph_lock(&dl);
-    int i = 0, plain = nowake() ? !may : may && has(&mine[0], name);
-    while (i < npick && lstrcmpiW(pick[i].name, name)) i++;
-    if (plain) {
-        if (i < npick) { MoveMemory(&pick[i], &pick[i + 1], (size_t)(npick - 1 - i) * sizeof pick[0]); npick--; }
-    } else if (i < WK_DEVS) {
-        lstrcpynW(pick[i].name, name, RQ_NAME);
-        lstrcpyW(pick[i].hw, id.hw);
-        pick[i].may = may != 0;
-        if (i == npick) npick++;
+    dev_id one = { .hw = L"?" }, *d = dev_of(known, nknown, name);
+    if (!d) { d = &one; lstrcpynW(one.name, name, RQ_NAME); }
+    choice *c = pick_of(d);
+    if (nowake() ? !may == !stays(d) : may && has(&mine[0], d)) {
+        if (c) *c = pick[--npick];
+    } else if (c || npick < WK_DEVS) {
+        if (!c) c = &pick[npick++];
+        lstrcpyW(c->name, d->name);
+        lstrcpyW(c->hw, id_of(d));
+        c->may = may != 0;
     } else ui_toast(L"Too many devices chosen");
     picks_save();
-    sync(0, nowake());
     LeaveCriticalSection(&dl);
+    sleep_work(SJ_SYNC);
 }
+
+int wake_picks(void) { return npick; }
 
 void wake_forget(void)
 {
@@ -326,17 +391,23 @@ void wake_forget(void)
     ph_lock(&dl);
     npick = 0;
     picks_save();
-    sync(0, nowake());
     LeaveCriticalSection(&dl);
+    sleep_work(SJ_SYNC);
+}
+
+int wake_left(wchar_t *b, int n)
+{
+    int k = 0;
+    b[0] = 0;
+    for (int i = 0; i < 2; i++) EACH(p, &mine[i]) if (k + lstrlenW(p) + 3 < n) k += ph_swprintf(b + k, n - k, L"%s%s", k ? L", " : L"", name_in(p));
+    return k;
 }
 
 static int set_nowake(ph_ctl *c, int32_t on)
 {
     (void)c;
-    ph_lock(&dl);
-    sync(0, on);
-    LeaveCriticalSection(&dl);
-    sleep_work(SJ_DEVS);
+    InterlockedExchange(&none_may, on != 0);
+    sleep_work(SJ_SYNC | SJ_DEVS);
     return 0;
 }
 
@@ -346,8 +417,10 @@ static int get_nowake(ph_ctl *c, int32_t *o) { (void)c; *o = nowake(); return 0;
 static int sub_nowake(const ph_ctl *c, wchar_t *b, int n)
 {
     (void)c;
+    ph_lock(&dl);
     int k = nowake() ? count(&mine[0]) : 0, may = 0;
     for (int i = 0; i < npick; i++) may += pick[i].may;
+    LeaveCriticalSection(&dl);
     if (k && may) ph_swprintf(b, n, L"%d blocked, %d allowed by you", k, may);
     else if (k) ph_swprintf(b, n, k == 1 ? L"1 device had it turned on" : L"%d devices had it turned on", k);
     else lstrcpynW(b, L"The power button still does", n);
@@ -364,15 +437,16 @@ static const GUID g_screen = { 0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0
 typedef struct { ULONG (CALLBACK *fn)(PVOID, ULONG, PVOID); PVOID ctx; } subscriber;       /* DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS */
 #define BY_CALLBACK 2       /* DEVICE_NOTIFY_CALLBACK */
 #define LATE_MS  20000      /* the screen was off for this long: it may have been asleep */
-#define TOUCH_MS 2000       /* the press that woke it is not somebody using it */
 #define SHUT_MS  15000      /* the lid is closed */
-#define NOTE_MS  20000      /* how long it says so before it hibernates */
+#define FILM_MS  300000     /* a program holds the screen on: a film without a touch, or a game in the bag. So longer, not for ever */
 
 static int has_lid;
 static volatile LONG lid_open = 1, screen_on = 1;
 static uint64_t off_at;             /* the screen went off */
 static volatile LONG64 last_off;    /* ... for a while, and is on again */
-static uint64_t woke_at, note_at;
+static sf_bag bag;
+static uint64_t last_woke;
+static int unsure, unlocked;        /* the screen came on, Windows' log is asked whether it slept; somebody signed in */
 static HPOWERNOTIFY h_lid, h_screen;
 
 static ULONG CALLBACK on_change(PVOID ctx, ULONG type, PVOID set)
@@ -412,14 +486,13 @@ static int other_screen(void)
     return 0;
 }
 
-static int somebody(void)
+/* the last key, touch or button; 0 = Windows does not say */
+static uint64_t last_input(void)
 {
     LASTINPUTINFO li = { sizeof li };
-    uint64_t now = ph_ms(), pad = input_pressed();
-    if (pad > woke_at + TOUCH_MS) return 1;
-    if (!GetLastInputInfo(&li)) return 0;
-    uint64_t at = now - (DWORD)((DWORD)now - li.dwTime);
-    return at > woke_at + TOUCH_MS && at <= now;
+    uint64_t now = ph_ms(), pad = input_pressed(), at = 0;
+    if (GetLastInputInfo(&li)) at = now - (DWORD)((DWORD)now - li.dwTime);
+    return at > pad && at <= now ? at : pad;
 }
 
 static void hibernate(void)
@@ -440,51 +513,68 @@ static void hibernate(void)
 
 static void bag_stop(void)
 {
-    if (woke_at && g_main) KillTimer(g_main, TM_BAG);
-    woke_at = note_at = 0;
+    if (g_main && (bag.woke || unsure)) KillTimer(g_main, TM_BAG);
+    bag.woke = 0;
+    unsure = 0;
 }
 
-static void bag_start(void)
+/* since: when it woke */
+static void bag_start(uint64_t since)
 {
+    static int asked;
     bag_stop();
     if (!bag_minutes() || platform_on_ac() || !g_main) return;
-    woke_at = ph_ms();
+    if (!asked) {
+        /* signing in is what only the user does */
+        HMODULE m = LoadLibraryExW(L"wtsapi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        BOOL (WINAPI *reg)(HWND, DWORD) = m ? (BOOL (WINAPI *)(HWND, DWORD))(void *)GetProcAddress(m, "WTSRegisterSessionNotification") : NULL;
+        if (reg) reg(g_main, 0 /* NOTIFY_FOR_THIS_SESSION */);
+        asked = 1;
+    }
+    input_played();
+    bag = (sf_bag){ .woke = since, .from = since };
     SetTimer(g_main, TM_BAG, 5000, NULL);
 }
 
+void wake_user(void) { unlocked = 1; }
+
+/* it did sleep: said by Windows, or by its log */
+void wake_slept(void) { if (!bag.woke) bag_start(last_woke); }
+
 void wake_tick(void)
 {
-    if (!woke_at) { KillTimer(g_main, TM_BAG); return; }
-    uint64_t now = ph_ms();
-    int min = bag_minutes(), shut = has_lid && !lid_open && !other_screen();
-    if (somebody()) {
-        if (note_at) ui_toast(L"Staying awake");
-        bag_stop();
-        return;
-    }
-    if (!min || !screen_on || platform_on_ac()) { bag_stop(); return; }        /* asleep again by itself, or on the charger */
-    if (!note_at) {
-        if (now - woke_at < (shut ? (uint64_t)SHUT_MS : (uint64_t)min * 60000)) return;
-        note_at = now;
-        SetTimer(g_main, TM_BAG, 1000, NULL);
-    }
-    if (now - note_at >= NOTE_MS) { bag_stop(); hibernate(); return; }
-    if ((now - note_at) / 1000 % 3) return;
+    if (unsure) { bag_stop(); sleep_work(SJ_SLEPT); return; }
+    if (!bag.woke) { KillTimer(g_main, TM_BAG); return; }
+    uint64_t now = ph_ms(), wait = (uint64_t)bag_minutes() * 60000;
+    int was = bag.note != 0, st = rq_state();
+    if (!wait || !screen_on || platform_on_ac()) { bag_stop(); return; }       /* asleep again by itself, or on the charger */
+    if (has_lid && !lid_open && !other_screen()) wait = SHUT_MS;
+    else if (st > 0 && st & RQ_SCREEN && wait < FILM_MS) wait = FILM_MS;
+    int r = sf_bag_tick(&bag, now, last_input(), unlocked || input_played(), wait);
+    if (was && r != SB_NOTE && r != SB_GO) ui_toast(L"Staying awake");
+    if (r == SB_USER) { bag_stop(); return; }
+    if (r == SB_GO) { bag_stop(); hibernate(); return; }
+    if (was != (r == SB_NOTE)) SetTimer(g_main, TM_BAG, r == SB_NOTE ? 1000 : 5000, NULL);
+    if (r != SB_NOTE || (now - bag.note) / 1000 % 3) return;
     wchar_t m[96];
-    ph_swprintf(m, PH_ARRAY(m), L"Nobody there? Hibernating in %d s. Press any button.", (int)((NOTE_MS - (now - note_at) + 999) / 1000));
+    int caps = ph_sleep_caps();
+    ph_swprintf(m, PH_ARRAY(m), caps >= 0 && !(caps & PC_HIBER) ? L"Nobody there? Screen off in %d s. Press any button." :
+                L"Nobody there? Hibernating in %d s. Press any button.", (int)((SF_NOTE_MS - (now - bag.note) + 999) / 1000));
     ui_toast(m);
 }
 
-static uint64_t last_woke;
 int wake_late(void) { return last_off && (uint64_t)last_off > last_woke; }
 
-/* PBT_APM*, main thread */
+/* PBT_APM*, main thread; 0 = only the screen came on. That may have been a look at a download that ran on
+   with the screen dark, so whether it slept is asked of Windows' log, which has it a moment later */
 void wake_event(int what)
 {
     sleep_event(what);
     if (what == PBT_APMSUSPEND) { bag_stop(); return; }
     last_woke = ph_ms();
-    if (what == PBT_APMRESUMEAUTOMATIC) bag_start();
+    unlocked = 0;
+    if (what == PBT_APMRESUMEAUTOMATIC) bag_start(last_woke);
+    else if (!what && bag_minutes() && !platform_on_ac()) { bag_stop(); unsure = 1; SetTimer(g_main, TM_BAG, 5000, NULL); }
     if (p_open) sleep_work(SJ_SYNC);
 }
 
@@ -520,7 +610,7 @@ static int wk_init(void)
 {
     HMODULE m = LoadLibraryExW(L"powrprof.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!m) return -1;
-    if (!dl_ready) { InitializeCriticalSection(&dl); dl_ready = 1; }
+    if (!locks_ready) { InitializeCriticalSection(&wl); InitializeCriticalSection(&dl); locks_ready = 1; }
     p_open = (open_fn)(void *)GetProcAddress(m, "DevicePowerOpen");
     p_close = (close_fn)(void *)GetProcAddress(m, "DevicePowerClose");
     p_enum = (enum_fn)(void *)GetProcAddress(m, "DevicePowerEnumDevices");
@@ -537,11 +627,10 @@ static int wk_init(void)
         for (int i = 0; i < 2; i++) left += jr_get(JR_ANY, jname[i], mine[i].s, sizeof mine[i] - 2 * sizeof(wchar_t)) > 0;
         if (left) {
             ph_log("wake: devices given back after an unclean exit");
-            sync(1, 0);
+            sync(1);
         }
         picks_load();
         ph_register_ctl(&ctls[C_NOWAKE]);
-        if (npick) sync(0, 0);
     } else p_open = NULL;
     int caps = ph_sleep_caps();
     if (p_notify && p_unnotify) {
@@ -563,9 +652,7 @@ static void wk_shutdown(void)
     if (h_lid) { p_unnotify(h_lid); h_lid = NULL; }
     if (h_screen) { p_unnotify(h_screen); h_screen = NULL; }
     if (!p_open) return;
-    ph_lock(&dl);
-    if (mine[0].s[0] || mine[1].s[0]) sync(1, 0);
-    LeaveCriticalSection(&dl);
+    if (mine[0].s[0] || mine[1].s[0]) sync(1);
 }
 
 ph_backend bk_wake = { .id = "wake", .name = L"Sleep and waking", .kind = BK_SYS, .init = wk_init, .shutdown = wk_shutdown };

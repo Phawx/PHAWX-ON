@@ -32,7 +32,8 @@ int main(int c, char **v)
         char key[200];
         DWORD m = 0;
         HKEY h;
-        for (int i = 4; i < c; i++) m |= !strcmp(v[i], "display") ? 1 : !strcmp(v[i], "system") ? 2 : !strcmp(v[i], "awaymode") ? 4 : !strcmp(v[i], "execution") ? 8 : 0;
+        for (int i = 4; i < c; i++) m |= !strcmp(v[i], "display") ? 1 : !strcmp(v[i], "system") ? 2 : !strcmp(v[i], "awaymode") ? 4 : 256;
+        if (m & 256) return 1;                      /* Microsoft documents these three only */
         if (flag("overno")) m = 0;
         sprintf(key, "SYSTEM\\CurrentControlSet\\Control\\Power\\PowerRequestOverride\\%c%s", v[2][0] - 32, v[2] + 1);
         if (RegCreateKeyA(HKEY_LOCAL_MACHINE, key, &h)) return 1;
@@ -40,6 +41,7 @@ int main(int c, char **v)
         else RegDeleteValueA(h, v[3]);
         return 0;
     }
+    if (IS("/hibernate") && c > 3 && !strcmp(v[2], "/type")) { st_set("reduced", !strcmp(v[3], "reduced")); return 0; }
     if (IS("/hibernate") && c > 2) { st_set("nohiber", !strcmp(v[2], "off")); return 0; }
     if (IS("/sleepstudy") && !flag("nostudy")) {
         FILE *f = fopen(v[c - 1], "w");

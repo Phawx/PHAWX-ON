@@ -14,7 +14,11 @@ ini "[global]" "app.migrated=1"
 echo "a script's entries"
 { echo 'Windows Registry Editor Version 5.00'; echo; for t in Driver Service Process; do echo "[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Power\\PowerRequestOverride\\$t]"
   for i in $(seq 70); do case $t in Driver) echo "\"PCI\\\\VEN_8086&DEV_A$i\\\\3&1&0\"=dword:00000002";; Service) echo "\"Service$i\"=dword:00000002";; *) echo "\"program$i.exe\"=dword:00000008";; esac; done; echo; done; } >"$HW/junk.reg"
-wine reg import 'C:\hw\junk.reg' >/dev/null 2>&1; reg_set "$OVR\\Process" wmplayer.exe 3
+wine reg import 'C:\hw\junk.reg' >/dev/null 2>&1; reg_set "$OVR\\Process" wmplayer.exe 3; set_hw lidtask 1
 count() { wine reg query "$OVR" /s 2>/dev/null | grep -c REG_DWORD; }
-is "in the registry" "$(count)" 211; start; page; shot junk; ctl nav 1; ctl nav 4; sleep 0.5; shot askjunk; is "asks" "$(count)" 211; ctl nav 3; ctl nav 4; sleep 1.5; shot clean; is "one was the user's own" "$(count)" 1
-quit; is "stays after exit" "$(count)" 1; start; page; ctl nav 1; ctl hold 700; sleep 1.5; is "held: back" "$(count) $(ov Service Service7) $(ov Process program7.exe)" "211 0x2 0x8"; quit
+is "in the registry" "$(count)" 211; start; page; shot junk; ctl nav 1; ctl nav 4; sleep 0.5; shot askjunk; is "asks" "$(count)" 211; ctl nav 3; ctl nav 4; sleep 1.5; shot clean; is "one was the user's own" "$(count)" 1; is "the script's task" "$(get_hw lidtask)" 0
+quit; is "stays after exit" "$(count)" 1; start; page; ctl nav 1; ctl hold 700; sleep 1.5; is "held: back" "$(count) $(ov Service Service7) $(ov Process program7.exe)" "211 0x2 0x8"; is "the task too" "$(get_hw lidtask)" 1; quit; is "journal keys left" "$(journal)" 0
+echo "one entry of the user's own that looks like a script's, and the task alone"
+wine reg delete "$OVR" /f >/dev/null 2>&1; reg_set "$OVR\\Service" MyBackup 2; ini "[global]" "app.migrated=1"; start; page; to_row MyBackup; press "Clean up a script's entries"; ctl nav 3; ctl nav 4; sleep 1.5; shot task
+is "the task is off" "$(get_hw lidtask)" 0; is "the user's entry stays" "$(ov Service MyBackup)" 0x2; quit
+(cd "$APP" && exec setsid wine PhawxON.exe /uninstall >/dev/null 2>&1) & sleep 6; ctl box ok >/dev/null; gone; is "uninstall turns it on again" "$(get_hw lidtask)" 1

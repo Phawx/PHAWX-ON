@@ -87,8 +87,12 @@ static void take(sf_facts *f)
     f->open = 0;
 }
 
+/* "Plugged in" is told of the end only, and plugging the charger in is itself what ends many a night: before
+   that it was the other way round. And what it lost it lost on battery. */
 static void energy(sf_nap *p, int from, int to, int full)
 {
+    if (p->reason == 5 || p->reason == 28) p->ac = !p->ac;
+    if (from > 0 && to >= 0 && to < from) p->ac = 0;
     if (p->ac || from <= 0 || to < 0 || full <= 0 || from < to || from > full * 2 || p->secs <= 0) return;
     p->used = (int)((from - to) * 1000ll / full);
     p->mw = (int)((from - to) * 3600ll / p->secs);
@@ -97,7 +101,7 @@ static void energy(sf_nap *p, int from, int to, int full)
 int sf_event(sf_facts *f, const wchar_t *x)
 {
     const wchar_t *p = wcsstr(x, L"<EventID"), *t = wcsstr(x, L"SystemTime=");
-    uint64_t id, v, u;
+    uint64_t id, v, u, s;
     while (p && *p && *p != L'>') p++;
     if (!p || !*p || !number(p + 1, &id) || !t) return 0;
     int64_t at = sf_time(t + 12);
@@ -114,7 +118,14 @@ int sf_event(sf_facts *f, const wchar_t *x)
         if (sf_num(x, L"Reason", &v) && v < 0x7FFFFFFF) n->reason = (int)v;
         if (sf_num(x, L"DisconnectedStandby", &v)) n->net = v != 0;
         /* AMD chips may write 0 here for "not told": that is no share of the time */
-        if (sf_num(x, L"DripsResidencyInUs", &v) && v && v <= u) n->deep = (int)(v * 1000 / u);
+        if (!sf_num(x, L"DripsResidencyInUs", &v)) v = 0;
+        /* since 2020 it tells the part with only the screen off from the sleep, for which Microsoft's marks are;
+           none = it never slept. The newest version has the deep time of the sleep alone too */
+        if (sf_num(x, L"SleepDurationInUs", &s) && s <= u) {
+            u = s;
+            if (!sf_num(x, L"SleepSwDripsResidencyInUs", &v) && v > u) v = u;
+        }
+        if (v && v <= u) n->deep = (int)(v * 1000 / u);
         n->hib = f->hib_at && f->hib_at >= at - 5 && f->hib_at - at < 300;
         f->left = sf_num(x, L"BatteryRemainingCapacityOnExit", &v) && v < 1000000 ? (int)v : -1;
         f->full = sf_num(x, L"BatteryFullChargeCapacityOnExit", &v) && v < 1000000 ? (int)v : -1;
@@ -140,6 +151,20 @@ int sf_event(sf_facts *f, const wchar_t *x)
         take(f);
     }
     return 0;
+}
+
+int sf_bag_tick(sf_bag *b, uint64_t now, uint64_t input, int user, uint64_t wait)
+{
+    if (user) return SB_USER;
+    if (input > b->woke + SF_TOUCH_MS && input > b->from && input <= now) {
+        uint64_t p = (input - b->woke) / SF_PIECE_MS;
+        if (!b->pieces || p != b->piece) { b->piece = p; b->pieces++; }
+        b->from = input;
+        b->note = 0;
+        if (b->pieces >= 3) return SB_USER;
+    }
+    if (!b->note && now - b->from >= wait) b->note = now;
+    return !b->note ? SB_WAIT : now - b->note < SF_NOTE_MS ? SB_NOTE : SB_GO;
 }
 
 /* Microsoft's own marks for the sleep study: bad from 1 % of the battery an hour or with less than

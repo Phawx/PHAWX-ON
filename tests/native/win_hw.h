@@ -15,7 +15,7 @@ typedef void VOID, *HMODULE, *PTP_TIMER, *PTP_CALLBACK_INSTANCE;
 typedef void (*FARPROC)(void);
 typedef void (*PTP_TIMER_CALLBACK)(PTP_CALLBACK_INSTANCE, PVOID, PTP_TIMER);
 typedef union { struct { DWORD LowPart, HighPart; }; ULONGLONG QuadPart; } ULARGE_INTEGER;
-typedef struct { BYTE spare2[4], SystemS3, SystemS4, HiberFilePresent, LidPresent, SystemBatteriesPresent; } SYSTEM_POWER_CAPABILITIES;
+typedef struct { BYTE spare2[4], spare3[8], SystemS3, SystemS4, HiberFilePresent, LidPresent, SystemBatteriesPresent; } SYSTEM_POWER_CAPABILITIES;
 
 #define ERROR_SUCCESS 0
 #define HKEY_CURRENT_USER  ((HKEY)(intptr_t)1)

@@ -14,3 +14,6 @@ iso() { date -u -d @$1 +%FT%T.5Z; }; echo "<Event><System><Provider Name='Micros
 page; shot s3nap; quit
 echo "a log that cannot be read"
 factory; set_hw nolog 1; ini "[global]" "app.migrated=1"; start; page; shot nolog; quit
+echo "a hibernation file that is only good for a fast start"
+factory; set_hw reduced 1; set_hw onbat 1; ini "[global]" "app.migrated=1" "power.resleep=1"; start; page; ctl menu >"$HW/m.txt"; ok "nothing is promised" eval '! grep -q "Hibernate if nobody" "$HW/m.txt"'
+press "Turn on hibernation"; ctl nav 3; ctl nav 4; sleep 2; is "a whole one now" "$(get_hw reduced)" 0; ctl hold 700; sleep 1.5; is "held: as it was" "$(get_hw reduced) $(get_hw nohiber 0)" "1 0"; quit; is "journal keys left" "$(journal)" 0

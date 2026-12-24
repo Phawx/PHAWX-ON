@@ -79,7 +79,7 @@ static void test_facts(void)
     printf("nights that tell nothing\n");
     static const struct { int secs, from, to, ac, deep, ver, tone; const wchar_t *t; } q[] = {
         { 1200, 40000, 30000, 0, 100, 12, TONE_DIM, L"20 min, 20% used, 30.0 W" },      /* too short */
-        { 7200, 40000, 30000, 1, 100, 12, TONE_DIM, L"2 h, plugged in" },
+        { 7200, 40000, 40000, 1, 100, 12, TONE_DIM, L"2 h, plugged in" },
         { 7200, 30000, 40000, 0, 950, 12, TONE_DIM, L"2 h" },                           /* it was charged meanwhile */
         { 7200, 0, 0, 0, 0, 0, TONE_DIM, L"2 h" },                                      /* an old Windows: neither energy nor depth */
         { 7200, 40000, 40000, 0, 0, 12, TONE_GOOD, L"2 h, 0% used, 0.0 W" },            /* a 0 for the depth is "not told" */
@@ -103,6 +103,28 @@ static void test_facts(void)
     CHECK(h.last.hib && !h.woke[0].times); sf_text(&h.last, b, 96); IS(b, L"1 h, 2% used, then hibernated");
     nap(&h, 3600, 3600, 40000, 39000, 0, 32, 900, 12); CHECK(!h.cur.hib);
 
+    printf("plugged in at one end\n");
+    static const struct { int from, to, ac, reason; const wchar_t *t; int tone; } e2[] = {
+        { 45000, 25000, 1, 5, L"8 h, 40% used, 2.5 W", TONE_BAD }, { 45000, 25000, 1, 32, L"8 h, 40% used, 2.5 W", TONE_BAD },
+        { 45000, 45000, 1, 28, L"8 h, 0% used, 0.0 W", TONE_GOOD }, { 45000, 46000, 1, 5, L"8 h", TONE_DIM },
+        { 45000, 45000, 0, 5, L"8 h, plugged in", TONE_DIM }, { 45000, 45000, 1, 1, L"8 h, plugged in", TONE_DIM } };
+    for (int i = 0; i < PH_ARRAY(e2); i++) {
+        sf_facts k = { 0 };
+        nap(&k, 9 * 3600, 8 * 3600, e2[i].from, e2[i].to, e2[i].ac, e2[i].reason, 950, 12);
+        sf_text(&k.last, b, 96); IS(b, e2[i].t); CHECK(sf_tone(&k.last) == e2[i].tone && !k.worst.end == (e2[i].tone == TONE_DIM));
+    }
+
+    printf("an hour of download with the screen off is not the sleep\n");
+    static const struct { const wchar_t *add; int deep; } e3[] = {
+        { L"<Data Name='SleepDurationInUs'>1800000000</Data>", 960 }, { L"<Data Name='SleepDurationInUs'>1800000000</Data><Data Name='SleepSwDripsResidencyInUs'>900000000</Data>", 500 },
+        { L"<Data Name='SleepDurationInUs'>1000000000</Data>", 1000 }, { L"<Data Name='SleepDurationInUs'>0</Data>", -1 }, { L"", 480 } };
+    for (int i = 0; i < PH_ARRAY(e3); i++) {
+        sf_facts k = { 0 };
+        swprintf(x, 4096, HEAD L"<EventID>507</EventID><TimeCreated SystemTime='2026-12-23T08:00:04.5Z'/></System><EventData><Data Name='DripsResidencyInUs'>1728000000</Data>"
+                 L"<Data Name='DurationInUs'>3600000000</Data><Data Name='Reason'>1</Data><Data Name='PowerStateAc'>false</Data>%ls</EventData></Event>", e3[i].add);
+        sf_event(&k, x); CHECK(k.cur.deep == e3[i].deep && k.cur.secs == 3600);
+    }
+
     printf("damaged and odd events\n");
     sf_facts z = { 0 };
     sf_event(&z, L""); sf_event(&z, L"<Event>"); sf_event(&z, L"<EventID>507"); sf_event(&z, L"<EventID>507</EventID>");
@@ -120,6 +142,41 @@ static void test_facts(void)
     sf_text(&s.last, b, 96); IS(b, L"9 h 59 min");
     s.last.ac = 0; s.last.used = 60; s.last.mw = 300; sf_text(&s.last, b, 96); IS(b, L"9 h 59 min, 6% used, 0.3 W"); CHECK(sf_tone(&s.last) == TONE_DIM);
     for (int i = 0; i < 3; i++) { static const int t[] = { 90, 36060, 260000 }; static const wchar_t *const w[] = { L"1 min", L"10 h", L"3 days" }; sf_len(t[i], b, 96); IS(b, w[i]); }
+}
+
+/* what the timer of the bag does with inputs at these seconds after waking, looking every five seconds: when it
+   hibernates, 0 = somebody is there */
+static int bag_ends(const int *at, int wait, int user, int *notes)
+{
+    sf_bag g = { 1000000, 1000000, 0, 0, 0 };
+    uint64_t in = 0;
+    int was = 0;
+    *notes = 0;
+    for (int s = 0; s < 3600; s += was == SB_NOTE ? 1 : 5) {
+        while (*at >= 0 && *at <= s) in = g.woke + 1000 * (uint64_t)*at++;
+        int r = sf_bag_tick(&g, g.woke + 1000 * (uint64_t)s, in, user >= 0 && s >= user, (uint64_t)wait * 1000);
+        if (r == SB_USER) return 0;
+        if (r == SB_GO) return s;
+        *notes += r == SB_NOTE && was != SB_NOTE;
+        was = r;
+    }
+    return -1;
+}
+
+static void test_bag(void)
+{
+    int k;
+    printf("nobody there\n");
+#define BAG(wait, user, ...) bag_ends((const int[]){ __VA_ARGS__, -1 }, wait, user, &k)
+    CHECK(BAG(120, -1, 1) == 140 && k == 1);                    /* the press that woke it */
+    CHECK(BAG(120, -1, 4) == 145);                              /* one brush: the count starts anew */
+    CHECK(BAG(120, -1, 11, 12, 13, 14, 15, 16, 17, 18) == 160); /* ... and many of them at once */
+    CHECK(BAG(120, -1, 4, 100) == 240);
+    CHECK(BAG(120, -1, 4, 15, 26) == 0 && !k);                  /* somebody plays */
+    CHECK(BAG(120, 30, -1) == 0);                               /* signed in */
+    CHECK(BAG(300, -1, 1) == 320);                              /* a game that holds the screen on: later, not never */
+    CHECK(BAG(300, -1, 310) == 630 && k == 2);                  /* a film: the notice is pressed away, and comes again */
+    CHECK(BAG(15, -1, 1) == 35);                                /* the lid */
 }
 
 /* ---------- who asks ---------- */
@@ -183,12 +240,21 @@ static void test_requests(void)
 
     printf("what the scripts leave\n");
     CHECK(rq_junk(RQ_DRIVER, L"PCI\\VEN_1022&DEV_14E8\\3&11583659&0&00", 2) && rq_junk(RQ_SERVICE, L"BITS", 2) && rq_junk(RQ_PROCESS, L"explorer.exe", 8));
+    int of[4] = { 0 };
+    wchar_t nm[24];
+    for (int i = 0; i < 200; i++) { swprintf(nm, 24, L"Svc%d", i); rq_tally(of, RQ_SERVICE, nm, 2); if (i < 19) rq_tally(of, RQ_PROCESS, L"a.exe", 8); }
+    CHECK(of[RQ_SERVICE] == 200 && rq_script(of, RQ_SERVICE, L"BITS", 2) && !rq_script(of, RQ_SERVICE, L"BITS", 3));
+    CHECK(!rq_script(of, RQ_PROCESS, L"mine.exe", 8) && !rq_script(of, RQ_DRIVER, L"PCI\\VEN\\1", 2));          /* few of a kind */
+    rq_tally(of, RQ_PROCESS, L"b.exe", 8); CHECK(rq_script(of, RQ_PROCESS, L"mine.exe", 8));
+    for (int i = 0; i < 20; i++) rq_tally(of, RQ_PROCESS, L"   c.exe", 8);
+    CHECK(rq_script(of, RQ_PROCESS, L"   c.exe", 8) && !rq_script(of, RQ_PROCESS, L"mine.exe", 8));                 /* the bat's have spaces before them */
     CHECK(!rq_junk(RQ_DRIVER, L"Realtek High Definition Audio", 2) && !rq_junk(RQ_PROCESS, L"steamwebhelper.exe", 3) && !rq_junk(RQ_SERVICE, L"BITS", 3));
 }
 
 int main(void)
 {
     test_facts();
+    test_bag();
     test_requests();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;

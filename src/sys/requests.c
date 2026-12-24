@@ -111,11 +111,25 @@ int rq_words(const wchar_t *t, rq_ask *out, int max)
 }
 
 /* The scripts for handhelds enter every driver by its device path, which is never the name that counts,
-   every service there is, and every program that runs at that moment. */
+   every service there is, and every program that runs at that moment, with the spaces that stood before it. */
 int rq_junk(int type, const wchar_t *name, DWORD mask)
 {
     if (type == RQ_DRIVER) return mask == RQ_SYSTEM && wcschr(name, L'\\') != NULL;
     return type == RQ_SERVICE ? mask == RQ_SYSTEM : mask == RQ_RUN;
+}
+
+/* An entry of the user's own can look the same. So it is a script's only where there are many of its kind, and a
+   program without the spaces is not where many have them. of: counted by rq_tally. */
+int rq_tally(void *of, int type, const wchar_t *name, DWORD mask)
+{
+    int *k = of;
+    if (rq_junk(type, name, mask)) { k[type]++; if (type == RQ_PROCESS && name[0] == L' ') k[3]++; }
+    return 0;
+}
+
+int rq_script(const int of[4], int type, const wchar_t *name, DWORD mask)
+{
+    return rq_junk(type, name, mask) && of[type] >= RQ_MANY && (type != RQ_PROCESS || of[3] < RQ_MANY || name[0] == L' ');
 }
 
 #ifndef SLEEP_TEST
@@ -258,13 +272,14 @@ int rq_ours(int type, const wchar_t *name)
 static void tell(int type, const wchar_t *name, DWORD mask)
 {
     wchar_t a[300];
-    ph_swprintf(a, PH_ARRAY(a), L"/requestsoverride %s \"%s\"%s%s%s%s", word[type], name, mask & 1 ? L" display" : L"", mask & 2 ? L" system" : L"",
-                mask & 4 ? L" awaymode" : L"", mask & 8 ? L" execution" : L"");
+    ph_swprintf(a, PH_ARRAY(a), L"/requestsoverride %s \"%s\"%s%s%s", word[type], name, mask & 1 ? L" display" : L"", mask & 2 ? L" system" : L"",
+                mask & 4 ? L" awaymode" : L"");
     rq_run(a, NULL, 0, 5000);
 }
 
 /* The journal first, by way of the value itself; then Windows' own tool, which is the documented way, so
-   that Windows takes note at once if it can; then a look at what is there. */
+   that Windows takes note at once if it can; then a look at what is there. The tool has no word for the
+   "execution" request, only the value has a bit for it: once the tool took the rest, that is written again. */
 int rq_block(int type, const wchar_t *name, int block)
 {
     ph_rv r = rv_of(type, name);
@@ -273,21 +288,24 @@ int rq_block(int type, const wchar_t *name, int block)
     if (!l || l >= RQ_NAME || wcschr(name, L'"') || name[l - 1] == L'\\') return -1;
     DWORD was = rq_mask(type, name);
     if (block > 0) {
-        if ((was & 3) == 3) return 0;
-        if (rv_set(&r, was | 3)) return -1;
-        tell(type, name, was | 3);
-        return (rq_mask(type, name) & 3) == 3 ? 0 : -1;
+        DWORD want = was | (DWORD)block, has;
+        if (want == was) return 0;
+        if (rv_set(&r, want)) return -1;
+        tell(type, name, want);
+        has = rq_mask(type, name);
+        if (has != want && (has & 7) == (want & 7)) reg_set_dword(r.root, r.path, name, want);
+        return (rq_mask(type, name) & want) == want ? 0 : -1;
     }
     int back = rv_back(&r, NULL);
     if (back < 0) return -1;
     /* still blocked: it was before Phawx ON came */
-    if (!block && rq_mask(type, name) & 3 && rv_set(&r, RV_NONE)) return -1;
+    if (!block && rq_mask(type, name) & RQ_ANY && rv_set(&r, RV_NONE)) return -1;
     if (block < -1 || (block < 0 && !back)) return 0;
     DWORD now = rq_mask(type, name);
     tell(type, name, now);
     /* the tool may have put an empty entry there */
     if (rq_mask(type, name) != now) { if (now) reg_set_dword(r.root, r.path, name, now); else reg_del_value(r.root, r.path, name); }
-    return !block && rq_mask(type, name) & 3 ? -1 : 0;
+    return !block && rq_mask(type, name) & RQ_ANY ? -1 : 0;
 }
 
 /* Registry only, which always works: this runs on exit and on the crash path. Windows' tool is not waited
@@ -315,7 +333,7 @@ void rq_end(int crashed)
         DWORD now = rq_mask(h.type[i], h.name[i]);
         if (crashed || ph_ms() - t0 > 2500) continue;
         tell(h.type[i], h.name[i], now);
-        if (rq_mask(h.type[i], h.name[i]) != now && !now) reg_del_value(r.root, r.path, r.name);
+        if (rq_mask(h.type[i], h.name[i]) != now) { if (now) reg_set_dword(r.root, r.path, r.name, now); else reg_del_value(r.root, r.path, r.name); }
     }
 }
 
@@ -323,13 +341,13 @@ void rq_end(int crashed)
 
 #define JCLEAN L"RequestOverrides"      /* type, mask, name and a zero, one after the other */
 #define JMAX   (256 * 1024)
-typedef struct { BYTE *b; DWORD at; int n; } bag;
+typedef struct { BYTE *b; DWORD at; int n, of[4]; } bag;
 
 static int pack(void *ctx, int type, const wchar_t *name, DWORD mask)
 {
     bag *g = ctx;
     DWORD sz = 2 + ((DWORD)lstrlenW(name) + 1) * sizeof *name;
-    if (!rq_junk(type, name, mask) || rq_ours(type, name)) return 0;
+    if (!rq_script(g->of, type, name, mask) || rq_ours(type, name)) return 0;
     if (g->at + sz > JMAX) return 1;
     g->b[g->at] = (BYTE)type;
     g->b[g->at + 1] = (BYTE)mask;
@@ -372,10 +390,11 @@ int rq_cleaned(void) { return with_journal(-1); }
 
 int rq_clean(void)
 {
-    bag g = { ph_alloc(JMAX), 0, 0 };
+    bag g = { .b = ph_alloc(JMAX) };
     if (!g.b) return 0;
     g.at = (DWORD)jr_get(JR_ANY, JCLEAN, g.b, JMAX);        /* cleaned once before, and the script ran again */
     DWORD had = g.at;
+    rq_each(rq_tally, g.of);
     rq_each(pack, &g);
     if (g.n) {
         jr_put(JR_ANY, JCLEAN, g.b, g.at);
