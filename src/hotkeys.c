@@ -78,7 +78,7 @@ static void presets_register(void)
 {
     static const wchar_t *const nm[NP] = { L"Low TDP preset", L"Medium TDP preset", L"High TDP preset" };
     static const char *const key[NP] = { "tdp.p1", "tdp.p2", "tdp.p3" };
-    static const int32_t def[NP] = { 8000, 15000, 25000 };
+    static const int32_t def[NP] = { 8000, 12000, 17000 };     /* for a handheld's battery */
     const ph_ctl *t = ph_tdp_ctl();
     if (!t) return;
     for (int i = 0; i < NP; i++) {
@@ -108,6 +108,17 @@ static int32_t val_of(const ph_ctl *c)
 
 /* the open menu shows the other set of values: the change waits for the charger to come or go */
 static const wchar_t *when(void) { return ui_set() == cfg_dc_in() ? L"" : ui_set() ? L" on battery" : L" plugged in"; }
+
+/* "20 W, held at 12 W on battery": a TDP that is above the cap for the battery */
+void hotkeys_tdp_text(const ph_ctl *t, int32_t v, wchar_t *b, int n)
+{
+    wchar_t w[32], cw[32];
+    const ph_ctl *cap = ph_ctl_find("cpu.dcmax");
+    fmt_watts_mw(NULL, v, w, PH_ARRAY(w));
+    if (!ui_set() || !cap || !cap->active || (cap->flags & CF_HIDDEN) || cap->val >= v || lstrcmpA(t->key, "cpu.tdp")) { ph_swprintf(b, n, L"%s%s", w, when()); return; }
+    fmt_watts_mw(NULL, cap->val, cw, PH_ARRAY(cw));
+    ph_swprintf(b, n, L"%s%s, held at %s%s", w, when(), cw, *when() ? L"" : L" on battery");
+}
 
 static void toast_row(const ph_ctl *c)
 {
@@ -161,9 +172,10 @@ static int do_auto(void)
 
 static int use_preset(int i)
 {
-    wchar_t m[64];
+    wchar_t v[64], m[96];
     if (preset_use(i)) return -1;
-    ph_swprintf(m, PH_ARRAY(m), L"TDP: %s%s", pre_txt[i], when());
+    hotkeys_tdp_text(ph_tdp_ctl(), val_of(ph_tdp_ctl()), v, PH_ARRAY(v));
+    ph_swprintf(m, PH_ARRAY(m), L"TDP: %s", v);
     ui_toast(m);
     return 0;
 }
@@ -650,13 +662,19 @@ void hotkeys_stop(void)
 
 static int fol_on, fol_fps;
 
+static int hz_of(const wchar_t *s)
+{
+    int hz = 0;
+    for (; *s >= L'0' && *s <= L'9'; s++) hz = hz * 10 + (*s - L'0');
+    return hz;
+}
+
 /* the place in the row's list, -1 = no rate fits */
 static int follow_pick(const ph_ctl *r, int fps)
 {
     int best = -1, bd = 2, bhz = 0;
     for (int i = 0; r->choices && r->choices[i]; i++) {
-        int hz = 0, k, d;
-        for (const wchar_t *s = r->choices[i]; *s >= L'0' && *s <= L'9'; s++) hz = hz * 10 + (*s - L'0');
+        int hz = hz_of(r->choices[i]), k, d;
         if (!hz || (k = (hz + fps / 2) / fps) < 1) continue;
         d = hz > k * fps ? hz - k * fps : k * fps - hz;
         /* 59 and 119 are how Windows writes 59.94 and 119.88 */
@@ -700,6 +718,18 @@ static void follow(void)
     }
     r->lent = 1;
     ui_refresh();
+}
+
+/* would a target in FPS that the user picked let the screen run slower than it does now? */
+int display_follow_saves(void)
+{
+    const ph_ctl *r = ph_ctl_find("display.refresh"), *t = ph_ctl_find("auto.target"), *f = ph_ctl_find("auto.fps");
+    int32_t now;
+    int fps, to;
+    if (!r || (r->flags & CF_HIDDEN) || !r->choices || !r->get || !t || !t->active || !(fps = target_of(t, t->val))) return 0;
+    if (fps < 0) fps = f ? f->val : 0;
+    if (fps <= 0 || (to = follow_pick(r, fps)) < 0 || r->get((ph_ctl *)r, &now) || now < 0 || now > last_choice(r)) return 0;
+    return hz_of(r->choices[to]) < hz_of(r->choices[now]);
 }
 
 void display_follow(int fps) { fol_fps = fps; follow(); }

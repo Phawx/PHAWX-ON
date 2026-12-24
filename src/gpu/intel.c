@@ -482,7 +482,7 @@ static const ph_ctl tmpl[C_N] = {
     { .key = NULL, .label = L"GPU load", .type = CT_INFO, .page = PG_GPU, .get = get_load, .fmt = fmt_pct },
     { .key = NULL, .label = L"GPU power", .type = CT_INFO, .page = PG_GPU, .get = get_mw, .fmt = fmt_watts_mw },
     { .key = NULL, .label = L"GPU temperature", .type = CT_INFO, .page = PG_GPU, .get = get_temp, .fmt = fmt_temp },
-    { .label = L"GPU max clock", .type = CT_SLIDER, .page = PG_GPU, .flags = GF | CF_AUTOTDP,
+    { .label = L"GPU max clock (driver)", .type = CT_SLIDER, .page = PG_GPU, .flags = GF | CF_AUTOTDP,
       .step = 50, .unit = L"MHz", .set = set_clk, .release = release_clk, .fmt = fmt_mhz, .arg = 1 },
     { .label = L"GPU min clock", .type = CT_SLIDER, .page = PG_GPU,
       .flags = GF | CF_AUTOTDP | CF_ADVANCED, .step = 50, .unit = L"MHz", .set = set_clk, .release = release_clk,

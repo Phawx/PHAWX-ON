@@ -915,6 +915,9 @@ static void load_sec(const wchar_t *ws, int what, const ph_ctl *only)
             if (x < 0 && c->by_text == 2 && a[0] >= '0' && a[0] <= '9' && (x = parse_int(a, -1)) > c->max) x = -1;
             on = x >= 0;        /* a mode this monitor (or a plan this PC) does not offer changes nothing, and stays saved */
             if (!on) c->held = 1;
+        } else if (on && c->type == CT_SLIDER && c->max <= c->min) {    /* the chip or driver offers no range just now: the line stays */
+            on = 0;
+            c->held = 1;
         } else if (on) {
             x = parse_int(a, c->def);
             if (old && x > c->max) on = 0;

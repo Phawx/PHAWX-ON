@@ -1300,7 +1300,7 @@ static ph_ctl ctls[C_N] = {
     [C_GMIN] = { .key = "gpu.igpumin", .label = L"GPU min clock", .type = CT_SLIDER, .page = PG_GPU,
       .flags = HWF | CF_PROFILE, .min = GFX_LO, .step = 50, .def = GFX_LO, .unit = L"MHz",
       .set = set_gmin, .release = release_gfx, .fmt = fmt_mhz, .order = 301 },
-    [C_GMAX] = { .key = "gpu.igpumax", .label = L"GPU max clock", .type = CT_SLIDER, .page = PG_GPU,
+    [C_GMAX] = { .key = "gpu.igpumax", .label = L"GPU max clock (chip)", .type = CT_SLIDER, .page = PG_GPU,
       .flags = HWF | CF_PROFILE | CF_AUTOTDP, .min = GFX_LO, .step = 50, .unit = L"MHz",
       .set = set_gmax, .release = release_gfx, .fmt = fmt_mhz, .order = 302 },
     [C_GFIX] = { .key = "gpu.igpufix", .label = L"iGPU clock control", .type = CT_TOGGLE, .page = PG_GPU,

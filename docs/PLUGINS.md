@@ -297,7 +297,7 @@ A control is one row in the overlay. Register it with `host->add_control` during
 
 - **Keys.** `key` is relative to your plugin: `"stapm"` is stored as `ryzenadj.stapm` in the `[global]` or `[game:<exe>]` section. Use 1 to 40 letters, digits, `_`, `-` and `.`. Sliders, toggles, choices and actions need a key and a `set()`; headers and info rows need neither. Keys must be unique within your plugin, including the keys of your fans and lights. Phawx ON compares keys exactly, but `phawx.ini` ignores case, so do not use two keys that differ only in case.
 - **Order.** `order` (clamped to 0..999) orders your rows on a page. Plugin rows always come after Phawx ON's own rows and each plugin's rows stay together. The System page goes: Power, Fan control (every fan, built-in and from plugins), Lighting (every light), Windows, one section per plugin, Hardware info.
-- **Pages.** `PHX_PAGE_POWER` is kept for old plugins, but there is no Power tab any more: those rows are shown on the System page, like `PHX_PAGE_SYSTEM` ones.
+- **Pages.** `PHX_PAGE_POWER` is kept for old plugins, but there is no Power tab any more: those rows are shown on the System page, like `PHX_PAGE_SYSTEM` ones. A plugin cannot put rows on the Sleep page.
 - **Hardware info.** Info rows (`PHX_INFO`) on the CPU, GPU, Display and System pages also appear in the Hardware info table at the bottom of the System page, with the same label and value.
 - **Values.** `fmt` formats a value (for example mW as "15 W"); `n` is the size of the buffer in `wchar_t` including the terminator. With `fmt`, `unit` and `PHX_F_SIGNED` are ignored. Without it, the value is shown as a number with `unit`.
 - **`value` and `active`.** The host writes these into your struct before every call into your plugin, so the struct must not be `const`. `active` is 0 while the row is at Default, and `value` is then `def`. Both change only after `set()` returns 0, so inside `set()` they still show the previous state.
@@ -332,7 +332,7 @@ A control is one row in the overlay. Register it with `host->add_control` during
 `host->add_clock` registers a CPU (`PHX_CLOCK_CPU`) or GPU (`PHX_CLOCK_GPU`) clock that AutoTDP can raise and lower between `min_mhz` and `max_mhz`.
 
 - **Which domain is used.** For the CPU, AutoTDP uses the domain with the highest `prio` (clamped to 0..100; Phawx ON's own domains use 10–30). For the GPU, the user picks one under **Quick → GPU to control**, which is listed only when there are two or more GPU domains; the highest `prio` is the default. The choice is saved by `name`.
-- **Callbacks.** `set_max` (required) caps the clock; one that fails is tried again once a second. `reset` removes the cap. It is optional: without it the host calls `set_max(max_mhz)` instead, whenever the cap comes off (no game in front, AutoTDP stops, **CPU max clock** or **GPU max clock** goes back to *Auto*, exit). `cur` (current MHz) feeds the overlay's live line while AutoTDP is off. `util` (busy %) improves AutoTDP's bottleneck detection. `set_min` is reserved and never called.
+- **Callbacks.** `set_max` (required) caps the clock; one that fails is tried again once a second. `reset` removes the cap. It is optional: without it the host calls `set_max(max_mhz)` instead, whenever the cap comes off (no game in front, AutoTDP stops, **CPU max clock** or **GPU max clock** goes back to *No limit*, exit). `cur` (current MHz) feeds the overlay's live line, *Test clocks* and AutoTDP. A busy GPU that `cur` shows well above the limit AutoTDP set counts as one that ignores it: AutoTDP then moves the TDP in its place until AutoTDP is started again. `util` (busy %) improves AutoTDP's bottleneck detection. `set_min` is reserved and never called.
 - **Range.** `0 <= min_mhz < max_mhz <= 20000`; `step_mhz` 0 means 50.
 - **Threads.** `set_max` and `reset` run on AutoTDP's worker while AutoTDP runs, on the UI thread for the max clock rows, a GPU domain switch and when AutoTDP stops, and on the exit thread. The worker has a 64 KiB stack, so keep large buffers off the stack.
 - **At exit and after a crash elsewhere**, the host resets every domain of yours that was capped (`reset`, or `set_max(max_mhz)` if `reset` is missing or fails) before your `shutdown`.
@@ -346,7 +346,7 @@ Give the host three functions and it provides the rows in the Fan control sectio
 - **Fan curve:** a graph shown while the mode is Curve (see below).
 - **Fan speed** in RPM, if you provide `get_rpm`.
 
-`set_duty` receives `min_pct`..100 (Full speed is 100). The host calls `set_auto` when the user picks Auto, at once when the user picks Default (retried every second until it succeeds), and at exit and after a crash elsewhere, in both cases only if it had set a duty. In Manual the host also calls `set_duty(100)` at 95 °C or more, and the user's speed again below 88 °C.
+`set_duty` receives `min_pct`..100 (Full speed is 100). The host calls `set_auto` when the user picks Auto, at once when the user picks Default (retried every second until it succeeds), before the PC sleeps, in Manual and Curve after 5 seconds without a CPU temperature, and at exit and after a crash elsewhere, in both cases only if it had set a duty. In Manual the host also calls `set_duty(100)` at 95 °C or more, and the user's speed again below 88 °C.
 
 **Curve** needs nothing more from you. The user draws a curve of 7 points (fan % at 30, 40 ... 90 °C) and the host calls `set_duty` about once a second, on the UI thread, from the CPU temperature (Intel package temperature, AMD Tctl, both through PawnIO):
 
@@ -417,7 +417,7 @@ typedef struct phx_rgb_state {
 | control `get`, `fmt` | UI thread. |
 | control `set` | UI thread: when the user changes the row, and when saved values are applied again. |
 | clock `set_max`, `reset` | AutoTDP's worker while AutoTDP runs; the UI thread for the CPU/GPU max clock rows, a GPU domain switch and when AutoTDP stops; the exit thread. |
-| clock `cur` | UI thread, every 0.5 s while the overlay is open and AutoTDP is off. |
+| clock `cur` | UI thread, every 0.5 s while the overlay is open and AutoTDP is off; AutoTDP's worker while a game runs; the thread of *Test clocks*. |
 | clock `util` | AutoTDP's worker, every 250 ms while a game runs. |
 | fan and RGB callbacks | UI thread, and the exit thread. |
 | `tick`, `resume` | UI thread. `tick` runs about once a second while the overlay is open, and also whenever saved values are applied again, with the overlay closed. |

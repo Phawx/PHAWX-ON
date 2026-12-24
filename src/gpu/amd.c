@@ -1243,7 +1243,7 @@ static ph_ctl ctls[C_N] = {
     [C_LOAD] = { .label = L"GPU load", .type = CT_INFO, .page = PG_GPU, .get = get_load, .fmt = fmt_pct, .order = 103 },
     [C_PWR] = { .label = L"GPU power", .type = CT_INFO, .page = PG_GPU, .get = get_mw, .fmt = fmt_watts_mw, .order = 104 },
     [C_TEMP] = { .label = L"GPU temperature", .type = CT_INFO, .page = PG_GPU, .get = get_temp, .fmt = fmt_temp, .order = 105 },
-    [C_MAX] = { .key = "amdgpu.maxclk", .label = L"GPU max clock", .type = CT_SLIDER, .page = PG_GPU,
+    [C_MAX] = { .key = "amdgpu.maxclk", .label = L"GPU max clock (driver)", .type = CT_SLIDER, .page = PG_GPU,
                 .flags = GF | CF_AUTOTDP, .step = 25, .unit = L"MHz", .set = set_clk,
                 .release = release_hw, .fmt = fmt_mhz, .arg = 1, .order = 106 },
     [C_MIN] = { .key = "amdgpu.minclk", .label = L"GPU min clock", .type = CT_SLIDER, .page = PG_GPU,

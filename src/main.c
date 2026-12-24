@@ -590,21 +590,20 @@ int app_step(int gpu, int dir)
         cur = c->get && (!c->dc || set == cfg_dc_in()) && c->get(c, &hv) == 0 ? hv : c->def;
     }
     int32_t v = ph_ctl_step(c, cur, dir, lo, hi);
-    wchar_t b[48], m[96];
+    wchar_t b[64], w[32], m[128];
     int ask = cfg_ask(c, v);        /* the question is asked in the menu, not over a running game */
     if (ask) v = cur;
     else if (!on || v != was) {
         if (cfg_dc_edit(c, set, v)) {
-            ph_swprintf(m, PH_ARRAY(m), L"Could not apply %s", c->label ? c->label : L"setting");
-            ui_toast(m);
+            ui_refused(c);
             return -1;
         }
         cfg_mark_dirty();
         ui_refresh();
     }
-    if (c->fmt) c->fmt(c, v, b, PH_ARRAY(b));
-    else ph_swprintf(b, PH_ARRAY(b), L"%d", (int)v);
-    ph_swprintf(m, PH_ARRAY(m), L"%s: %s%s%s", c->label ? c->label : L"", b, set == cfg_dc_in() ? L"" : set ? L" on battery" : L" plugged in",
+    if (gpu) { fmt_mhz(c, v, w, PH_ARRAY(w)); ph_swprintf(b, PH_ARRAY(b), L"%s%s", w, set == cfg_dc_in() ? L"" : set ? L" on battery" : L" plugged in"); }
+    else hotkeys_tdp_text(c, v, b, PH_ARRAY(b));
+    ph_swprintf(m, PH_ARRAY(m), L"%s: %s%s", c->label ? c->label : L"", b,
                 ask ? L". Go higher in the menu first" :
                 v >= hi && dir > 0 ? L" (highest)" : v <= lo && dir < 0 ? L" (lowest)" : L"");
     ui_toast(m);
