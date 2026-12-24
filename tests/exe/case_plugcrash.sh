@@ -15,3 +15,7 @@ plug early; sleep 1; off early
 echo "a slider whose range comes later gets its saved value then"
 factory; mkdir -p "$APP/plugins/range"; cp "$WINEPREFIX/drive_c/fakes/plug.dll" "$APP/plugins/range/range.dll"; ini "[global]" "app.migrated=1" "range.lvl=40" "[plugins]" "range=1"
 start; sleep 2.5; is "set" "$(logged 'level 40')" 1; quit; is "and kept" "$(cfg global range.lvl)" 40
+echo "one that AutoTDP has gets it once AutoTDP stops, not while it runs"
+factory; mkdir -p "$APP/plugins/owned"; cp "$WINEPREFIX/drive_c/fakes/plug.dll" "$APP/plugins/owned/owned.dll"; ini "[global]" "app.migrated=1" "auto.on=1" "owned.lvl=40" "[plugins]" "owned=1"
+start; sleep 2.5; is "AutoTDP runs" "$(grep -c 'autotdp: started' "$APP/phawx.log")" 1; is "not set yet" "$(logged 'level 40')" 0
+ctl hk 10; sleep 1; is "AutoTDP is off" "$(grep -c 'autotdp: stopped' "$APP/phawx.log")" 1; is "set now" "$(logged 'level 40')" 1; quit

@@ -330,7 +330,7 @@ void plugins_update(void *plugin, void *control)
         if (k->held && !k->active && !k->dirty && k->max > k->min) {    /* its saved value waited for a range */
             if (tls != TLS_OUT_OF_INDEXES && TlsGetValue(tls) == p) { PostMessageW(g_main, WM_PH_UPDATE, (WPARAM)p, (LPARAM)c); return; }
             cfg_load_row(k, app_profile());
-            if (k->active && k->set && !(k->flags & CF_HIDDEN)) k->failed = k->set(k, k->val) != 0;
+            ph_apply_row(k);        /* not while AutoTDP has it: that sets it when it stops */
         }
         if (g_main) PostMessageW(g_main, WM_PH_REFRESH, 0, 0);
         return;

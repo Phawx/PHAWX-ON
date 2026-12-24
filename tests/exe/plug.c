@@ -5,6 +5,7 @@
  * hang.dll  init never returns
  * clock.dll a CPU clock, plug_max in state.txt, that refuses every change while clk_fail is 1
  * range.dll a slider whose range comes 2 seconds after init; what it is set to goes to the log
+ * owned.dll the same, one that AutoTDP has while it runs
  * Under any other name it behaves. C:\hw\log.txt says when it is loaded and started. */
 #include "hw.h"
 #include "../../plugins/sdk/phawx_plugin.h"
@@ -76,7 +77,8 @@ PHX_EXPORT int PHX_CALL phx_plugin_init(const phx_host *h, phx_plugin *self, con
     }
     if (strstr(f, "hang")) Sleep(INFINITE);
     if (strstr(f, "clock")) h->add_clock(self, &clk);
-    if (strstr(f, "range")) {
+    if (strstr(f, "range") || strstr(f, "owned")) {
+        if (strstr(f, "owned")) lvl.flags = PHX_F_AUTOTDP;
         host = h;
         me = self;
         h->add_control(self, &lvl);

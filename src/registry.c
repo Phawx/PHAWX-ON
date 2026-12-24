@@ -141,19 +141,21 @@ ph_ctl *ph_tdp_ctl(void)
     return NULL;
 }
 
+/* one row's value into the hardware, unless somebody else has the row now */
+void ph_apply_row(ph_ctl *c)
+{
+    if (!c->active || !c->set || (c->flags & CF_HIDDEN)) return;
+    if (c->type == CT_ACTION || c->type == CT_INFO || c->type == CT_HEADER || c->type == CT_CURVE) return;
+    /* doing an action again would only undo what the user has changed since, elsewhere or in another row */
+    if (c->acts || c->lent || autotdp_owns(c)) return;
+    L();
+    c->failed = c->set(c, c->val) != 0;
+    U();
+}
+
 void ph_apply_all(int reapply_only)
 {
-    for (int i = 0; i < nctls; i++) {
-        ph_ctl *c = ctls[i];
-        if (!c->active || !c->set || (c->flags & CF_HIDDEN)) continue;
-        if (c->type == CT_ACTION || c->type == CT_INFO || c->type == CT_HEADER || c->type == CT_CURVE) continue;
-        if (reapply_only && !(c->flags & CF_REAPPLY)) continue;
-        /* doing an action again would only undo what the user has changed since, elsewhere or in another row */
-        if (c->acts || c->lent || autotdp_owns(c)) continue;
-        L();
-        c->failed = c->set(c, c->val) != 0;
-        U();
-    }
+    for (int i = 0; i < nctls; i++) if (!reapply_only || ctls[i]->flags & CF_REAPPLY) ph_apply_row(ctls[i]);
     if (!reapply_only) ph_backends_tick();
     wp_commit();
 }
