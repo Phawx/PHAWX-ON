@@ -110,7 +110,7 @@ Settings are stored in `phawx.ini` next to the exe, or in `%APPDATA%\PhawxON\` i
 
 To uninstall:
 1. On Windows 10, if you used *Power mode* both plugged in and on battery: exit Phawx ON once on each first. Windows 10 lets a program set only the mode of the source in use.
-2. Choose *Uninstall Phawx ON*, the last row under Settings (or press Win+R and run `"C:\Program Files\PhawxON\PhawxON.exe" /uninstall`). It closes Phawx ON, puts back what it had changed (GPU hardware scheduling and Modern Standby too), and removes the startup task and its registry keys. AMD limits that cannot be read (see FEATURES) last until Windows restarts. If you had changed GPU hardware scheduling or Modern Standby, restart Windows afterwards.
+2. Choose *Uninstall Phawx ON*, the last row under Settings (or press Win+R and run `"C:\Program Files\PhawxON\PhawxON.exe" /uninstall`). It closes Phawx ON, puts back what it had changed (GPU hardware scheduling and Modern Standby too), and removes the startup task and its registry keys. A dock or mouse that is not plugged in then cannot get back its right to wake the PC; the last message names it. AMD limits that cannot be read (see FEATURES) last until Windows restarts. If you had changed GPU hardware scheduling or Modern Standby, restart Windows afterwards.
 3. Delete the folder. If `%APPDATA%\PhawxON` or `%LOCALAPPDATA%\PhawxON` exists, delete it too.
 4. Only if you turned on the RyzenAdj plugin's *Read power table*, or put `inpoutx64.dll` into the Intel extras plugin's folder: remove the InpOut driver it installed (`sc delete inpoutx64` as administrator, restart, then delete `C:\Windows\System32\drivers\inpoutx64.sys`).
 
