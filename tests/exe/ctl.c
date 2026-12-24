@@ -133,6 +133,8 @@ int main(int c, char **v)
         Sleep(ARG(2) * 1000);
         return !ok;
     }
+    /* up: it is there and takes messages, so its start is over */
+    if (IS("up")) { DWORD_PTR r; return !w || !SendMessageTimeoutA(w, WM_NULL, 0, 0, SMTO_NORMAL, 2000, &r); }
     if (!w) { puts("not running"); return 1; }
     if (IS("crash")) {
         DWORD pid = 0;

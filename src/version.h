@@ -5,8 +5,8 @@
 #ifndef PH_VERSION_H
 #define PH_VERSION_H
 #define PH_VER_MAJOR 1
-#define PH_VER_MINOR 8
+#define PH_VER_MINOR 9
 #define PH_VER_PATCH 0
-#define PH_VERSION   "1.8.0"
-#define PH_VERSION_W L"1.8.0"
+#define PH_VERSION   "1.9.0"
+#define PH_VERSION_W L"1.9.0"
 #endif

@@ -1,4 +1,4 @@
-Phawx ON 1.9 (draft, not released)
+Phawx ON 1.9
 
 This version fixes what an independent review of 1.8 found, seen from a handheld: as little clock and voltage as the target needs, and sleep that does not drain the battery. It was tried on simulated hardware only: **nothing in it has been confirmed on a real device yet.** Hardware settings that you never set still start at Default. Exit the old version from its tray icon before you copy the new files.
 
