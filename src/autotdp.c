@@ -97,7 +97,7 @@ typedef struct {
     int      soft;                      /* above it the voltage climbs steeply: only for a part that is the limit there */
     int      base, low;                 /* the floor as set, and the lowest the hardware takes */
     int      under;                     /* below the floor, as frames nobody asked for were left even there */
-    int      by_top;                    /* the ceiling is the user's max clock */
+    int      by_top;                    /* the ceiling is the user's max clock: 1 = on the Quick page, 2 = on the part's own */
     int      mw;                        /* it is the TDP, in mW */
     int      applied;                   /* -1 = not known, or it could not be set */
     int      failed;                    /* calls in a row that the driver refused */
@@ -153,7 +153,7 @@ static void UL(void) { LeaveCriticalSection(&cs); }
 
 enum {
     K_ON, K_TARGET, K_FPS, K_STATUS, K_HINT, K_EASIER, K_POWER, K_NOGPU, K_NOGPU2, K_KEEP, K_CPUMAX, K_GPUMAX, K_GPUDOM,
-    K_HDR, K_TOL, K_RAISE, K_LOWER, K_SETTLE, K_CPUFLOOR, K_CPUCEIL, K_GPUFLOOR, K_GPUCEIL, K_UNCFLOOR, K_UNCCEIL, K_CORES, K_EPP, K_UNC,
+    K_WASCPU, K_WASGPU, K_HDR, K_TOL, K_RAISE, K_LOWER, K_SETTLE, K_CPUFLOOR, K_CPUCEIL, K_GPUFLOOR, K_GPUCEIL, K_UNCFLOOR, K_UNCCEIL, K_CORES, K_EPP, K_UNC,
     K_COUNT
 };
 
@@ -165,22 +165,32 @@ static ph_ctl ctls[K_COUNT];
 enum { TG_RATE, TG_HALF, TG_CUSTOM, TG_NUM };
 static const int tg_num[] = { 30, 40, 60 };
 
-static int target_fixed(void)       /* 0 = it comes from the refresh rate */
+static int def_fps = 60;            /* the target of somebody who never picked one */
+static int target_own(void) { return ctls[K_TARGET].active || ctls[K_TARGET].dc; }
+
+static int target_fixed(void)       /* 0 = it comes from the refresh rate, which the user picked */
 {
     int m = V(K_TARGET);
+    if (!target_own()) return def_fps;
     return m == TG_CUSTOM ? V(K_FPS) : m >= TG_NUM && m < TG_NUM + PH_ARRAY(tg_num) ? tg_num[m - TG_NUM] : 0;
 }
 
 /* Until the user picks one, the target is the highest whole part of the refresh rate up to 60 FPS: each
-   frame then stays as long as the others, and more of them cost watts that few games are worth. */
+   frame then stays as long as the others, and more of them cost watts that few games are worth. A screen
+   that follows it goes to another multiple, which gives the same number again. */
 static void target_def(int hz)
 {
     ph_ctl *t = &ctls[K_TARGET], *f = &ctls[K_FPS];
     int n = (hz + 59) / 60;
-    f->def = PH_CLAMP(n > 0 ? hz / n : 60, f->min, f->max);
-    t->def = n <= 1 ? TG_RATE : n == 2 ? TG_HALF : f->def == 60 ? TG_NUM + 2 : TG_CUSTOM;
+    def_fps = PH_CLAMP(n > 0 ? hz / n : 60, f->min, f->max);
+    t->def = n <= 1 ? TG_RATE : n == 2 ? TG_HALF : TG_CUSTOM;
+    for (int i = 0; n > 1 && i < PH_ARRAY(tg_num); i++) if (tg_num[i] == def_fps) t->def = TG_NUM + i;
+    /* the slider shows it where the list has no name for it; a number that an earlier Custom left does not count then */
+    int here = !target_own() && t->def == TG_CUSTOM;
+    f->def = here ? def_fps : 60;
+    if (here) f->active = 0;
     if (!f->active && !f->dc) f->val = f->def;
-    if (!t->active && !t->dc) t->val = t->def;
+    if (!target_own()) t->val = t->def;
 }
 
 static int less(int a, int b) { return a > 0 && (b <= 0 || a < b) ? a : b; }    /* 0 = none */
@@ -229,14 +239,35 @@ static ph_clk *gpu_side(void)
 static float cap_target;            /* what is held while the target is out of reach, 0 = the target */
 static int turbo_top;                /* the user's own turbo limit in MHz, 0 = none */
 
-/* `top`: the user's own CPU or GPU max clock */
-static void dom_limits(dom *x, int floor_cfg, int ceil_cfg, const ph_ctl *top)
+static int row_on(const ph_ctl *c) { return c && c->active && !(c->flags & CF_HIDDEN); }
+
+/* The lowest of the user's own max clocks for a part, 0 = none: the one on the Quick page, and the one of
+   the driver or of Windows, which the hardware goes by just the same. *quick: it is the first. */
+static int user_top(const dom *x, int *quick)
+{
+    static const struct { uint16_t vendor; uint8_t igpu; const char *key; } gpu[] = {
+        { 0x10DE, 0, "nvidia.maxclk" }, { 0x1002, 0, "amdgpu.maxclk" }, { 0x1002, 1, "gpu.igpumax" }, { 0x8086, 0, "arc.maxclk" }, { 0x8086, 1, "intelgpu.maxclk" }
+    };
+    static struct { const ph_clk *d; const ph_ctl *c; } own[2];
+    int g = x == &dg, a = ctls[g ? K_GPUMAX : K_CPUMAX].active ? V(g ? K_GPUMAX : K_CPUMAX) : 0;
+    if (own[g].d != x->d) {
+        const char *key = g ? NULL : g_plat.hybrid ? "cpu.freqcap_p" : "cpu.freqcap";
+        for (int i = 0; g && i < PH_ARRAY(gpu); i++) if (x->d->vendor == gpu[i].vendor && x->d->igpu == gpu[i].igpu) key = gpu[i].key;
+        own[g].d = x->d;
+        own[g].c = key ? ph_ctl_find(key) : NULL;
+    }
+    int b = less(a, row_on(own[g].c) ? own[g].c->val : 0);
+    *quick = b == a;
+    return b;
+}
+
+static void dom_limits(dom *x, int floor_cfg, int ceil_cfg)
 {
     if (ceil_cfg > 0 && !testclk_ceil_ok(x == &dg, ceil_cfg)) ceil_cfg = 0;
     if (x == &dc) ceil_cfg = less(turbo_top, ceil_cfg);
-    int own = top->active ? less(top->val, ceil_cfg) : 0;
-    x->by_top = own > 0 && own != ceil_cfg;
-    if (own) ceil_cfg = own;
+    int quick, top = less(user_top(x, &quick), ceil_cfg);
+    x->by_top = top == ceil_cfg ? 0 : quick ? 1 : 2;
+    ceil_cfg = top;
     ph_clk *d = x->d;
     int lo = d->min_mhz > 0 ? d->min_mhz : 100, hi = d->max_mhz, was = x->ceil;
     x->step = d->step_mhz > 0 ? d->step_mhz : 50;
@@ -310,7 +341,7 @@ static void tdp_hold(int game)
     static int held;
     static uint64_t fail_t;
     ph_clk *d = ph_tdp_clk();
-    if (!d || dg.mw) { held = 0; return; }              /* the TDP is what AutoTDP moves, or nothing does */
+    if (!d || dg.mw || d->rated) { held = 0; return; }  /* the TDP is what AutoTDP moves, or nothing does; a guess is not written */
     int want = game ? d->max_mhz : 0;
     if (want == held || ph_ms() - fail_t < RETRY_MS) return;
     if (want ? d->set_max(d, want) : d->reset ? d->reset(d) : 0) fail_t = ph_ms();
@@ -689,8 +720,6 @@ static int kn_home(void)
         if ((kn[i].cur - kn[i].home) * kn_dir(&kn[i]) > 0) return 0;
     return 1;
 }
-
-static int row_on(const ph_ctl *c) { return c && c->active && !(c->flags & CF_HIDDEN); }
 
 static void kn_setup(void)
 {
@@ -1572,8 +1601,9 @@ static void publish(uint64_t now, int target, int asked, float fps, int cmax, fl
     st.limit = cap_target <= 0.0f || cap_by == BY_UNKNOWN ? 0 : cap_by |
                ((cap_by == BY_CPU && ceil_low(&dc)) || (cap_by == BY_GPU && ceil_low(&dg)) ? 4 : 0);
     st.ceil_mhz = !(st.limit & 4) ? 0 : cap_by == BY_GPU ? dg.ceil : dc.ceil;
-    st.turbo = (cap_by == BY_GPU ? dg.by_top : dc.by_top) ? 2 : cap_by == BY_CPU && dc.ceil == turbo_top;
-    st.easier = st.limit & 4 || (st.limit && st.limit != BY_GAME) ? easier(target) : 0;
+    int top = cap_by == BY_GPU ? dg.by_top : dc.by_top;
+    st.turbo = top ? 1 + top : cap_by == BY_CPU && dc.ceil == turbo_top;
+    st.easier = st.limit & 4 || (st.limit && st.limit != BY_GAME) ? easier(IMIN(target + (target + 20) / 33, asked - 1)) : 0;    /* held is 2 % under what is reached */
     int hint = st.limit & 4, tell = was != st.limit || (st.easier != 0) == !!(ctls[K_EASIER].flags & CF_HIDDEN);
     st.fps = fps;
     st.cpu_util = cmax;
@@ -1709,8 +1739,8 @@ static DWORD WINAPI worker(LPVOID p)
             away[0].t = away[1].t = load_t = probe_t = 0;
             force = 1;
         }
-        if (dc.d) dom_limits(&dc, g_auto.cpu_floor_mhz, g_auto.cpu_ceil_mhz, &ctls[K_CPUMAX]);
-        if (dg.d) dom_limits(&dg, g_auto.gpu_floor_mhz, g_auto.gpu_ceil_mhz, &ctls[K_GPUMAX]);
+        if (dc.d) dom_limits(&dc, g_auto.cpu_floor_mhz, g_auto.cpu_ceil_mhz);
+        if (dg.d) dom_limits(&dg, g_auto.gpu_floor_mhz, g_auto.gpu_ceil_mhz);
 
         if (!last_refresh_q || now - last_refresh_q > 2000) {
             int r = display_refresh();
@@ -1986,6 +2016,7 @@ static void CALLBACK follow_timer(HWND h, UINT m, UINT_PTR id, DWORD t)
     (void)m; (void)t;
     KillTimer(h, id);
     if (!g_main) return;
+    target_def(hz_now);
     limits_follow();
     display_follow(running ? target_fixed() : 0);
 }
@@ -2060,8 +2091,8 @@ static int start_locked(void)
         ph_log("autotdp: no clock domains");
         return -1;
     }
-    if (dc.d) dom_limits(&dc, g_auto.cpu_floor_mhz, g_auto.cpu_ceil_mhz, &ctls[K_CPUMAX]);
-    if (dg.d) dom_limits(&dg, g_auto.gpu_floor_mhz, g_auto.gpu_ceil_mhz, &ctls[K_GPUMAX]);
+    if (dc.d) dom_limits(&dc, g_auto.cpu_floor_mhz, g_auto.cpu_ceil_mhz);
+    if (dg.d) dom_limits(&dg, g_auto.gpu_floor_mhz, g_auto.gpu_ceil_mhz);
     if (!stop_ev) stop_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!stop_ev) return -1;
     ResetEvent(stop_ev);
@@ -2263,7 +2294,13 @@ static int set_target(ph_ctl *c, int32_t v)
     return 0;
 }
 
-static int set_fps(ph_ctl *c, int32_t v) { (void)c; (void)v; follow_soon(); return 0; }
+static int set_fps(ph_ctl *c, int32_t v)
+{
+    /* moved while it showed the target of somebody who never picked one: now they did */
+    if (!target_own() && v != c->val) cfg_dc_edit(&ctls[K_TARGET], cfg_dc_in(), TG_CUSTOM);
+    follow_soon();
+    return 0;
+}
 
 static int ease_to;                 /* what the button says */
 
@@ -2281,23 +2318,37 @@ static int set_easier(ph_ctl *c, int32_t v)
     return r;
 }
 
-static int max_set(void) { return (ctls[K_CPUMAX].active && V(K_CPUMAX) > 0) || (ctls[K_GPUMAX].active && V(K_GPUMAX) > 0); }
+/* The CPU (0) or GPU (1) max clock is what the row below set, and nobody has changed it since. What was
+   there before is kept beside that number, for the way back. */
+static int kept(int i)
+{
+    const ph_ctl *k = &ctls[i ? K_GPUMAX : K_CPUMAX], *w = &ctls[i ? K_WASGPU : K_WASCPU];
+    return k->active && w->active && k->val == w->val >> 16;
+}
 
 /* What AutoTDP found becomes the most that it may use, in this profile: it still goes lower in a
-   lighter scene. The same row takes that back. */
+   lighter scene. The same row takes that back, and only that. */
 static int set_keep(ph_ctl *c, int32_t v)
 {
     ph_auto_state s;
-    int off = max_set();
+    int off = kept(0) || kept(1), in = cfg_dc_in();
     (void)c; (void)v;
     autotdp_state(&s);
     int at[2] = { s.cpu_mhz, s.gpu_mhz };
     if (!off && (s.fps <= 0.0f || (at[0] <= 0 && at[1] <= 0))) { ui_toast(L"Only while AutoTDP holds a game"); return -1; }
     for (int i = 0; i < 2; i++) {
-        ph_ctl *k = &ctls[i ? K_GPUMAX : K_CPUMAX];
+        ph_ctl *k = &ctls[i ? K_GPUMAX : K_CPUMAX], *w = &ctls[i ? K_WASGPU : K_WASCPU];
+        int was = k->active ? k->val : 0;
         if (k->flags & CF_HIDDEN) continue;
-        if (off) cfg_dc_clear(k, cfg_dc_in() && k->dc);
-        else if (at[i] > 0) cfg_dc_edit(k, cfg_dc_in(), (at[i] + k->step - 1) / k->step * k->step);
+        if (off && kept(i)) {
+            was = w->val & 0xFFFF;
+            if (was) cfg_dc_edit(k, in, was);
+            else cfg_dc_clear(k, in && k->dc);
+            cfg_dc_clear(w, in && w->dc);
+        } else if (!off && at[i] > 0) {
+            cfg_dc_edit(k, in, less((at[i] + k->step - 1) / k->step * k->step, was));
+            cfg_dc_edit(w, in, k->val << 16 | was);
+        }
     }
     cfg_mark_dirty();
     ui_refresh();
@@ -2416,6 +2467,7 @@ int autotdp_cfg_loaded(void)
     for (int i = 0; i < PH_ARRAY(rail); i++) gone += cfg_drop_sets(ctls[rail[i]].key);
     if (gone) ph_log("autotdp: %d floors and ceilings kept per game or for battery are gone, the plain ones hold everywhere", gone);
     memo_load();
+    target_def(hz_now);
     show(K_FPS, V(K_TARGET) == TG_CUSTOM);
     follow_soon();
     ph_ctl *c = &ctls[K_GPUDOM];
@@ -2498,7 +2550,8 @@ static void fmt_hint(const ph_ctl *c, int32_t v, wchar_t *b, int n)
     autotdp_state(&s);
     if (n) b[0] = 0;
     if (!(s.limit & 4)) return;
-    if (s.turbo == 2) ph_swprintf(b, n, L"%s max clock is at %d MHz (Quick page).", (s.limit & 3) == BY_CPU ? L"CPU" : L"GPU", s.ceil_mhz);
+    const wchar_t *part = (s.limit & 3) == BY_CPU ? L"CPU" : L"GPU";
+    if (s.turbo > 1) ph_swprintf(b, n, L"%s max clock is at %d MHz (%s page).", part, s.ceil_mhz, s.turbo == 2 ? L"Quick" : part);
     else ph_swprintf(b, n, s.turbo ? L"The turbo limit is at %d MHz (CPU page)." : (s.limit & 3) == BY_CPU ? L"AutoTDP CPU ceiling is at %d MHz (CPU page)." :
                      L"AutoTDP GPU ceiling is at %d MHz (CPU page).", s.ceil_mhz);
 }
@@ -2515,7 +2568,7 @@ static void fmt_easier(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 static void fmt_keep(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 {
     (void)c; (void)v;
-    if (max_set()) lstrcpynW(b, L"Let them go up again", n);
+    if (kept(0) || kept(1)) lstrcpynW(b, L"Let them go up again", n);
     else if (n) b[0] = 0;
 }
 
@@ -2523,7 +2576,7 @@ static void fmt_keep(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 static void fmt_nogpu(const ph_ctl *c, int32_t v, wchar_t *b, int n)
 {
     (void)v;
-    ph_ctl *r = ph_ctl_find("radeon.frtc");
+    ph_ctl *frtc = ph_ctl_find("radeon.frtc"), *r;
     ph_clk *off = ph_gpu_clk_at(0);
     ph_clk *tdp = gpu_side();
     if (tdp && c == &ctls[K_NOGPU]) {
@@ -2534,13 +2587,18 @@ static void fmt_nogpu(const ph_ctl *c, int32_t v, wchar_t *b, int n)
         ph_swprintf(b, n, L"TDP counted as %d W. Set your own to change it.", tdp->max_mhz / 1000);
         return;
     }
+    /* a chip that does not tell its TDP, and nobody set one */
+    if (!tdp && c == &ctls[K_NOGPU2] && (r = ph_ctl_find("cpu.tdp")) && !(r->flags & CF_HIDDEN) && !r->active) {
+        lstrcpynW(b, L"Set a TDP: then AutoTDP lowers that too.", n);
+        return;
+    }
     if (off && off->off) {
         lstrcpynW(b, c == &ctls[K_NOGPU] ? L"No GPU clock control yet: only the CPU is slowed." :
                      L"Run Test clocks, or turn on iGPU clock control (GPU).", n);
         return;
     }
     lstrcpynW(b, c == &ctls[K_NOGPU] ? L"No GPU clock control here: only the CPU is slowed." :
-              r && !(r->flags & CF_HIDDEN) ? L"Limit FPS in the game or by Radeon's Frame rate target." :
+              frtc && !(frtc->flags & CF_HIDDEN) ? L"Limit FPS in the game or by Radeon's Frame rate target." :
               L"To save GPU power, limit FPS in the game.", n);
 }
 
@@ -2620,6 +2678,11 @@ static ph_ctl ctls[K_COUNT] = {
     [K_GPUMAX] = { .key = "auto.gpumax", .label = L"GPU max clock", .type = CT_SLIDER, .page = PG_QUICK, .order = 40,
                    .flags = CF_AUTOTDP | CF_PROFILE | CF_REAPPLY, .min = 0, .step = 50, .def = 0, .unit = L"MHz",
                    .fmt = fmt_mhz, .set = set_gpumax },
+    /* never shown: what Keep these clocks set, and in the lower half what was there before */
+    [K_WASCPU] = { .key = "auto.keptcpu", .label = L"", .type = CT_SLIDER, .page = PG_SETTINGS, .order = 30, .flags = CF_HIDDEN | CF_PROFILE,
+                   .max = 0x7FFFFFFF, .set = set_store },
+    [K_WASGPU] = { .key = "auto.keptgpu", .label = L"", .type = CT_SLIDER, .page = PG_SETTINGS, .order = 30, .flags = CF_HIDDEN | CF_PROFILE,
+                   .max = 0x7FFFFFFF, .set = set_store },
     [K_GPUDOM] = { .key = "auto.gpudomain", .label = L"GPU to control", .type = CT_CHOICE, .page = PG_QUICK,
                    .order = 41, .choices = gpu_ch, .set = set_gpudom },
 
@@ -2724,7 +2787,7 @@ void autotdp_register_ctls(void)
     ctls[K_ON].flags &= (uint16_t)~CF_HIDDEN;
     ctls[K_TARGET].flags &= (uint16_t)~CF_HIDDEN;
     ctls[K_STATUS].flags &= (uint16_t)~CF_HIDDEN;
-    target_def(display_refresh());
+    target_def(hz_now = display_refresh());
     show(K_FPS, V(K_TARGET) == TG_CUSTOM);
     ph_register_ctls(ctls, K_COUNT);
 }

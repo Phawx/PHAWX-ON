@@ -179,7 +179,7 @@ static int32_t tdp_now(void) { return dc_cap(tdp_set_to()); }
 /* The register as the rows want it: the original, with every field that a row is set to.
    Built whole each time, so resetting one row leaves the others and nothing of an earlier
    set of values stays. A TDP is a cap: PL2 is the same unless its own row allows more, for
-   short bursts. What AutoTDP holds goes for both, up to the user's TDP. */
+   short bursts. What AutoTDP holds goes for both, up to the user's TDP; one that is lower stays as it is. */
 static uint64_t rows_want(int32_t held)
 {
     const uint64_t field = PL_PWR_MASK | PL_EN | PL_CLAMP;
@@ -191,7 +191,9 @@ static uint64_t rows_want(int32_t held)
         if (i && mw < tdp) mw = tdp;
         if (i && ctls[C_PLUS].active) mw = PH_CLAMP(tdp_set_to() + ctls[C_PLUS].val, 0, ctls[C_PL2].max);
         if (capped() && (mw ? mw > ctls[C_DCMAX].val : !(v >> sh & PL_EN) || raw_to_mw(v >> sh) > ctls[C_DCMAX].val)) mw = ctls[C_DCMAX].val;
+        int32_t is = mw ? mw : v >> sh & PL_EN ? raw_to_mw(v >> sh) : 0;
         if (held) mw = held < tdp_now() ? held : tdp_now();
+        if (held && is > 0 && is < mw) mw = is;
         uint64_t raw = mw > 0 ? mw_to_raw(mw) : 0;
         if (raw) v = (v & ~(field << sh)) | ((raw | PL_EN | PL_CLAMP) << sh);
         if (t->active) v = (v & ~(PL_TW_MASK << sh)) | ((uint64_t)tw_encode(tw_ms[t->val]) << (PL_TW_SHIFT + sh));

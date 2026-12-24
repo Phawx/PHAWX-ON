@@ -1020,6 +1020,15 @@ static void test_tdp_clk(void)
     CHECK(all_limits(8000) && d->max_mhz == 12000);
     now_ms += 60000;
     CHECK(d->reset(d) == 0 && limits(12000, 22000, 18000) && smu_v[S_APU_SLOW_LIMIT] == 24000 && journal() == 0);
+    /* a limit that is lower stays as it is: AutoTDP never raises one */
+    now_ms += 60000;
+    smu_v[S_STAPM_LIMIT] = 30000; smu_v[S_FAST_LIMIT] = 40000; smu_v[S_SLOW_LIMIT] = 35000;
+    restart(&bk_amd);
+    CHECK(d->max_mhz == 30000 && d->set_max(d, 30000) == 0 && limits(30000, 30000, 30000) && smu_v[S_APU_SLOW_LIMIT] == 24000);
+    CHECK(d->set_max(d, 20000) == 0 && all_limits(20000) && d->reset(d) == 0 && limits(30000, 40000, 35000) && smu_v[S_APU_SLOW_LIMIT] == 24000);
+    now_ms += 60000;
+    smu_v[S_STAPM_LIMIT] = 12000; smu_v[S_FAST_LIMIT] = 22000; smu_v[S_SLOW_LIMIT] = 18000;
+    restart(&bk_amd);
     /* the user's TDP is the most, also when it changes meanwhile; reset gives it back */
     set("cpu.tdp", 20000); set("cpu.tdpboost", 25000);
     CHECK(d->max_mhz == 20000);
@@ -1114,8 +1123,18 @@ static void test_tdp_clk(void)
     set("cpu.tdp", 15000);
     CHECK(ph_tdp_clk() && d->set_max(d, 6000) == 0 && all_limits(6000) && d->reset(d) == 0 && all_limits(15000));
     reset("cpu.tdp");
-    /* chips that do not tell their limits: what they are rated for counts until the user sets one, and is what they go back to */
+    /* a chip that does not tell its limits: nothing is known until the user sets one, so nothing is lowered */
     smu_fam = AF_VANGOGH;
+    memcpy(smu_v, smu_factory, sizeof smu_v);
+    lstrcpyW(g_plat.maker, L"AYANEO");
+    restart(&bk_amd);
+    CHECK(!ph_tdp_clk() && !d->rated && smu_clean());
+    set("cpu.tdp", 9000);
+    CHECK(ph_tdp_clk() == d && d->max_mhz == 9000 && !d->rated && d->set_max(d, 5000) == 0 && d->reset(d) == 0 && all_limits(9000));
+    reset("cpu.tdp");
+    bk_amd.shutdown();
+    /* a Steam Deck has 15 W: that counts until the user sets one, and is what it goes back to */
+    lstrcpyW(g_plat.maker, L"Valve");
     memcpy(smu_v, smu_factory, sizeof smu_v);
     restart(&bk_amd);
     CHECK(ph_tdp_clk() == d && d->max_mhz == 15000 && d->rated && !t->active);
@@ -1128,6 +1147,7 @@ static void test_tdp_clk(void)
     CHECK(d->max_mhz == 9000 && !d->rated && d->set_max(d, 20000) == 0 && all_limits(9000));
     d->reset(d);
     reset("cpu.tdp");
+    g_plat.maker[0] = 0;
     smu_fam = AF_PHOENIX;
     auto_on = 0;
     bk_amd.shutdown();
@@ -1447,6 +1467,15 @@ static void test_plan(void)
     CHECK(pw(&FREQ0)[0] == 1500 && pw(&FREQ1)[0] == 2000);
     set("auto.cpumax", 1800);
     CHECK(pw(&FREQ0)[0] == 1500 && pw(&FREQ1)[0] == 1800);
+    ph_apply_all(0);
+    CHECK(pw(&FREQ0)[0] == 1500 && pw(&FREQ1)[0] == 1800);
+    /* they are ceilings for AutoTDP too, each for its kind of core */
+    auto_on = 1;
+    d->set_max(d, 1700);
+    CHECK(pw(&FREQ0)[0] == 1500 && pw(&FREQ1)[0] == 1700);
+    d->set_max(d, 1200);
+    CHECK(pw(&FREQ0)[0] == 1200 && pw(&FREQ1)[0] == 1200);
+    auto_on = 0;
     ph_apply_all(0);
     CHECK(pw(&FREQ0)[0] == 1500 && pw(&FREQ1)[0] == 1800);
     set("auto.cpumax", 2000); set("cpu.freqcap", 3000);

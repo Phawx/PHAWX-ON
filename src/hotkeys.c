@@ -680,8 +680,8 @@ static void follow(void)
     int to = -1;
     if (!r || !r->set) return;
     fol_row.flags = (uint16_t)(r->flags & CF_HIDDEN ? fol_row.flags | CF_HIDDEN : fol_row.flags & ~CF_HIDDEN);
-    /* a target that comes from the refresh rate cannot lead it */
-    if (fol_on && fol_fps > 0 && !(r->flags & CF_HIDDEN) && t && target_of(t, t->val)) to = follow_pick(r, fol_fps);
+    /* a target that comes from the refresh rate cannot lead it, except the default one, which is the same at each of its multiples */
+    if (fol_on && fol_fps > 0 && !(r->flags & CF_HIDDEN) && t && (target_of(t, t->val) || !(t->active || t->dc))) to = follow_pick(r, fol_fps);
     if (to < 0) {
         if (!r->lent) return;
         give_back(r);
@@ -725,7 +725,7 @@ static int fol_sub(const ph_ctl *c, wchar_t *b, int n)
     b[0] = 0;
     if (!v) lstrcpynW(b, L"For AutoTDP with a target in FPS", n);
     else if (!autotdp_running()) lstrcpynW(b, L"Waits: turn on AutoTDP", n);
-    else if (t && !target_of(t, t->val)) lstrcpynW(b, L"Waits: pick a target in FPS", n);
+    else if (t && (t->active || t->dc) && !target_of(t, t->val)) lstrcpynW(b, L"Waits: pick a target in FPS", n);
     else if (r && r->lent && r->get && !r->get(r, &x)) ph_swprintf(b, n, L"%s for %d FPS", r->choices[x], fol_fps);
     else if (fol_fps > 0 && r && follow_pick(r, fol_fps) < 0) ph_swprintf(b, n, L"No refresh rate fits %d FPS", fol_fps);
     else lstrcpynW(b, L"Waits for a game", n);

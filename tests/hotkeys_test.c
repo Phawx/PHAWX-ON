@@ -217,6 +217,7 @@ int main(void)
     hotkeys_fire(16); SAID(L"The screen follows the FPS target"); IS(hw_hz, 0);
     display_follow(50); IS(hw_hz, 4);                                   /* none fits: the user's own */
     display_follow(40); ph_ctl_apply(&t[2], 0); display_follow_again(); IS(hw_hz, 4);    /* the target is the refresh rate */
+    t[2].active = 0; display_follow(40); IS(hw_hz, 0);                  /* nobody picked one: the default is a number at any rate */
     ph_ctl_apply(&t[2], 2); display_follow(40); ph_ctl_apply(&fol_row, 0); IS(hw_hz, 4);
     printf("... and says why when it does not\n");
 #define WHY(want) do { fol_sub(&fol_row, b, 128); lstrcpynW(said, b, 200); SAID(want); } while (0)
