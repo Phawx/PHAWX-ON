@@ -1,3 +1,14 @@
+Phawx ON 1.9.1
+
+Four small fixes to 1.9.0. They were tried on simulated hardware only: **nothing in them has been confirmed on a real device yet.** Your settings stay as they are. Exit the old version from its tray icon before you copy the new files.
+
+- **Light games with *iGPU clock control* on draw less.** The CPU now also slows down once the GPU is at its lowest clock and there are still far more frames than asked for. In our simulations that is 3 to 10 % less power on newer AMD handhelds, and other games draw the same.
+- **The iGPU rests between games beside a *GPU max clock* of your own.** With *iGPU clock control* used, it stayed fixed at that clock, even where that is above the 70 % of its top at which it rests on battery.
+- **A pause or alt-tab no longer makes AutoTDP repeat tries of EPP 0 that gave nothing** in the same game.
+- **Plugins:** a slider that AutoTDP has, and whose range comes late, is set once AutoTDP stops and not while it runs.
+
+*iGPU clock control* stays off until you turn it on.
+
 Phawx ON 1.9
 
 This version fixes what an independent review of 1.8 found, seen from a handheld: as little clock and voltage as the target needs, and sleep that does not drain the battery. It was tried on simulated hardware only: **nothing in it has been confirmed on a real device yet.** Hardware settings that you never set still start at Default. Exit the old version from its tray icon before you copy the new files.
