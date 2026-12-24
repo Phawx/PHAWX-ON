@@ -1713,6 +1713,7 @@ static void enter(const wchar_t *exe, int target, uint64_t now)
     kn_reset();
     squeeze = 0.95f;
     chain_t = lid_t = 0;
+    heard = NULL;           /* sleep or a new driver may have changed that */
     unc_gpu = 0;
     cap_target = 0.0f;
     for (int i = 0; i < 2; i++)
