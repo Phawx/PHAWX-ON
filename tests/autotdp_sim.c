@@ -603,6 +603,7 @@ static ph_ctl rows[] = {
     { .key = "cpu.parkmin", .flags = CF_AUTOTDP, .set = row_min_set },
     { .key = "cpu.turbo_p", .set = row_turbo_set },
     { .key = "cpu.freqcap", .flags = CF_AUTOTDP, .set = row_turbo_set },
+    { .key = "cpu.freqcap_p", .flags = CF_AUTOTDP, .set = row_turbo_set },
     { .key = "intelgpu.maxclk", .flags = CF_AUTOTDP, .set = row_turbo_set },
 };
 int ph_ctl_count(void) { return PH_ARRAY(rows); }
@@ -1250,7 +1251,7 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
         w->ac = w->dc = (DWORD)s->user_pmax;
     }
     if (s->turbo) ph_ctl_apply(ph_ctl_find("cpu.turbo_p"), s->turbo);
-    if (s->winc) ph_ctl_apply(ph_ctl_find("cpu.freqcap"), s->winc);
+    if (s->winc) ph_ctl_apply(ph_ctl_find("cpu.freqcap"), s->winc), ph_ctl_apply(ph_ctl_find("cpu.freqcap_p"), s->winc);
     if (s->drvg) ph_ctl_apply(ph_ctl_find("intelgpu.maxclk"), s->drvg);
     if (s->user_epp) { ph_ctl_apply(ph_ctl_find("power.epp"), s->user_epp); ph_ctl_apply(ph_ctl_find("cpu.parkmin"), 20); }
     for (int i = 0; i < 20; i++) plant(50);
@@ -1310,7 +1311,7 @@ static int run(int idx, int cores, int epp_mode, double *power, int mode)
         ok = 0;
     }
     if (s->winc && (dc.ceil != s->winc || cap_cpu > s->winc || dg.ceil != s->drvg || cap_gpu > s->drvg || !wcsstr(st1, L"GPU max clock"))) {
-        printf("    FAIL the max clocks of Windows and of the GPU page: %d %d, status \"%ls\"\n", cap_cpu, cap_gpu, st1);
+        printf("    FAIL the max clocks of Windows and of the GPU page: %d of %d, %d of %d, status \"%ls\"\n", cap_cpu, dc.ceil, cap_gpu, dg.ceil, st1);
         ok = 0;
     }
     if (s->epp_free && (epp_low > s->epp_free || epp_late)) { printf("    FAIL EPP under 50 for %d s, %d s of it without a reason\n", epp_low, epp_late); ok = 0; }
