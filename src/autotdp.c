@@ -1491,9 +1491,9 @@ static int steer(uint64_t now, const ph_fps *f, float eff, float rate, float cs_
             squeeze = PH_CLAMP(squeeze, 0.90f, 1.07f);
             cf = IMAX(cf, cms * cr / (T * squeeze));
             gf = IMAX(gf, gms * gr / (T * squeeze));
-            /* the TDP slows both, and a higher limit for the CPU would do nothing against that */
-            if (tdp > 0 || (tdp && cf > 1.0f)) gf = IMAX(gf, cf);
-            if (tdp > 0) cf = IMIN(cf, 1.0f);
+            /* The TDP slows both, so a CPU that needs more may need more of that too, beside a higher limit. One that has
+               what it needs is no reason to keep it: a GPU draws whatever is left, also for frames that then wait. */
+            if (tdp && cf > 1.0f) gf = IMAX(gf, cf);
             /* Late for longer than after one frame that missed its refresh, though each has time to spare: the game
                waits for one before it starts the other, so that it takes both times together. Or it limits itself:
                then neither fills its time. */
@@ -1549,7 +1549,8 @@ static int steer(uint64_t now, const ph_fps *f, float eff, float rate, float cs_
             /* out of reach, the part that is the limit gives all it has: more frames, and the first to tell when it eases */
             if (cap_target > 0.0f && cap_by == (i ? BY_GPU : BY_CPU)) continue;
             /* below its floor only as the one that makes too many frames, with the other one at its own */
-            move(x, need(x, 1.0f - (1.0f - fac) * g), 0.02f, over && (i ? gs >= cs_ && (!dc.d || dc.cur <= dc.base) : !gpu && (!dg.d || (cs_ > gs && (dg.mw || dg.cur <= dg.base)))));
+            /* the TDP in smaller steps, since it takes from both what only one can spare */
+            move(x, need(x, 1.0f - (1.0f - fac) * (x->mw && !over ? g * 0.6f : g)), 0.02f, over && (i ? gs >= cs_ && (!dc.d || dc.cur <= dc.base) : !gpu && (!dg.d || (cs_ > gs && (dg.mw || dg.cur <= dg.base)))));
         } else move(x, need(x, 1.0f + (fac - 1.0f) * (0.4f + 0.1f * (float)g_auto.raise_aggr)), 0.02f, 0);
     }
     return 1;

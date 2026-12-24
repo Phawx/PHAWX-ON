@@ -1080,6 +1080,10 @@ static const scen scens[] = {
       .from = 30, .to = 300, .sht = 0.04f, .epp_free = 700, .epp_back = 420 },
     /* the two parts work at the same time and each has time to spare: a late frame is no reason to raise both */
     { "V-Sync at 40 Hz, both parts busy", 0, 24, 40, 22, 5, 40, 40, 2000, 1, 1, 0, 1, 0, 700, 1, .vsync = 1, .miss = 15, .from = 240, .over = 0.07f },
+    /* a GPU that has time to spare draws all of the TDP that is left: a CPU that has just what it needs does not keep it there, nor below that */
+    { "V-Sync, the TDP, both parts busy", 0, 20, 30, 18, 5, 60, 60, 2000, 1, 1, 0, 1, 0, 700, 1, TDPCLK, .tdp = 25, .vsync = 1, .miss = 20, .from = 240, .over = 0.22f },
+    { "V-Sync, a TDP of 15 W that is all needed at times", 0, 28, 40, 18, 5, 60, 60, 2000, 1, 1, 0, 1, 0, 700, 1, TDPCLK, .tdp = 15, .vsync = 1, .miss = 22,
+      .from = 240, .over = 0.30f },
     { "max clocks of Windows and of the GPU page are ceilings", 0, 9, 16, 24, 4, 0, 60, 2000, 1, 1, 0, 1, 0, 300, 0, .winc = 3000, .drvg = 900, .from = 60 },
     { "Windows keeps one P-core awake, hybrid", 1, 6, 12, 18, 4, 60, 60, 2000, 1, 1, 0, 1, 0, 400, 1, .keep_p = 1, .from = 200, .over = 0.12f },
 };
