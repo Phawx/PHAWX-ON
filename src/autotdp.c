@@ -1350,13 +1350,13 @@ static void kn_back1(int i, uint64_t now)
    the EPP, which lets the CPU take its time between two bursts of work whatever its limit is. Proven by
    more frames at 0 and fewer back at home, with no limit moved meanwhile: a scene would not do both.
    0 costs power, so it is left again after a while, for good if the frames hold. */
-static void epp_brake(uint64_t now, float fps, int short_, int due)
+static void epp_brake(uint64_t now, float fps, int due)
 {
     static float was[2];
-    static int fails, holds;
+    static int fails, holds, at;
     static uint64_t top_t;
     knob *e = &kn[KN_EPP];
-    int zero = e->cur < e->home && !brake;
+    int zero = e->cur < e->home && !brake, top = due;
     /* so for two seconds, also where the frames are only just short */
     if (!due) top_t = now;
     due = now - top_t >= 2000;
@@ -1377,16 +1377,19 @@ static void epp_brake(uint64_t now, float fps, int short_, int due)
         if (yes) {
             cap_target = 0.0f;
             holds = 0;
+            at = dc.ceil;
             ph_log("autotdp: EPP %d held the CPU back, 0 for now", e->home);
         }
-    } else if (zero && now - brake_t > (uint64_t)60000 << holds && dc.cur < dc.ceil) {
+    } else if (zero && dc.cur < dc.ceil && now - brake_t > (dc.cur < at * 3 / 4 ? 10000 : (uint64_t)60000 << holds)) {
+        /* soon where the CPU has a good deal less to do than at the last try: a higher limit does it as well then */
+        at = dc.cur;
         e->cur = e->home;
         brake = 3;
         brake_t = now;
-    } else if (brake == 3 && (short_ || now - brake_t > 10000)) {
+    } else if (brake == 3 && (top || now - brake_t > 10000)) {
         brake = 0;
         brake_t = now;
-        if (short_) { e->cur = 0; holds = IMIN(holds + 1, 4); }
+        if (top) { e->cur = 0; holds = IMIN(holds + 1, 4); }
     } else if (due && !brake && !zero && e->on && now >= brake_next && !tr.kind) {
         was[0] = fps;
         brake_t = now;
@@ -1962,7 +1965,7 @@ static DWORD WINAPI worker(LPVOID p)
             if (below_n >= 2 && (!stuck || idle_game)) idle_game = !steer(now, &f, eff, low, cs_, gs, 1 + sudden);
         } else if (now - game_t >= 1200 && now - load_end >= LOOK_MS) steer(now, &f, eff, f.fps, cs_, gs, 0);
 
-        epp_brake(now, f.fps, below && bn != 2 && now - below_t >= 300, bn != 2 && dc.d && dc.cur >= dc.ceil && at_tdp() <= 0 && f.fps < eff * 0.99f);
+        epp_brake(now, f.fps, bn != 2 && dc.d && dc.cur >= dc.ceil && at_tdp() <= 0 && f.fps < eff * 0.99f);
         int quiet = !brake && now - IMAX(stable_since, roam_t) >= 4000;
         /* near the target, or at the lowest there is */
         if (quiet && cap_target <= 0.0f && tr.kind == TK_NONE && now - game_t > 60000 && now - memo_t > 60000 && avg < eff * 1.06f) {
