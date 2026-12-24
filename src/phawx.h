@@ -125,7 +125,6 @@ typedef struct ph_clk {
     uint16_t vendor;                              /* a GPU's PCI vendor, 0 = not known: whose adapter Test clocks loads */
     uint8_t igpu;                                 /* it is the integrated one */
     uint8_t rated;                                /* the TDP in force cannot be read: max_mhz is what this device is known to have */
-    uint8_t costly;                               /* each change is a new activation of the power plan: not for a little */
     void (*refused)(struct ph_clk *d);            /* optional: the hardware takes the value but does not follow it */
     const unsigned int *list;                     /* optional: the only clocks it takes, the highest first */
     int  nlist;

@@ -1373,7 +1373,7 @@ static void epp_brake(uint64_t now, float fps, int due)
         brake = 0;
         e->cur = yes ? 0 : e->home;
         fails = yes ? 0 : IMIN(fails + 1, 4);
-        brake_next = now + (30000 << fails);
+        brake_next = now + (1250 << 2 * fails);     /* 5 s, 20, 80, 320: the first may have met another scene */
         if (yes) {
             cap_target = 0.0f;
             holds = 0;
@@ -1528,7 +1528,7 @@ static int steer(uint64_t now, const ph_fps *f, float eff, float rate, float cs_
         float fac = i ? gf : cf;
         if (!x->d) continue;
         /* the frames answer late, and what follows each of their ups and downs costs more than it saves */
-        if (!i && now - x->moved < (x->d->costly ? 3000 : 1500)) continue;
+        if (!i && now - x->moved < 1500) continue;
         if (!i && gpu && x->cur < x->base) { move(x, x->base, 0.0f, 0); continue; }
         if (x->mw && cs_ > gs && tdp <= 0 && gs < 0.8f) {
             /* a lid a little above what it draws: the GPU slows by itself while it waits */
@@ -1965,7 +1965,7 @@ static DWORD WINAPI worker(LPVOID p)
             if (below_n >= 2 && (!stuck || idle_game)) idle_game = !steer(now, &f, eff, low, cs_, gs, 1 + sudden);
         } else if (now - game_t >= 1200 && now - load_end >= LOOK_MS) steer(now, &f, eff, f.fps, cs_, gs, 0);
 
-        epp_brake(now, f.fps, bn != 2 && dc.d && dc.cur >= dc.ceil && at_tdp() <= 0 && f.fps < eff * 0.99f);
+        epp_brake(now, f.fps, bn != 2 && dc.d && dc.cur >= dc.ceil && at_tdp() <= 0 && f.fps < (float)target * 0.99f);
         int quiet = !brake && now - IMAX(stable_since, roam_t) >= 4000;
         /* near the target, or at the lowest there is */
         if (quiet && cap_target <= 0.0f && tr.kind == TK_NONE && now - game_t > 60000 && now - memo_t > 60000 && avg < eff * 1.06f) {

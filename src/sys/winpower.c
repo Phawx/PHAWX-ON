@@ -1199,7 +1199,7 @@ static ph_clk winclk = {
     .set_max = clk_set_max,
     .reset = clk_reset,
     .util = clk_util,
-    .prio = 10, .costly = 1,
+    .prio = 10,
 };
 
 /* ---------- backend ---------- */
