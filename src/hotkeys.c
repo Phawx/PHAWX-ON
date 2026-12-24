@@ -210,7 +210,8 @@ static int do_target(void)
     ph_ctl *t = ph_ctl_find("auto.target"), *f = ph_ctl_find("auto.fps");
     wchar_t m[64];
     if (!t || !f) return -1;
-    int i = 0, now = target_of(t, val_of(t));
+    /* from the lowest where nobody picked one yet */
+    int i = 0, now = t->active || t->dc ? target_of(t, val_of(t)) : 0;
     if (now < 0) now = val_of(f);
     if (now) {
         while (i < PH_ARRAY(fps) && fps[i] <= now) i++;
