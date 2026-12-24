@@ -18,3 +18,7 @@ ini "[global]" "app.migrated=1" "[sleep]" 'dev.0=0|PCI\VEN_10EC|Realtek 2.5GbE' 
 kill_app; start; quit; is "as it was" "$(w 0) $(w 1) $(w 3)" "1 1 0"; is "journal keys left" "$(journal)" 0
 echo "a new driver gave it another name"
 ini "[global]" "app.migrated=1" "[sleep]" 'dev.0=0|PCI\VEN_10EC|Realtek Gaming 2.5GbE'; start; ctl devices; sleep 3.5; is "network card" "$(w 1)" 0; is "written down" "$(cfg sleep dev.0)" '0|PCI\VEN_10EC|Realtek 2.5GbE'; quit; is "as it was" "$(w 1)" 1
+echo "the keyboard woke it, then it is blocked: only a sleep after that says that blocking was not enough"
+ini "[global]" "app.migrated=1"; nap 1 60 45000 44900 false 31 95 true; start; page; press "No device may wake the PC"; sleep 2; to_row "HID Keyboard Device"
+said() { ctl menu | grep -c "one like it woke"; }; is "blocked" "$(w 0)" 0; is "not blamed" "$(said)" 0; ctl toggle; sleep 6
+rm "$HW/events.xml"; nap 0 1 45000 44900 false 31 95 true; sed -i "s/'DurationInUs'>60000000/'DurationInUs'>3000000/" "$HW/events.xml"; page; to_row "HID Keyboard Device"; is "blamed" "$(said)" 1; quit

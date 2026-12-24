@@ -360,7 +360,7 @@ static void hiber(int on)
     int r = rq_run(on ? L"/hibernate on" : was == 2 ? L"/hibernate /type reduced" : L"/hibernate off", NULL, 0, 30000);
     caps = ph_sleep_caps();
     if (on && caps > 0 && caps & PC_REDUCED) { r = rq_run(L"/hibernate /type full", NULL, 0, 30000); caps = ph_sleep_caps(); }
-    if (!on || !(caps & PC_HIBER)) jr_put(JR_ANY, JHIBER, NULL, 0);
+    if (!(caps & PC_HIBER)) jr_put(JR_ANY, JHIBER, NULL, 0);        /* Windows can refuse the way back as well */
     if (on) ui_toast(caps & PC_HIBER ? L"Hibernation is on" : L"Windows did not turn hibernation on");
     ph_log("sleep: hibernation %s: %d", on ? "on" : "off", r);
 }
@@ -389,6 +389,7 @@ static void clean(int back)
     if (k) toast_n(L"%d entries taken out. Restart Windows once", k);
     else if (task) ui_toast(L"The script's task is off");
 }
+static int hibered(void) { BYTE b; return jr_get(JR_ANY, JHIBER, &b, 1) == 1; }
 static int cleaned(void) { BYTE b; return rq_cleaned() > 0 || jr_get(JR_ANY, JTASK, &b, 1) > 0; }
 
 /* The screen came on and nothing told of waking up. Windows writes 506 and 507 also when only the screen was
@@ -519,11 +520,11 @@ static void f_worst(const ph_ctl *c, int32_t v, wchar_t *b, int n) { (void)c; (v
 
 static const wchar_t fix_ask[] =
     L"Asleep, the PC has no network, and after an hour on battery it hibernates: waking up then takes 10 to 15 seconds. Only the power "
-    L"button, the lid and the charger wake it. Woken on battery and left alone for 2 minutes, it hibernates too. What you have set "
+    L"button, the lid, the charger and a fingerprint reader wake it. Woken on battery and left alone for 2 minutes, it hibernates too. What you have set "
     L"yourself on this page stays. All of it goes back when you turn this off or close Phawx ON.";
 static const wchar_t fix_ask_nohiber[] =
-    L"Asleep, the PC has no network, and only the power button, the lid and the charger wake it. Hibernation is off in Windows, so a long sleep "
-    L"still drains the battery: turn it on in the row below. What you have set yourself on this page stays. All of it goes back when "
+    L"Asleep, the PC has no network, and only the power button, the lid, the charger and a fingerprint reader wake it. Hibernation is off in "
+    L"Windows, so a long sleep still drains the battery: turn it on in the row below. What you have set yourself on this page stays. All of it goes back when "
     L"you turn this off or close Phawx ON.";
 
 static int set_fix(ph_ctl *c, int32_t on)
@@ -609,9 +610,10 @@ static int set_dev(ph_ctl *c, int32_t v)
     return 0;
 }
 
-/* did a device of this kind end the last sleep, though it may not wake the PC? */
+/* did a device of this kind end the last sleep, though it might not wake the PC even then? */
 static int woke_anyway(const wk_dev *x)
 {
+    if (!x->off_at || clock_now() - u.f.last.end + u.f.last.secs >= (int64_t)((ph_ms() - x->off_at) / 1000)) return 0;
     int k = u.f.last.end && u.f.last.reason >= 0 ? sf_kind(u.f.last.reason) : SK_USER;
     return !x->armed && x->ours && ((x->cls == DC_POINTER && k == SK_POINTER) || (x->cls == DC_KEYS && k == SK_KEYS) || (x->cls == DC_PAD && k == SK_PAD));
 }
@@ -787,6 +789,7 @@ static void fill(void)
     show(&rows[R_WEEK], u.f.woke[0].times != 0);
     show(&rows[R_WORST], u.f.worst.end && u.f.worst.end != l->end);
     rows[R_FIX].desc = hib || caps < 0 ? fix_ask : fix_ask_nohiber;
+    if (u.read) rows[R_HIBER].active = hibered();
     show(&rows[R_HIBER], caps >= 0 && (!hib || rows[R_HIBER].active));
     /* without hibernation the rows that ask for it go; one whose setting this Windows does not have stays hidden */
     static const char *const need[] = { "power.hibernate", "power.resleep" };
@@ -914,7 +917,7 @@ void sleep_event(int why)
         char v[96];
         /* plugged in at one end only: what it lost says that it slept on battery */
         if (s > 60 && used >= 0) {
-            ph_snprintf(v, sizeof v, "%d|%d|%d|%d|%d", (int)(t / 86400), (int)(t % 86400), (int)(used * 1000ll / full), (int)(used * 3600ll / s), !used && (ac || nap.ac));
+            ph_snprintf(v, sizeof v, "%d|%d|%d|%d|%d", (int)(t / 86400), (int)(t % 86400), (int)(used * 1000ll / full), (int)(used * 3600ll / s), used <= full / 100 && (ac || nap.ac));
             cfg_set_str("sleep", "nap", v);
         }
     }
@@ -985,7 +988,6 @@ void sleep_init(void)
 {
     static wchar_t q[320];
     MEMORYSTATUSEX ms = { .dwLength = sizeof ms };
-    BYTE one;
     int32_t on;
     InitializeCriticalSection(&sl);
     wake_up = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -996,7 +998,7 @@ void sleep_init(void)
     ph_swprintf(q, PH_ARRAY(q), L"Windows then keeps a file of about %d GB on drive C for it. Only hibernation stops the drain in a bag for good. It stays on when "
                 L"Phawx ON is closed; holding this row turns it off again.", (int)((ms.ullTotalPhys * 2 / 5 + (1u << 29)) >> 30));
     rows[R_HIBER].desc = q;
-    rows[R_HIBER].active = jr_get(JR_ANY, JHIBER, &one, 1) == 1;
+    rows[R_HIBER].active = hibered();
     rows[R_JUNK].active = cleaned();
     if (!get_wifi(NULL, &on) && on) rows[R_WIFI].active = rows[R_WIFI].val = 1;
     if (caps >= 0 && !(caps & PC_MODERN)) show(&rows[R_REPORT], 0);

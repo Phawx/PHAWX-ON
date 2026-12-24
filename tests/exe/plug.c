@@ -4,6 +4,7 @@
  * early.dll the same on one of Windows' own threads, while init is still running
  * hang.dll  init never returns
  * clock.dll a CPU clock, plug_max in state.txt, that refuses every change while clk_fail is 1
+ * range.dll a slider whose range comes 2 seconds after init; what it is set to goes to the log
  * Under any other name it behaves. C:\hw\log.txt says when it is loaded and started. */
 #include "hw.h"
 #include "../../plugins/sdk/phawx_plugin.h"
@@ -29,6 +30,17 @@ static DWORD WINAPI th_lost(void *p)
 static DWORD WINAPI th_early(void *p)
 {
     lost();
+    return 0;
+}
+static const phx_host *host;
+static phx_plugin *me;
+static int PHX_CALL set_lvl(phx_control *c, int32_t v) { hlog("PLUGIN level %d", (int)v); return PHX_OK; }
+static phx_control lvl = {.size = sizeof(phx_control), .key = "lvl", .label = L"Level", .type = PHX_SLIDER, .page = PHX_PAGE_CPU, .step = 1, .set = set_lvl};
+static DWORD WINAPI th_range(void *p)
+{
+    Sleep(2000);
+    lvl.max = 100;
+    host->update(me, &lvl);
     return 0;
 }
 static int PHX_CALL set_max(phx_clock *c, int32_t mhz)
@@ -64,5 +76,11 @@ PHX_EXPORT int PHX_CALL phx_plugin_init(const phx_host *h, phx_plugin *self, con
     }
     if (strstr(f, "hang")) Sleep(INFINITE);
     if (strstr(f, "clock")) h->add_clock(self, &clk);
+    if (strstr(f, "range")) {
+        host = h;
+        me = self;
+        h->add_control(self, &lvl);
+        CreateThread(NULL, 0, th_range, NULL, 0, NULL);
+    }
     return PHX_OK;
 }

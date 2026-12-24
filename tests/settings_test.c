@@ -649,6 +649,9 @@ static void test_no_range(void)
     tdp->max = 0; cfg_load(); ph_ctl_reset(tdp); cfg_save_fresh();
     tdp->max = top; cfg_load();
     CHECK(!tdp->active);
+    /* what 1.8.0 made of it in such a run: 0 is no wish for the lowest */
+    ini_reset(); fresh(); ini_put(L"global", L"cpu.tdp", L"0"); ini_put(L"dc", L"cpu.tdp", L"9000"); cfg_load();
+    CHECK(tdp->min > 0 && !tdp->active && tdp->dc && tdp->dc_val == 9000);
 }
 
 int main(void)
