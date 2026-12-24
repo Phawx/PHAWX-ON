@@ -360,7 +360,7 @@ static void hiber(int on)
     int r = rq_run(on ? L"/hibernate on" : was == 2 ? L"/hibernate /type reduced" : L"/hibernate off", NULL, 0, 30000);
     caps = ph_sleep_caps();
     if (on && caps > 0 && caps & PC_REDUCED) { r = rq_run(L"/hibernate /type full", NULL, 0, 30000); caps = ph_sleep_caps(); }
-    if (!on || !(caps & PC_HIBER)) jr_put(JR_ANY, JHIBER, NULL, 0);
+    if (!(caps & PC_HIBER)) jr_put(JR_ANY, JHIBER, NULL, 0);        /* Windows can refuse the way back as well */
     if (on) ui_toast(caps & PC_HIBER ? L"Hibernation is on" : L"Windows did not turn hibernation on");
     ph_log("sleep: hibernation %s: %d", on ? "on" : "off", r);
 }
@@ -389,6 +389,7 @@ static void clean(int back)
     if (k) toast_n(L"%d entries taken out. Restart Windows once", k);
     else if (task) ui_toast(L"The script's task is off");
 }
+static int hibered(void) { BYTE b; return jr_get(JR_ANY, JHIBER, &b, 1) == 1; }
 static int cleaned(void) { BYTE b; return rq_cleaned() > 0 || jr_get(JR_ANY, JTASK, &b, 1) > 0; }
 
 /* The screen came on and nothing told of waking up. Windows writes 506 and 507 also when only the screen was
@@ -788,6 +789,7 @@ static void fill(void)
     show(&rows[R_WEEK], u.f.woke[0].times != 0);
     show(&rows[R_WORST], u.f.worst.end && u.f.worst.end != l->end);
     rows[R_FIX].desc = hib || caps < 0 ? fix_ask : fix_ask_nohiber;
+    if (u.read) rows[R_HIBER].active = hibered();
     show(&rows[R_HIBER], caps >= 0 && (!hib || rows[R_HIBER].active));
     /* without hibernation the rows that ask for it go; one whose setting this Windows does not have stays hidden */
     static const char *const need[] = { "power.hibernate", "power.resleep" };
@@ -986,7 +988,6 @@ void sleep_init(void)
 {
     static wchar_t q[320];
     MEMORYSTATUSEX ms = { .dwLength = sizeof ms };
-    BYTE one;
     int32_t on;
     InitializeCriticalSection(&sl);
     wake_up = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -997,7 +998,7 @@ void sleep_init(void)
     ph_swprintf(q, PH_ARRAY(q), L"Windows then keeps a file of about %d GB on drive C for it. Only hibernation stops the drain in a bag for good. It stays on when "
                 L"Phawx ON is closed; holding this row turns it off again.", (int)((ms.ullTotalPhys * 2 / 5 + (1u << 29)) >> 30));
     rows[R_HIBER].desc = q;
-    rows[R_HIBER].active = jr_get(JR_ANY, JHIBER, &one, 1) == 1;
+    rows[R_HIBER].active = hibered();
     rows[R_JUNK].active = cleaned();
     if (!get_wifi(NULL, &on) && on) rows[R_WIFI].active = rows[R_WIFI].val = 1;
     if (caps >= 0 && !(caps & PC_MODERN)) show(&rows[R_REPORT], 0);

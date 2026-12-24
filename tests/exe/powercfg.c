@@ -41,6 +41,7 @@ int main(int c, char **v)
         else RegDeleteValueA(h, v[3]);
         return 0;
     }
+    if (IS("/hibernate") && flag("hiberno")) return 1;        /* "hiberno 1": a policy forbids any change */
     if (IS("/hibernate") && c > 3 && !strcmp(v[2], "/type")) { st_set("reduced", !strcmp(v[3], "reduced")); return 0; }
     if (IS("/hibernate") && c > 2) { st_set("nohiber", !strcmp(v[2], "off")); return 0; }
     if (IS("/sleepstudy") && !flag("nostudy")) {

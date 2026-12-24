@@ -1,0 +1,4 @@
+# Windows refuses to turn hibernation on, or off again: the row says what is so, and the undo is not lost
+stay_up; page() { ctl toggle; sleep 1; for i in 1 2 3 4; do ctl nav 7; done; sleep 1.5; }
+set_hw nohiber 1; set_hw hiberno 1; ini "[global]" "app.migrated=1"; start; page; press "Turn on hibernation"; ctl nav 3; ctl nav 4; sleep 2; ctl menu >"$HW/m.txt"; ok "still off, it says" grep -q "Off in Windows: a bag" "$HW/m.txt"; is "nothing to undo" "$(journal)" 0
+set_hw hiberno 0; press "Turn on hibernation"; ctl nav 3; ctl nav 4; sleep 2; set_hw hiberno 1; ctl hold 700; sleep 2; ctl menu >"$HW/m.txt"; ok "not off again: the row stays" grep -q "Turned on here. Hold X" "$HW/m.txt"; set_hw hiberno 0; ctl hold 700; sleep 2; is "off" "$(get_hw nohiber)" 1; quit; is "journal keys left" "$(journal)" 0
