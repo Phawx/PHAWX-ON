@@ -10,7 +10,8 @@ factory() { rm -f "$HW/state.txt" "$HW/log.txt" "$INI"* "$APP/phawx.log"; }
 # ini "[global]" "cpu.tdp=9000" ...
 # The windows here are small ones, so a game's profile would be kept behind them: that has a case of its own (KEEP=1)
 ini() { printf '%s\r\n' "$@" | { [ -n "$KEEP" ] && cat || sed 's/^\[global\]\r$/&\napp.keepprof=0\r/'; } >"$INI"; }
-start() { (cd "$APP" && exec setsid wine PhawxON.exe ${1-/tray} >/dev/null 2>&1) & for i in $(seq 40); do [ -n "$(apppid)" ] && break; sleep 0.25; done; sleep 2.5; up; }
+launch() { (cd "$APP" && exec setsid wine PhawxON.exe ${1-/tray} >/dev/null 2>&1) & for i in $(seq 40); do [ -n "$(apppid)" ] && break; sleep 0.25; done; sleep 2.5; }      # and no more: where the start is meant to hang or to crash
+start() { launch "$@"; up; }
 # On a machine that has just been set up the first start can take much longer. One that does not come at all is a failure, with what it wrote
 up() {
     local i; for i in $(seq 30); do wine "$HW/ctl.exe" up >/dev/null 2>&1 && { [ $i = 1 ] || sleep 1; return 0; }; sleep 1; done

@@ -3,7 +3,7 @@
 intel || return 0
 plug() {
     factory; mkdir -p "$APP/plugins/$1"; cp "$WINEPREFIX/drive_c/fakes/plug.dll" "$APP/plugins/$1/$1.dll"
-    ini "[global]" "app.migrated=1" "cpu.tdp=21000" "[plugins]" "$1=1"; start
+    ini "[global]" "app.migrated=1" "cpu.tdp=21000" "[plugins]" "$1=1"; launch
 }
 off() { kill_app; start; is "$1 is off at the next start" "$(cfg plugins $1)" 0; quit; }
 echo "init fails with a thread still running"
