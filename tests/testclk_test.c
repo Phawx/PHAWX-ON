@@ -315,14 +315,14 @@ static int eager_n, eager[8];     /* what was set of the user's EPP and Calm CPU
 static int st_eager(ph_ctl *c, int32_t v) { if (eager_n < 8) eager[eager_n++] = (c->type == CT_TOGGLE ? 1000 : 0) + v; return 0; }
 enum { T_CC, T_CF, T_GC, T_GF, T_UC, T_UF, T_FIX, T_TDP, T_CM, T_TURBO, T_UNC, T_EPP, T_CALM, T_TCTL, T_GM, T_ON, T_N };
 static int applied;
-static int st_own(ph_ctl *c, int32_t v) { (void)c; (void)v; applied++; return 0; }
+static int st_own(ph_ctl *c, int32_t v) { (void)c; applied++; if (!testclk_running() && !auto_on) m.cap_cpu = v ? v : 5100; return 0; }
 static int st_on(ph_ctl *c, int32_t v) { (void)c; if (v) return autotdp_start(); autotdp_stop(); return 0; }
 #define SL(k, mx) { .key = k, .type = CT_SLIDER, .max = mx, .set = st_plain }
 static ph_ctl tab[T_N] = {
     SL("auto.cpuceil", 5100), SL("auto.cpufloor", 5100), SL("auto.gpuceil", 2800), SL("auto.gpufloor", 2800), SL("auto.uncceil", 4000),
     SL("auto.uncfloor", 4000), { .key = "gpu.igpufix", .type = CT_TOGGLE, .max = 1, .set = st_fix },
     { .key = "cpu.tdp", .min = 4000, .max = 60000, .ask = 40000, .set = st_tdp, .get = gt_tdp, .def = 30000 },
-    { .key = "auto.cpumax", .type = CT_SLIDER, .max = 5100, .set = st_own },
+    { .key = "auto.cpumax", .type = CT_SLIDER, .flags = CF_AUTOTDP, .max = 5100, .set = st_own },
     { .key = "cpu.turbo_p", .type = CT_SLIDER, .max = 5100, .set = st_turbo }, { .key = "cpu.uncmax", .type = CT_SLIDER, .max = 4000, .set = st_unc },
     { .key = "power.epp", .type = CT_SLIDER, .max = 100, .set = st_eager }, { .key = "power.calm", .type = CT_TOGGLE, .max = 1, .set = st_eager },
     { .key = "cpu.tctl", .type = CT_SLIDER, .min = 45, .max = 100, .set = st_plain },
@@ -951,6 +951,13 @@ static void cycles(void)
         if (k == 3) CHECK(wcsstr(toast, L"Battery low"));
         battery = -1; auto_on = 0;
     }
+    /* the user's own max clock holds again after it */
+    uv_chip(); ph_ctl_apply(&k_uv.row, -40); ph_ctl_apply(&tab[T_CM], 2400); CHECK(m.cap_cpu == 2400); tab[T_CM].dirty = 0;
+    CHECK(rows[R_CYCLE].set(&rows[R_CYCLE], 1) == 0);
+    m.stop_at = (int)T + 40000; todo(NULL);
+    { MSG x; while (PeekMessageW(&x, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&x); }
+    CHECK(!testclk_running() && m.cap_cpu == 2400 && !tab[T_CM].dirty);
+    ph_ctl_reset(&tab[T_CM]); m.cap_cpu = 5100;
     /* a game with a profile of its own comes meanwhile: whether AutoTDP goes on is what that says */
     for (int on = 0; on < 2; on++) {
         uv_chip(); ph_ctl_apply(&k_uv.row, -40); auto_on = !on; auto_starts = 0;

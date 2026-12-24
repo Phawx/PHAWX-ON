@@ -239,6 +239,7 @@ static ph_clk *gpu_side(void)
 static float cap_target;            /* what is held while the target is out of reach, 0 = the target */
 static int turbo_top;                /* the user's own turbo limit in MHz, 0 = none */
 
+static int kept(int i);
 static int row_on(const ph_ctl *c) { return c && c->active && !(c->flags & CF_HIDDEN); }
 
 /* The lowest of the user's own max clocks for a part, 0 = none: the one on the Quick page, and the one of
@@ -250,7 +251,7 @@ static int user_top(const dom *x, int *quick)
     };
     static struct { const ph_clk *d; const ph_ctl *c; } own[2];
     int g = x == &dg, a = ctls[g ? K_GPUMAX : K_CPUMAX].active ? V(g ? K_GPUMAX : K_CPUMAX) : 0;
-    if (g && testclk_sweet(a)) a = 0;   /* the sweet spot is for play without AutoTDP */
+    if (g && testclk_sweet(a) && !kept(1)) a = 0;   /* the sweet spot is for play without AutoTDP */
     if (own[g].d != x->d) {
         const char *key = g ? NULL : g_plat.hybrid ? "cpu.freqcap_p" : "cpu.freqcap";
         for (int i = 0; g && i < PH_ARRAY(gpu); i++) if (x->d->vendor == gpu[i].vendor && x->d->igpu == gpu[i].igpu) key = gpu[i].key;
@@ -342,8 +343,8 @@ static void tdp_hold(int game)
     static int held;
     static uint64_t fail_t;
     ph_clk *d = ph_tdp_clk();
-    if (!d || dg.mw || d->rated) { held = 0; return; }  /* the TDP is what AutoTDP moves, or nothing does; a guess is not written */
-    int want = game ? d->max_mhz : 0;
+    if (!d || dg.mw) { held = 0; return; }              /* the TDP is what AutoTDP moves, or nothing does */
+    int want = game && !d->rated ? d->max_mhz : 0;      /* a guess is not written, but what was held before it goes */
     if (want == held || ph_ms() - fail_t < RETRY_MS) return;
     if (want ? d->set_max(d, want) : d->reset ? d->reset(d) : 0) fail_t = ph_ms();
     else held = want;
@@ -368,10 +369,11 @@ static void follow_check(uint64_t now, int busy)
     deaf = d;
 }
 
-/* Outside a game: only a maximum the user set stays. */
+/* Outside a game: only a maximum the user set stays. A clock that is fixed and not capped goes back to the
+   one between games (cpu/amd.c): the ceiling that Test clocks found would be more than that, or the first one. */
 static void dom_idle(dom *x, int force)
 {
-    if (x->d && x->ceil < x->d->max_mhz) dom_apply(x, force);
+    if (x->d && x->ceil < x->d->max_mhz && (!x->d->fixed || x->by_top)) dom_apply(x, force);
     else dom_release(x);
 }
 
@@ -799,11 +801,12 @@ static void kn_sync(void)
 /* a new game or target: start again from all cores */
 static int brake;                   /* epp_brake: 1 = is EPP 0 faster, 2 = and home slower again, 3 = is 0 still needed */
 static uint64_t brake_t, brake_next;    /* since; not again before */
+static int fails, holds;            /* tries for nothing in a row, and times that 0 was needed after all: each makes the next wait longer */
 static int group;                   /* tried so far: 0 nothing, 1 all at once, 2 all but the P-cores */
 
 static void kn_reset(void)
 {
-    group = brake = 0;
+    group = brake = fails = holds = 0;
     for (int i = 0; i < KN_N; i++) {
         memset(&kn[i], 0, sizeof(pos));
         kn[i].cur = kn[i].home;
@@ -1354,7 +1357,7 @@ static void kn_back1(int i, uint64_t now)
 static void epp_brake(uint64_t now, float fps, int due)
 {
     static float was[2];
-    static int fails, holds, at;
+    static int at;
     static uint64_t top_t;
     knob *e = &kn[KN_EPP];
     int zero = e->cur < e->home && !brake, top = due;
@@ -2350,7 +2353,8 @@ static int set_keep(ph_ctl *c, int32_t v)
             else cfg_dc_clear(k, in && k->dc);
             cfg_dc_clear(w, in && w->dc);
         } else if (!off && at[i] > 0) {
-            cfg_dc_edit(k, in, less((at[i] + k->step - 1) / k->step * k->step, was));
+            /* a sweet spot of Test clocks is no limit for AutoTDP, so it is none for what AutoTDP found */
+            cfg_dc_edit(k, in, less((at[i] + k->step - 1) / k->step * k->step, i && testclk_sweet(was) ? 0 : was));
             cfg_dc_edit(w, in, k->val << 16 | was);
         }
     }

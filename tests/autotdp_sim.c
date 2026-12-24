@@ -1530,6 +1530,10 @@ static int targets(void)
     tdp_hold(1); ok &= cap_tdp == 1;
     tdp_clk.rated = 0;
     tdp_hold(1); ok &= cap_tdp == 15000;
+    /* the user's own TDP goes in the middle of a game: what was held for it goes too */
+    tdp_clk.max_mhz = 9000; tdp_hold(1); ok &= cap_tdp == 9000;
+    tdp_clk.max_mhz = 15000; tdp_clk.rated = 1; tdp_hold(1); ok &= cap_tdp == 15000;
+    tdp_clk.rated = 0;
     tdp_hold(0);
     /* the sweet spot of Test clocks is a limit for play without AutoTDP; the same clock set by hand is one for both */
     ctls[K_GPUMAX].active = 1; ctls[K_GPUMAX].val = sweet_mhz = 1500;
@@ -1538,7 +1542,26 @@ static int targets(void)
     sweet_mhz = 0;
     dom_limits(&dg, 0, 0);
     ok &= dg.ceil == 1500 && dg.by_top;
+    /* Keep these clocks counts for AutoTDP beside a sweet spot, above it as well as at just that clock, and gives it back */
+    for (int at = 1500; at <= 1650; at += 150) {
+        gm->active = 1; gm->val = sweet_mhz = 1500; st.gpu_mhz = at;
+        set_keep(&ctls[K_KEEP], 0);
+        dom_limits(&dg, 0, 0);
+        ok &= gm->val == at && dg.ceil == at && dg.by_top == 1;
+        set_keep(&ctls[K_KEEP], 0);
+        dom_limits(&dg, 0, 0);
+        ok &= gm->active && gm->val == 1500 && dg.ceil == gpu_clk.max_mhz;
+    }
+    cm->active = cm->val = sweet_mhz = 0;
     ctls[K_GPUMAX].active = 0; ctls[K_GPUMAX].val = 0;
+    /* without a game a fixed clock goes back to what the driver has for that time, whatever ceiling Test clocks found;
+       it is not fixed for that alone, and a maximum of the user's own stays */
+    gpu_clk.fixed = 1; dom_start(&dg, &gpu_clk); dom_limits(&dg, 0, 1500); cap_gpu = 777;
+    full_speed(); dom_idle(&dg, 1); ok &= cap_gpu == 777;
+    dg.cur = 600; dom_apply(&dg, 0); ok &= cap_gpu == 600;
+    full_speed(); dom_idle(&dg, 0); ok &= cap_gpu == gpu_clk.max_mhz;
+    gm->active = 1; gm->val = 1200; dom_limits(&dg, 0, 1500); full_speed(); dom_idle(&dg, 0); ok &= cap_gpu == 1200;
+    gm->active = gm->val = 0; dom_limits(&dg, 0, 0); dom_release(&dg); gpu_clk.fixed = 0;
     /* a TDP that goes up, as on the charger: the lever that was at the top goes with it, one below stays */
     has_tdp = 1;
     tdp_clk.max_mhz = 11000;
