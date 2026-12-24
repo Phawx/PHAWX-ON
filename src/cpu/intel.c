@@ -25,7 +25,7 @@ static struct { uint64_t orig, now, prev; } pl;    /* before the first write; ou
 static int wrote;
 #define KEEP_MS 60000                              /* the register set again that holds this long is settled */
 #define REST_MS 600000                             /* somebody insists on other values: this long before the next try */
-static int redo, told;                             /* times it was set again; the user knows */
+static int redo, told, higher;                     /* times it was set again; the user knows; what stood there was more than ours */
 static uint64_t redo_ms;
 static int32_t held_mw;                            /* AutoTDP holds both limits here, 0 = it does not */
 static int owed;                                   /* a write was refused: the register is not yet what is wanted */
@@ -248,7 +248,7 @@ static void look(void);
 #define TCC_SHIFT 24
 #define TCC_MASK  (0x3Full << TCC_SHIFT)
 #define TCC_LOCK  (1ull << 31)
-static struct { uint64_t orig, now; int wrote, redo; uint64_t ms; } tcc;       /* only the six bits */
+static struct { uint64_t orig, now; int wrote, redo, higher; uint64_t ms; } tcc;       /* only the six bits */
 
 static int tcc_put(int wrote_after, uint64_t bits)
 {
@@ -272,7 +272,7 @@ static int tcc_put(int wrote_after, uint64_t bits)
 }
 
 /* insisted on, and changed a moment ago: looked at every second */
-static int fighting(void) { return ((redo && ph_ms() - redo_ms < KEEP_MS) || (tcc.redo && ph_ms() - tcc.ms < KEEP_MS)) && ph_watch_insist(); }
+static int fighting(void) { return ((redo && higher && ph_ms() - redo_ms < KEEP_MS) || (tcc.redo && tcc.higher && ph_ms() - tcc.ms < KEEP_MS)) && ph_watch_insist(); }
 
 /* The TDP that AutoTDP may lower, and whether the registers have to be watched. Where the second
    limit is the lower one, more than that does nothing. */
@@ -375,16 +375,31 @@ static int sub_boost(const ph_ctl *c, wchar_t *b, int n)
     return TONE_DIM;
 }
 
+/* somebody's limits are above ours, and none is below: setting ours again raises nothing */
+static int above(uint64_t v)
+{
+    int up = 0;
+    for (int sh = 0; sh <= PL2_SHIFT; sh += PL2_SHIFT) {
+        int32_t a = v >> sh & PL_EN ? raw_to_mw(v >> sh) : INT32_MAX, b = pl.now >> sh & PL_EN ? raw_to_mw(pl.now >> sh) : INT32_MAX;
+        if (a < b) return 0;
+        up |= a > b;
+    }
+    return up;
+}
+
 /* Firmware and vendor tools write this register too, often a moment after plugging in, or
-   whenever they like. Set again three times, then it rests, so that there is no contest. */
+   whenever they like. Set again three times, then it rests, so that there is no contest, unless
+   the user wants one (ph_watch_insist) and ours is the lower value. */
 static void check_limit(void)
 {
     uint64_t v, t = ph_ms();
-    int keep = ph_watch_insist();
     if (owed) { put_limit(); return; }
-    if (!wrote || (redo >= 3 && !keep && t - redo_ms < REST_MS) || read_limit(&v)) return;
-    if (redo >= 3) redo = keep;
-    if (v == pl.now) { if (t - redo_ms >= KEEP_MS) redo = 0; return; }
+    if (!wrote || read_limit(&v)) return;
+    if (v == pl.now) { if (redo < 3 ? t - redo_ms >= KEEP_MS : t - redo_ms >= REST_MS) redo = 0; return; }
+    int keep = above(v) && ph_watch_insist();
+    if (redo >= 3 && !keep && t - redo_ms < REST_MS) return;
+    if (redo >= 3) redo = 0;
+    higher = keep;
     ph_log("intel: the power limit was changed to %08x%08x, setting it again", (unsigned)(v >> 32), (unsigned)v);
     put_limit();
     redo_ms = t;
@@ -392,20 +407,23 @@ static void check_limit(void)
         told = 1;
         ui_toast(L"TDP does not stay. See Keep my limits, CPU page");
     }
+    if (keep && redo > 2) redo = 2;
 }
 
 /* the same for the temperature limit, without a word: it changes nothing one would see */
 static void check_tcc(void)
 {
     uint64_t v, t = ph_ms(), now = tcc.now;
-    int keep = ph_watch_insist();
-    if (!tcc.wrote || (tcc.redo >= 3 && !keep && t - tcc.ms < REST_MS) || drv_rdmsr(MSR_TEMP_TARGET, &v)) return;
-    if (tcc.redo >= 3) tcc.redo = keep;
-    if ((v & TCC_MASK) == now) { if (t - tcc.ms >= KEEP_MS) tcc.redo = 0; return; }
+    if (!tcc.wrote || drv_rdmsr(MSR_TEMP_TARGET, &v)) return;
+    if ((v & TCC_MASK) == now) { if (tcc.redo < 3 ? t - tcc.ms >= KEEP_MS : t - tcc.ms >= REST_MS) tcc.redo = 0; return; }
+    int keep = (v & TCC_MASK) < now && ph_watch_insist();       /* so many degrees below its own end: less is hotter */
+    if (tcc.redo >= 3 && !keep && t - tcc.ms < REST_MS) return;
+    if (tcc.redo >= 3) tcc.redo = 0;
+    tcc.higher = keep;
     ph_log("intel: the temperature limit was changed, setting it again");
     tcc_put(1, now);
     tcc.ms = t;
-    tcc.redo++;
+    if (++tcc.redo > 2 && keep) tcc.redo = 2;
 }
 
 static void look(void)
@@ -609,7 +627,7 @@ static void tcc_init(void)
     if (old || !(v >> 16 & 0xFF) || (v & TCC_LOCK) || drv_rdmsr(MSR_PLATFORM_INFO, &p) || !(p >> 30 & 1) || drv_wrmsr(MSR_TEMP_TARGET, v)) return;
     ctls[C_TCC].max = tjmax;
     ctls[C_TCC].min = PH_CLAMP(tjmax - 0x3F, 45, tjmax);
-    ctls[C_TCC].def = PH_CLAMP(tjmax - (int)((v & TCC_MASK) >> TCC_SHIFT), ctls[C_TCC].min, tjmax);
+    ctls[C_TCC].ask = ctls[C_TCC].def = PH_CLAMP(tjmax - (int)((v & TCC_MASK) >> TCC_SHIFT), ctls[C_TCC].min, tjmax);
     ctls[C_TCC].flags &= (uint16_t)~CF_HIDDEN;
 }
 

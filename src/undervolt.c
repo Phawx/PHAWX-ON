@@ -127,6 +127,7 @@ int uv_put(ph_uv *u, int v)
 
 static ph_ctl wait_row;
 static void offer_show(void);
+static void offer_check(const ph_uv *u, int v);
 
 static void wait_show(void)
 {
@@ -157,6 +158,7 @@ static void wait_show(void)
 
 static void bad_set(ph_uv *u, int why, int v)
 {
+    if (v && why != UB_OTHER) offer_check(u, v);
     u->why = why;
     u->bad = v;
     set("uv.bad.", u->key, v);
@@ -214,8 +216,9 @@ void uv_logged(int bits)
             if (u->now != u->orig && (cpu ? u->load != UL_GPU : u->igpu)) { uv_fail(u, UB_ERRORS); n++; }
         }
     if (n) after_fail(L"Windows logged hardware errors. Undervolt off");
-    for (int i = 0; i < n_uv && (bits & UL_RESET); i++) {
+    for (int i = 0; i < n_uv; i++) {
         ph_uv *u = list[i];
+        if (!(bits & (UL_RESET | (u->vendor == 0x1002 ? UL_AMD : UL_INTEL)))) continue;
         if (u->load != UL_GPU || !u->igpu || u->gone || u->now == u->orig) continue;
         uv_fail(u, UB_DRIVER);
         after_fail(L"Graphics driver reset. The GPU undervolt is off");
@@ -367,6 +370,7 @@ void uv_ask_yes(const ph_ctl *c) { if (uv_is(c)) set("ask.", c->key, 1); }
 void uv_forget(void)
 {
     for (int i = 0; i < n_uv; i++) { set("ask.", list[i]->key, 0); uv_no_effect(list[i], 0); }
+    cfg_del_like("global", "uv.fail.");
     uv_offer(NULL, 0, 0, 0, 0, 0, 0, 0);
     uv_allow();
 }
@@ -460,28 +464,69 @@ static ph_ctl offer_row = {
    all: 0 only the short test was done, 1 the whole, 2 the whole was begun and took the PC or the program down */
 enum { F_V, F_GOOD, F_BAD, F_MHZ, F_HOW, F_MW, F_ALL, F_N };
 
-static ph_uv *found_read(int x[F_N])
+static void numbers(const char *p, int *x, int n)
 {
-    char t[96], k[24] = "", *p = t;
-    if (!cfg_get_str("global", "uv.found", t, sizeof t)) return NULL;
-    for (int i = 0; *p && *p != ' ' && i < (int)sizeof k - 1; i++) k[i] = *p++;
-    for (int i = 0; i < F_N; i++) {
+    for (int i = 0; i < n; i++) {
         while (*p == ' ') p++;
         int neg = *p == '-';
         for (x[i] = 0, p += neg; *p >= '0' && *p <= '9'; p++) x[i] = x[i] * 10 + *p - '0';
         if (neg) x[i] = -x[i];
     }
+}
+
+static ph_uv *found_read(int x[F_N])
+{
+    char t[96], k[24] = "", *p = t;
+    if (!cfg_get_str("global", "uv.found", t, sizeof t)) return NULL;
+    for (int i = 0; *p && *p != ' ' && i < (int)sizeof k - 1; i++) k[i] = *p++;
+    numbers(p, x, F_N);
     for (int i = 0; i < n_uv; i++) if (!strcmp(list[i]->key, k)) return list[i];
     return NULL;
 }
 
+/* The least deep value of a row that has gone wrong in a test, as "value MHz how all". It stays when an offer is
+   taken, replaced or dropped: what froze the PC once is not tried again. */
+enum { L_V, L_MHZ, L_HOW, L_ALL, L_N };
+
+static void fail_read(const char *key, int x[L_N])
+{
+    char k[48], t[48];
+    memset(x, 0, L_N * sizeof *x);
+    ph_snprintf(k, sizeof k, "uv.fail.%s", key);
+    if (cfg_get_str("global", k, t, sizeof t)) numbers(t, x, L_N);
+}
+
+static void fail_note(const char *key, int v, int mhz, int how, int all)
+{
+    int x[L_N];
+    char k[48], t[48];
+    fail_read(key, x);
+    if (!v || (x[L_V] && (v < 0 ? v <= x[L_V] : v >= x[L_V]))) return;
+    ph_snprintf(k, sizeof k, "uv.fail.%s", key);
+    ph_snprintf(t, sizeof t, "%d %d %d %d", v, mhz, how, all);
+    cfg_set_str("global", k, t);
+}
+
+/* v has gone wrong: an offer from before that does not keep its distance from v any more is none */
+static void offer_check(const ph_uv *u, int v)
+{
+    int x[F_N];
+    if (found_read(x) == u && x[F_V] && (x[F_V] - uv_pick(u, v - side(u) * u->step)) * side(u) > 0) uv_offer(u, u->orig, 0, 0, 0, 0, 0, 0);
+}
+
+void uv_failed(const ph_uv *u, int v, int mhz, int how)
+{
+    fail_note(u->key, v, mhz, how, 0);
+    offer_check(u, v);
+}
+
 int uv_failed_at(const ph_uv *u, int *mhz, int *how, int *all)
 {
-    int x[F_N], v = 0, own = u->why == UB_OTHER ? 0 : u->bad;
-    *mhz = *how = *all = 0;
-    if (found_read(x) == u && x[F_BAD]) { v = x[F_BAD]; *mhz = x[F_MHZ]; *how = x[F_HOW]; *all = x[F_ALL] == 2; }
-    if (own && (!v || (v - own) * side(u) > 0)) { v = own; *mhz = *all = 0; *how = UH_CUT; }
-    return v;
+    int x[L_N], own = u->why == UB_OTHER ? 0 : u->bad;
+    fail_read(u->key, x);
+    if (own && (!x[L_V] || (x[L_V] - own) * side(u) > 0)) { x[L_V] = own; x[L_MHZ] = x[L_ALL] = 0; x[L_HOW] = UH_CUT; }
+    *mhz = x[L_MHZ]; *how = x[L_HOW]; *all = x[L_ALL] == 2;
+    return x[L_V];
 }
 
 void uv_where(int how, int mhz, wchar_t *b, int n)
@@ -499,8 +544,8 @@ static void offer_show(void)
     wchar_t a[24], b[24], w[40];
     offer_row.flags |= CF_HIDDEN;
     if (!(offered = found_read(x))) return;
-    int v = x[F_V], blame = blamed(offered);        /* it has gone wrong at less since */
-    if (!v || v < offered->row.min || v > offered->row.max || (blame && (v - blame) * side(offered) >= 0)) { offered = NULL; return; }
+    int v = x[F_V];
+    if (!v || v < offered->row.min || v > offered->row.max) { offered = NULL; return; }
     offer_v = v;
     uv_text(offered, v, a, PH_ARRAY(a));
     ph_swprintf(offer_name, PH_ARRAY(offer_name), L"Use %s for the %s", a, offered->load == UL_GPU ? L"GPU" : offered->load == UL_MEM ? L"system agent" : L"CPU");
@@ -518,6 +563,8 @@ static void offer_show(void)
 void uv_offer(const ph_uv *u, int v, int good, int bad, int mhz, int how, int mw, int all)
 {
     char t[96];
+    int x[F_N];
+    if (u && v == u->orig && found_read(x) != u) return;            /* the one there is another row's */
     if (u && v != u->orig) ph_snprintf(t, sizeof t, "%s %d %d %d %d %d %d %d", u->key, v, good, bad, mhz, how, mw, all);
     cfg_set_str("global", "uv.found", u && v != u->orig ? t : NULL);
     offer_show();
@@ -568,6 +615,7 @@ void uv_start(void)
             ph_snprintf(s, sizeof s, "%s 0 %d %d %d %d 0 %d", t.key, (int)t.good, (int)t.v, (int)t.mhz, (int)t.how, t.all ? 2 : 0);
             cfg_set_str("global", "uv.found", s);
         }
+        if (t.find != UT_CYCLE) fail_note(t.key, t.v, t.mhz, t.how, t.all ? 2 : 0);
         uv_note_try(NULL);
     }
     if (trying && t.find == UT_CYCLE) {
@@ -679,6 +727,9 @@ void uv_register_ctls(void)
     /* a test that was cut short: only now is it known which row, and so the distance to keep */
     int x[F_N];
     ph_uv *u = found_read(x);
+    if (u) fail_note(u->key, x[F_BAD], x[F_MHZ], x[F_HOW], x[F_ALL]);      /* 1.8.0 kept it only there */
     if (u && !x[F_V] && uv_pick(u, x[F_GOOD]) != u->orig) uv_offer(u, uv_pick(u, x[F_GOOD]), x[F_GOOD], x[F_BAD], x[F_MHZ], x[F_HOW], 0, x[F_ALL]);
+    /* what has gone wrong since, or before this version looked at it */
+    for (int i = 0; i < n_uv; i++) if (blamed(list[i])) offer_check(list[i], blamed(list[i]));
     offer_show();
 }

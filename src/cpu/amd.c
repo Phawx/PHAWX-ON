@@ -26,8 +26,10 @@ static uint64_t sent_ms;
 #define KEEP_MS 60000                          /* a limit set again that holds this long is settled */
 #define REST_MS 600000                         /* somebody insists on another one: this long before the next try */
 #define BLIND_MS 30000                         /* no table to read (Van Gogh): sent again this often */
-/* the power limits [0] and the temperature limit [1]: times a changed one was set again; the user knows; when */
-static struct { int redo, told; uint64_t ms; } fight[2];
+/* the power limits [0] and the temperature limit [1]: times a changed one was set again; the user knows; ours was seen to
+   hold for a moment, so that it is somebody who changes it and not the chip that does not take it; when */
+static struct { int redo, told, seen; uint64_t ms; } fight[2];
+static uint32_t left, chips;                   /* limits given up for now, since another value stays there; of these: it is the chip's own end */
 static int32_t held_mw;                        /* AutoTDP holds all limits here, 0 = it does not */
 static int owed;                               /* it let go, but the chip refused: some are still where it held them */
 static int miss;                               /* refused in a row, and when to try the next time */
@@ -265,7 +267,7 @@ static int asked(int s)
 static int behind(int s)
 {
     int32_t v = want(s);
-    return smu_has(s) && v > 0 && (asked(s) || (wrote >> s & 1)) && (now[s] != v || was[s]) && fight[!is_tdp(s)].redo < 3;
+    return smu_has(s) && v > 0 && (asked(s) || (wrote >> s & 1)) && (now[s] != v || was[s]) && !(left >> s & 1);
 }
 
 static void look(void);
@@ -286,8 +288,20 @@ static void limits_changed(void)
     tdp_clk.max_mhz = PH_CLAMP(tdp_now(), 0, ctls[C_TDP].max);
     tdp_clk.rated = rated && !ctls[C_TDP].active;
     /* every second while somebody has to be kept off, or while the iGPU's clock is looked at */
-    int quick = free_ms || (ph_watch_insist() && ((fight[0].redo && ph_ms() - fight[0].ms < KEEP_MS) || (fight[1].redo && ph_ms() - fight[1].ms < KEEP_MS)));
+    int quick = 0;
+    for (int k = 0; k < 2; k++) quick |= fight[k].redo && fight[k].seen && ph_ms() - fight[k].ms < KEEP_MS;
+    quick = free_ms || (quick && ph_watch_insist());
     ph_watch(look, quick ? 2 : on);
+}
+
+/* whatever stood in the way before is tried again */
+static void again(int k)
+{
+    uint32_t mask = 1u << S_TCTL_TEMP;
+    fight[k].redo = fight[k].seen = 0;
+    if (!k) mask = ~mask;
+    left &= ~mask;
+    chips &= ~mask;
 }
 
 static int send(int s)
@@ -316,7 +330,8 @@ static int set_limit(ph_ctl *c, int32_t mw)
     int32_t ov = c->val;
     uint8_t oa = c->active;
     wlk();
-    fight[0].redo = fight[0].told = 0;
+    again(0);
+    fight[0].told = 0;
     learn();
     c->val = mw;
     c->active = 1;
@@ -346,7 +361,7 @@ static int set_smu(ph_ctl *c, int32_t v)
     int32_t ov = c->val;
     uint8_t oa = c->active;
     wlk();
-    if (c->arg == S_TCTL_TEMP) fight[1].redo = fight[1].told = 0;
+    if (c->arg == S_TCTL_TEMP) { again(1); fight[1].told = 0; }
     learn();
     c->val = v;
     c->active = 1;
@@ -441,17 +456,27 @@ static int catch_up(uint64_t t)
     return 1;
 }
 
+static void give_up(int s, int32_t v, int chip)
+{
+    now[s] = v;
+    other[s] = 0;
+    left |= 1u << s;
+    if (chip) chips |= 1u << s;
+    journal();
+}
+
 /* Firmware and vendor tools send limits too, often a moment after plugging in, or whenever
    they like. What is still there after two more tries counts as what the chip holds: it may
    just not take more, or somebody else insists. Then it rests, so that there is no contest,
-   and tries again later. */
+   and tries again later. Only where the user wants that contest (ph_watch_insist) and ours is
+   the lower value it goes on. */
 static void check_limits(void)
 {
     int32_t v;
     uint64_t t = ph_ms();
     if (t - sent_ms < LAG_MS) return;
     int keep = ph_watch_insist();
-    for (int k = 0; k < 2; k++) if (fight[k].redo >= 3 && (keep || t - fight[k].ms >= REST_MS)) fight[k].redo = keep;
+    for (int k = 0; k < 2; k++) if (left && t - fight[k].ms >= REST_MS) again(k);
     if (catch_up(t) || !wrote) return;
     if (!smu_pm_ok()) {
         if (t - sent_ms >= BLIND_MS)
@@ -460,29 +485,40 @@ static void check_limits(void)
     }
     /* the table is only as new as the last time it was asked for */
     if (smu_pm_refresh()) return;
+    /* given up before the game began, or on the charger: ours again where it is the lower one */
+    for (int i = 0; keep && i < PH_ARRAY(watched); i++) {
+        int s = watched[i];
+        if (!(left & ~chips & 1u << s) || want(s) <= 0 || pm_limit(s, &v) || same(s, v, want(s)) || v < want(s)) continue;
+        left &= ~(1u << s);
+        send(s);
+    }
     if (fight[0].redo || fight[1].redo) learn();
     for (int k = 0; k < 2; k++) {
-        int off = 0;
-        if (fight[k].redo >= 3) continue;
+        int off = 0, on = 0;
         for (int i = 0; i < PH_ARRAY(watched); i++) {
             int s = watched[i];
-            if (is_tdp(s) == k || !(wrote & (1u << s)) || orig[s] <= 0 || pm_limit(s, &v) || same(s, v, now[s])) continue;
+            if (is_tdp(s) == k || (left >> s & 1) || !(wrote & (1u << s)) || orig[s] <= 0 || pm_limit(s, &v) || same(s, v, now[s])) continue;
             off = 1;
-            if (fight[k].redo == 2 && !keep) {
-                now[s] = v;
-                other[s] = 0;
-                journal();
-                continue;
-            }
+            int more = keep && v > now[s];                  /* only a higher one is worth the contest */
+            if (fight[k].redo >= 2 && !more) { give_up(s, v, 0); continue; }
             ph_log("amd: limit %d was changed to %d, setting %d again", s, (int)v, (int)now[s]);
             other[s] = v;
             smu_apply(s, now[s]);
+            if (more && !fight[k].seen) {
+                /* The chip takes it at once. Where it is not there even now, that is how far down the chip goes */
+                Sleep(20);
+                if (!smu_pm_now() && !pm_limit(s, &v) && same(s, v, now[s])) fight[k].seen = 1;
+                else if (fight[k].redo >= 2) { give_up(s, v, 1); continue; }
+            }
+            on = 1;
         }
-        if (!off) { if (t - fight[k].ms >= KEEP_MS) fight[k].redo = 0; continue; }
+        if (!off) { if (t - fight[k].ms >= KEEP_MS) fight[k].redo = fight[k].seen = 0; continue; }
         fight[k].ms = t;
-        if (++fight[k].redo == 3 && !fight[k].told && !keep) {
+        if (on) { fight[k].redo += fight[k].redo < 2; continue; }
+        fight[k].redo = fight[k].seen = 0;
+        if (!fight[k].told) {
             fight[k].told = 1;
-            ui_toast(k ? L"The temperature limit does not stay at the set value" : L"TDP does not stay. See Keep my limits, CPU page");
+            ui_toast(k ? L"The temperature limit does not stay at the set value" : keep ? L"TDP does not stay at the set value" : L"TDP does not stay. See Keep my limits, CPU page");
         }
     }
 }
@@ -503,7 +539,7 @@ static int hold_all(int32_t mw)
         /* nothing to go back to where the limits cannot be read */
         if (((wrote & (1u << s)) || asked(s)) && want(s) > 0 && send(s) && (mw ? s == S_STAPM_LIMIT : wrote >> s & 1)) r = -1;
     }
-    if (r && !mw) fight[0].redo = 0;            /* then the watch goes on trying */
+    if (r && !mw) again(0);                     /* then the watch goes on trying */
     limits_changed();
     wulk();
     return r;
@@ -554,20 +590,45 @@ static void release_gfx(ph_ctl *c)
 /* ---------- the iGPU at one clock (Renoir and later) ----------
    These chips take no limit, only a clock that the iGPU then runs at whenever it works. No
    message is known that ends it: only sleep or a restart does. So it is off until the user, or
-   Test clocks after seeing that the chip follows, turns it on, and "off" afterwards means the
-   highest clock, where the chip's own power limit still slows it down. */
+   Test clocks after seeing that the chip follows, turns it on.
 
-static int gfix_top;
+   Then it needs a clock for the time between games too, for the desktop and for games without
+   AutoTDP. On the charger that is the highest one, where the chip's own power limit still slows it
+   down. On battery each frame that is drawn there would cost the highest voltage for nothing, so it
+   is 70 % of that: about what 25 W carry under full load (780M: 1900 MHz), so a game loses only what
+   it had above that, and a video or the desktop, which need a few percent of it, lose nothing. The
+   decoder and the screen have clocks of their own. */
 
-static int gfix_max(ph_clk *d, int mhz) { free_ms = 0; return smu_apply(S_GFX_CLK, PH_CLAMP(mhz, d->min_mhz, d->max_mhz)) ? -1 : 0; }
-
+static int gfix_top, gfix_at, gfix_rests;       /* the last one sent; it is the one between games */
 static ph_clk gfix_clk;
+
+static int gfix_rest(void) { return g_plat.on_ac ? gfix_top : gfix_top * 7 / 10 / 50 * 50; }
+
+static int gfix_send(int mhz, int rests)
+{
+    wlk();
+    free_ms = 0;
+    int r = smu_apply(S_GFX_CLK, PH_CLAMP(mhz, gfix_clk.min_mhz, gfix_clk.max_mhz));
+    if (!r) { gfix_at = mhz; gfix_rests = rests; }
+    wulk();
+    return r ? -1 : 0;
+}
+static int gfix_max(ph_clk *d, int mhz) { return gfix_send(mhz, 0); }
 
 static int gfix_reset(ph_clk *d)
 {
     ph_ctl *c = &ctls[C_GCLK];
+    int own = c->active && !d->off && !(c->flags & CF_HIDDEN);
     if (!(wrote & (1u << S_GFX_CLK))) return 0;
-    return gfix_max(d, c->active && !d->off && !(c->flags & CF_HIDDEN) ? c->val : gfix_top);
+    return gfix_send(own ? c->val : gfix_rest(), !own);
+}
+
+/* the charger came or went between games */
+static void check_rest(void)
+{
+    wlk();
+    if ((wrote >> S_GFX_CLK & 1) && gfix_rests && !free_ms && gfix_at != gfix_rest()) gfix_reset(&gfix_clk);
+    wulk();
 }
 
 static int gfix_cur(ph_clk *d, int *mhz)
@@ -585,7 +646,7 @@ static int gfix_util(ph_clk *d, int *pct)
 /* Restarting the graphics driver is said to end the fixed clock on some chips (Ryzen 6000), and
    nothing documents on which. So it is looked at: the iGPU is held low, and only if that is seen to
    count before the restart, and a load runs clearly faster after it, is it free. Else it goes back
-   to its highest clock, as without this. */
+   to where it was, as without this. */
 #define FREE_MHZ 800
 #define FREE_AT  5000                           /* the driver's library is open again by then */
 #define FREE_END 12000
@@ -624,8 +685,10 @@ static void check_free(void)
         smu_done(S_GFX_CLK);
         ui_toast(L"The iGPU sets its own clock again");
     } else {
+        wchar_t t[64];
         gfix_reset(&gfix_clk);
-        ui_toast(L"The iGPU stays at its top clock until sleep");
+        ph_swprintf(t, PH_ARRAY(t), L"The iGPU stays at %d MHz until sleep", gfix_at);
+        ui_toast(t);
     }
     ui_refresh();
 }
@@ -659,16 +722,38 @@ static int set_gfix(ph_ctl *c, int32_t on)
 
 static int sub_gfix(const ph_ctl *c, wchar_t *b, int n)
 {
-    lstrcpynW(b, wrote & (1u << S_GFX_CLK) ? autotdp_running() ? L"Stays at a fixed clock until sleep or a restart" :
-               L"At its top clock. Restart GPU driver may end it" : L"For AutoTDP. Test clocks can check it", n);
+    const ph_ctl *r = ph_ctl_find("radeon.restart");
+    if (!(wrote >> S_GFX_CLK & 1)) lstrcpynW(b, L"For AutoTDP. Test clocks can check it", n);
+    else if (!gfix_rests || !r || (r->flags & CF_HIDDEN)) lstrcpynW(b, L"At a fixed clock until sleep or a restart", n);
+    else ph_swprintf(b, n, L"At %d MHz. Restart GPU driver may end it", gfix_at);
     return TONE_DIM;
+}
+
+/* what the line above names has to be there to press */
+static void restart_row(void)
+{
+    static int ours;
+    int on = wrote >> S_GFX_CLK & 1;
+    if (on == ours) return;
+    ph_ctl *r = ph_ctl_find("radeon.restart");
+    if (!r) return;
+    if (on) r->flags &= (uint16_t)~CF_ADVANCED;
+    else r->flags |= CF_ADVANCED;
+    ours = on;
 }
 
 static int set_gclk(ph_ctl *c, int32_t v) { return gfix_max(&gfix_clk, v); }
 
 static void release_gclk(ph_ctl *c)
 {
-    if (wrote & (1u << S_GFX_CLK)) smu_apply(S_GFX_CLK, gfix_top);
+    if (wrote & (1u << S_GFX_CLK)) gfix_send(gfix_rest(), 1);
+}
+
+static int sub_gclk(const ph_ctl *c, wchar_t *b, int n)
+{
+    if (c->active) lstrcpynW(b, L"Without AutoTDP, until the PC sleeps", n);
+    else ph_swprintf(b, n, L"Default: %d MHz on battery, %d plugged in", gfix_top * 7 / 10 / 50 * 50, gfix_top);
+    return TONE_DIM;
 }
 
 /* ---------- less voltage: Curve Optimizer ----------
@@ -973,6 +1058,7 @@ static void look(void)
     check_cap();
     check_epp();
     check_free();
+    check_rest();
     wlk();
     check_limits();
     limits_changed();
@@ -1220,11 +1306,12 @@ static ph_ctl ctls[C_N] = {
     [C_GFIX] = { .key = "gpu.igpufix", .label = L"iGPU clock control", .type = CT_TOGGLE, .page = PG_GPU,
       .flags = CF_CONFIRM, .set = set_gfix, .sub = sub_gfix, .fmt = fmt_onoff, .order = 303,
       .desc = L"This chip has no GPU clock limit, only a fixed clock: once used, the iGPU runs at a fixed clock until the PC "
-              L"sleeps or restarts. On some chips a restart of the graphics driver (GPU page) ends it too. AMD does not document "
-              L"it. AutoTDP can then slow the iGPU too, which saves the most power in most games." },
+              L"sleeps or restarts. AutoTDP can then slow the iGPU in a game, which saves the most power in most games. Between "
+              L"games it stays at 70 % of its top clock on battery, plenty for video and the desktop, and at the top on the "
+              L"charger. On some chips a restart of the graphics driver (GPU page) ends it. AMD does not document it." },
     [C_GCLK] = { .key = "gpu.igpuclk", .label = L"GPU fixed clock", .type = CT_SLIDER, .page = PG_GPU,
       .flags = HWF | CF_PROFILE | CF_AUTOTDP | CF_HIDDEN, .min = 400, .step = 50, .unit = L"MHz",
-      .set = set_gclk, .release = release_gclk, .fmt = fmt_mhz, .order = 304 },
+      .set = set_gclk, .release = release_gclk, .sub = sub_gclk, .fmt = fmt_mhz, .order = 304 },
     [C_GCUR] = { .key = "gpu.igpucur", .label = L"iGPU current limit", .type = CT_SLIDER, .page = PG_GPU,
       .flags = HWF | CF_PROFILE | CF_ADVANCED, .min = 3000, .max = 40000, .step = 1000, .def = 40000, .unit = L"A",
       .set = set_smu, .release = release_smu, .sub = sub_kept, .fmt = fmt_a, .arg = S_VRMGFX_CUR, .order = 306 },
@@ -1337,15 +1424,17 @@ static void cc6_init(const saved *j)
     ctls[C_CC6].def = cc6_orig == CC6_BITS;
 }
 
-/* every SMU setting whose original is known; the others stay noted in the journal */
-static void put_back(void)
+/* Every SMU setting whose original is known; the others stay noted in the journal. A fixed iGPU clock has
+   none: a start goes on with it, and at the exit it is the highest, since nobody raises it on the charger then. */
+static void put_back(int start)
 {
     for (int s = 0; s < S_COUNT; s++) {
         int co = s == S_CO_ALL || s == S_CO_GFX;
-        int32_t v = s == S_MAX_GFXCLK ? gfx_hi : s == S_MIN_GFXCLK ? GFX_LO : s == S_GFX_CLK ? smu_gfx_top() :
+        int32_t v = s == S_MAX_GFXCLK ? gfx_hi : s == S_MIN_GFXCLK ? GFX_LO : s == S_GFX_CLK ? start ? gfix_rest() : smu_gfx_top() :
                     s == S_MAX_FCLK ? ctls[C_FCLK].max : co ? 0 : orig[s];
         if (!(wrote & (1u << s)) || (v <= 0 && !co) || smu_set(s, (uint32_t)v)) continue;
         if (now[s]) now[s] = v;
+        if (s == S_GFX_CLK && start) { gfix_at = v; gfix_rests = 1; continue; }
         smu_done(s);
     }
     smumode_restore();
@@ -1357,7 +1446,9 @@ static int amd_init(void)
 {
     if (!wcs_ready) { InitializeCriticalSection(&wcs); wcs_ready = 1; }
     for (int i = 0; i < S_COUNT; i++) { orig[i] = -1; now[i] = other[i] = was[i] = 0; }
-    memset(fight, 0, sizeof fight);
+    again(0);
+    again(1);
+    fight[0].told = fight[1].told = 0;
     held_mw = owed = miss = 0;
     saved j;
     if (!left_read(&j)) j = (saved){ .cc6 = ~0ull, .cpb = -1 };
@@ -1376,7 +1467,7 @@ static int amd_init(void)
     static const uint8_t blind[] = { S_STAPM_TIME, S_SLOW_TIME, S_MAX_GFXCLK, S_MIN_GFXCLK, S_POWER_SAVING, S_MAX_PERF,
                                      S_GFX_CLK, S_CO_ALL, S_CO_GFX, S_VRMGFX_CUR, S_MAX_FCLK };
     for (int i = 0; i < PH_ARRAY(blind); i++) wrote |= j.wrote & (1u << blind[i]);
-    put_back();
+    put_back(1);
     for (int i = 0; i < C_N; i++)
         if (ctls[i].release == release_smu && (wrote & (1u << ctls[i].arg))) ctls[i].flags |= CF_KEPT;
     journal();
@@ -1405,7 +1496,7 @@ static void amd_shutdown(void)
     learn();
     for (int i = 0; i < NCO; i++) if (co_core[i].now) uv_put(&co_core[i], 0);
     for (int i = 0; i < PH_ARRAY(uvs); i++) if (uvs[i].now) uv_put(&uvs[i], 0);
-    put_back();
+    put_back(0);
     if (cores) cppc_apply(-1);
     cpb_restore();
     cc6_restore();
@@ -1414,7 +1505,9 @@ static void amd_shutdown(void)
 static void amd_resume(void)
 {
     pwr_mw = temp_c = -1;
-    memset(fight, 0, sizeof fight);
+    again(0);
+    again(1);
+    fight[0].told = fight[1].told = 0;
     miss = 0;
     free_ms = 0;
     smu_done(S_GFX_CLK);        /* sleep has ended the fixed clock; what still asks for one sets it again */
@@ -1424,6 +1517,7 @@ static void amd_tick(void)
 {
     sample();
     look();
+    restart_row();
 }
 
 ph_backend bk_amd = {

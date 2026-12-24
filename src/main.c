@@ -284,7 +284,7 @@ static void profile_check(void)
     DWORD pid;
     int fg = ph_fg_app(&pid, p.exe, PH_ARRAY(p.exe));
     if (fg == FG_APP) { ph_proc_path(pid, p.path, PH_ARRAY(p.path)); recent_add(&p); }
-    if (fg == FG_NONE || testclk_running()) return;
+    if (fg == FG_NONE || (testclk_running() && !testclk_cycling())) return;
     /* the mode on trial belongs to the settings it was chosen in; the answer takes 15 s at most */
     if (ui_mode_trial()) { SetTimer(g_main, TM_PROFILE, 1500, NULL); return; }
     if (fg == FG_SHELL) {
@@ -965,7 +965,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_PH_DIRTY: SetTimer(h, TM_SAVE, 2000, NULL); return 0;
     case WM_TIMER:
         if (w == TM_SAVE) {
-            if (testclk_running()) return 0;    /* the TDP in force then is the test's */
+            if (testclk_running() && !testclk_cycling()) return 0;      /* the TDP in force then is the test's */
             if (ui_mode_trial()) return 0;      /* nothing is saved before "Keep this mode?" is answered */
             KillTimer(h, TM_SAVE);
             app_save();
@@ -1029,7 +1029,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         uv_check();                     /* a graphics driver that was reset sends this too */
         uv_log_soon();
         /* the limits in force are the test's: nothing is saved or put in force before it is over */
-        if (testclk_running()) { SetTimer(h, TM_DISPLAY, 2000, NULL); return 0; }
+        if (testclk_running() && !testclk_cycling()) { SetTimer(h, TM_DISPLAY, 2000, NULL); return 0; }
         if (display_changed()) {
             ui_mode_revert();
             app_save();                 /* the old monitor's choices, under its own keys */

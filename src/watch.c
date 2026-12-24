@@ -76,17 +76,20 @@ void ph_watch_tick(int why)
 
 /* ---------- insisting ----------
    After three tries a changed limit is left alone for ten minutes, so that two programs do not
-   fight all day. In a game the user may want the fight: the maker's higher TDP costs battery. */
+   fight all day. In a game on battery the fight is worth it where the other value is the higher
+   one: the maker's TDP costs watts there. A lower one that somebody sets is never raised by force. */
 
 static int set_keep(ph_ctl *c, int32_t v) { (void)c; (void)v; return 0; }
 static int sub_keep(const ph_ctl *c, wchar_t *b, int n)
 {
     (void)c;
-    lstrcpynW(b, L"Set again whenever other software changes them", n);
+    lstrcpynW(b, L"When other software sets more", n);
     return TONE_DIM;
 }
-static ph_ctl keep = { .key = "cpu.keep", .label = L"Keep my limits in games", .type = CT_TOGGLE, .page = PG_CPU, .order = 104, .fmt = fmt_onoff,
-                       .set = set_keep, .sub = sub_keep };
+static const wchar_t *const keep_ch[] = { L"Off", L"Always", L"On battery", NULL };     /* saved by place: 1 was "On" while this was a switch */
+static const uint8_t keep_order[] = { 0, 2, 1 };
+static ph_ctl keep = { .key = "cpu.keep", .label = L"Keep my limits in games", .type = CT_CHOICE, .page = PG_CPU, .order = 104, .choices = keep_ch,
+                       .shown = keep_order, .max = 2, .def = 2, .set = set_keep, .sub = sub_keep };
 
 void ph_watch_row(void) { ph_register_ctl(&keep); }
-int ph_watch_insist(void) { return keep.val && (autotdp_running() || covers_screen()); }
+int ph_watch_insist(void) { return (keep.val == 1 || (keep.val && !g_plat.on_ac)) && (autotdp_running() || covers_screen()); }

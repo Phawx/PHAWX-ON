@@ -250,6 +250,7 @@ static int user_top(const dom *x, int *quick)
     };
     static struct { const ph_clk *d; const ph_ctl *c; } own[2];
     int g = x == &dg, a = ctls[g ? K_GPUMAX : K_CPUMAX].active ? V(g ? K_GPUMAX : K_CPUMAX) : 0;
+    if (g && testclk_sweet(a)) a = 0;   /* the sweet spot is for play without AutoTDP */
     if (own[g].d != x->d) {
         const char *key = g ? NULL : g_plat.hybrid ? "cpu.freqcap_p" : "cpu.freqcap";
         for (int i = 0; g && i < PH_ARRAY(gpu); i++) if (x->d->vendor == gpu[i].vendor && x->d->igpu == gpu[i].igpu) key = gpu[i].key;
@@ -2153,15 +2154,15 @@ int autotdp_start(void)
     return r;
 }
 
-/* A fixed clock has no way back but sleep: it stays at the top, and a game with a frame limit
-   then takes more power than it did before AutoTDP. */
+/* A fixed clock has no way back but sleep: it stays high, on battery less so, and a game with a frame
+   limit then takes more power than it did before AutoTDP. */
 static void fixed_left(void)
 {
     static int said;
     if (!dg.d || !dg.d->fixed || !dg.d->reset || said || !g_main) return;
     said = 1;
-    ph_log("autotdp: the iGPU stays at its top clock until sleep or a restart");
-    ui_toast(L"iGPU at its top clock until sleep or restart");
+    ph_log("autotdp: the iGPU stays at a fixed clock until sleep or a restart");
+    ui_toast(L"iGPU at a fixed clock until sleep or restart");
 }
 
 void autotdp_stop(void)

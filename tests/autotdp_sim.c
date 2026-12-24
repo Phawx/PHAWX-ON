@@ -179,7 +179,9 @@ void cfg_clear(const char *s)
 }
 int cfg_drop_sets(const char *k) { (void)k; return 0; }
 static int stale_ceil;              /* the ceiling is from a test under another TDP */
+static int sweet_mhz;               /* the GPU max clock that Test clocks set for play without AutoTDP */
 int testclk_ceil_ok(int gpu, int mhz) { (void)gpu; (void)mhz; return !stale_ceil; }
+int testclk_sweet(int mhz) { return mhz == sweet_mhz; }
 static int followed = -1;
 void display_follow(int fps) { followed = fps; }
 int display_refresh(void) { return 60; }
@@ -1529,6 +1531,14 @@ static int targets(void)
     tdp_clk.rated = 0;
     tdp_hold(1); ok &= cap_tdp == 15000;
     tdp_hold(0);
+    /* the sweet spot of Test clocks is a limit for play without AutoTDP; the same clock set by hand is one for both */
+    ctls[K_GPUMAX].active = 1; ctls[K_GPUMAX].val = sweet_mhz = 1500;
+    dom_limits(&dg, 0, 0);
+    ok &= dg.ceil == gpu_clk.max_mhz && !dg.by_top;
+    sweet_mhz = 0;
+    dom_limits(&dg, 0, 0);
+    ok &= dg.ceil == 1500 && dg.by_top;
+    ctls[K_GPUMAX].active = 0; ctls[K_GPUMAX].val = 0;
     /* a TDP that goes up, as on the charger: the lever that was at the top goes with it, one below stays */
     has_tdp = 1;
     tdp_clk.max_mhz = 11000;
