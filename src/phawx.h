@@ -122,6 +122,7 @@ typedef struct ph_clk {
     int  plugin;                                  /* a plugin's: after a crash the plugin host resets it */
     volatile int off;                             /* there, but the user has not allowed it: nothing uses it */
     int  fixed;                                   /* set_max fixes the clock instead of capping it; `cur` then shows whether it follows */
+    int  (*rest)(struct ph_clk *d);               /* optional, for a fixed one: the clock between games, in MHz */
     uint16_t vendor;                              /* a GPU's PCI vendor, 0 = not known: whose adapter Test clocks loads */
     uint8_t igpu;                                 /* it is the integrated one */
     uint8_t rated;                                /* the TDP in force cannot be read: max_mhz is what this device is known to have */
@@ -160,6 +161,7 @@ void     ph_ctl_reset(ph_ctl *c);
 int32_t  ph_ctl_step(const ph_ctl *c, int32_t cur, int dir, int32_t lo, int32_t hi);  /* one step, on the grid */
 ph_ctl  *ph_tdp_ctl(void);           /* the sustained TDP: the built-in cpu.tdp, else the RyzenAdj plugin's */
 void     ph_apply_all(int reapply_only);
+void     ph_apply_row(ph_ctl *c);                 /* the same for one row */
 int      ph_ctl_acts(const ph_ctl *c);  /* a row with .acts that shows what holds now */
 /* the uncore, ring and memory controller: lowered like the cores and EPP, one trial at a time */
 void     ph_register_unc_clk(ph_clk *d);

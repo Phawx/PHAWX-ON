@@ -1459,14 +1459,14 @@ static void test_igpu_rest(void)
     /* the charger, and back; also while AutoTDP waits for the next game */
     for (int i = 0; i < 2; i++) {
         auto_on = i;
-        source(1); CHECK(smu_v[S_GFX_CLK] == 2800);
-        source(0); CHECK(smu_v[S_GFX_CLK] == 1950);
+        source(1); CHECK(smu_v[S_GFX_CLK] == 2800 && d->rest(d) == 2800);
+        source(0); CHECK(smu_v[S_GFX_CLK] == 1950 && d->rest(d) == 1950);
     }
     auto_on = 0;
     /* a clock of the user's own stays, on both; Default is the one between games again */
     set("gpu.igpuclk", 2500);
     source(1); CHECK(smu_v[S_GFX_CLK] == 2500);
-    source(0); CHECK(smu_v[S_GFX_CLK] == 2500);
+    source(0); CHECK(smu_v[S_GFX_CLK] == 2500 && d->rest(d) == 2500);
     d->set_max(d, 700); d->reset(d); CHECK(smu_v[S_GFX_CLK] == 2500);
     reset("gpu.igpuclk"); CHECK(smu_v[S_GFX_CLK] == 1950);
     /* the program was ended in a game */

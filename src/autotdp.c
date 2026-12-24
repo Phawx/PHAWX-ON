@@ -132,6 +132,7 @@ static uint64_t last_change;        /* when AutoTDP last changed a cap or a sett
 #define CHECK_MS      1000          /* for Windows to park cores after a new limit */
 #define LATE_MIN      7             /* late frames a minute that V-Sync may have in a steady scene: fewer cost a good deal more power */
 #define CHAIN_MS      180000
+#define LIGHT_ROOM    1.15f         /* found in simulations: with less, light games fall short more often */
 #define TM_CAPS       15            /* the main window's timers: for caps_timer */
 #define TM_FOLLOW     19            /* and for follow_timer */
 #define EPP_HOME      50            /* 0 is "as fast as it can" on every chip; the clock limit says how fast it need be */
@@ -226,6 +227,7 @@ static int dom_usable(ph_clk *d)
 }
 
 static ph_clk *deaf;                /* a GPU clock whose driver takes the limit, while the GPU goes on as before */
+static ph_clk *heard;               /* one that was seen to follow its limit */
 
 /* what slows the GPU: its clock, or without one the power limit */
 static ph_clk *gpu_side(void)
@@ -361,7 +363,8 @@ static void follow_check(uint64_t now, int busy)
     if (!d || dg.mw || !d->cur || dg.applied <= 0 || now - last_change < 1500 || now - t < 250) return;
     t = now;
     if (dg.applied > d->max_mhz * 8 / 10 || busy < 80 || d->cur(d, &mhz)) return;
-    if (mhz * 100 <= dg.applied * 115) { bad = 0; return; }
+    if (mhz * 100 <= dg.applied * 115) { bad = 0; heard = d; return; }
+    heard = NULL;
     if (++bad < 12) return;
     bad = 0;
     if (d->refused) { d->refused(d); return; }
@@ -370,11 +373,14 @@ static void follow_check(uint64_t now, int busy)
 }
 
 /* Outside a game: only a maximum the user set stays. A clock that is fixed and not capped goes back to the
-   one between games (cpu/amd.c): the ceiling that Test clocks found would be more than that, or the first one. */
+   one between games (cpu/amd.c): the ceiling that Test clocks found would be more than that, or the first one.
+   There it runs at a maximum of the user's all the time, so that one counts only where it is lower. */
 static void dom_idle(dom *x, int force)
 {
-    if (x->d && x->ceil < x->d->max_mhz && (!x->d->fixed || x->by_top)) dom_apply(x, force);
-    else dom_release(x);
+    if (x->d && x->ceil < x->d->max_mhz && (!x->d->fixed || x->by_top)) {
+        if (x->d->fixed && x->d->rest) x->cur = PH_CLAMP(x->d->rest(x->d), x->low, x->ceil);
+        dom_apply(x, force);
+    } else dom_release(x);
 }
 
 /* To v, unless that is so little that it is only the scene's own ups and downs. `under`: also below
@@ -1071,6 +1077,8 @@ typedef struct {
     pos      p[2 + KN_N];           /* in the order of TK_CPU ... */
     float    cap;                   /* cap_target and cap_by */
     int      by, target;
+    int      fails, holds;          /* of EPP 0, and when it may be tried again: only of a game that is left */
+    uint64_t brake_next;
     wchar_t  exe[64];
     uint64_t t;
 } mark;
@@ -1543,6 +1551,11 @@ static int steer(uint64_t now, const ph_fps *f, float eff, float rate, float cs_
             else if (now > lid_t && now - last > TDP_DOWN_MS && cap_target <= 0.0f) move(x, x->cur * 24 / 25, 0.0f, 0);
             continue;
         }
+        /* A light game: the GPU has nothing left to give, and the CPU at its floor still makes far too many frames.
+           Below that it is what the frame rate hangs on, so it keeps some time in hand.
+           Not before the GPU was seen to follow: one that does not is only found out while it is busy. */
+        int light = !i && !gpu && dg.d && !dg.mw && dg.cur <= dg.low && (!dg.d->cur || heard == dg.d);
+        if (light && x->cur <= x->base && (fac *= LIGHT_ROOM) < 1.0f && f->fps < eff * LIGHT_ROOM) continue;
         if (fac < 1.0f) {
             /* a TDP well below what the chip draws even so holds nothing back any more, but starves the next scene */
             if (!down || (x->mw && (now - last < TDP_DOWN_MS || used_max() > x->cur * 6 / 5))) continue;
@@ -1550,7 +1563,7 @@ static int steer(uint64_t now, const ph_fps *f, float eff, float rate, float cs_
             if (cap_target > 0.0f && cap_by == (i ? BY_GPU : BY_CPU)) continue;
             /* below its floor only as the one that makes too many frames, with the other one at its own */
             /* the TDP in smaller steps, since it takes from both what only one can spare */
-            move(x, need(x, 1.0f - (1.0f - fac) * (x->mw && !over ? g * 0.6f : g)), 0.02f, over && (i ? gs >= cs_ && (!dc.d || dc.cur <= dc.base) : !gpu && (!dg.d || (cs_ > gs && (dg.mw || dg.cur <= dg.base)))));
+            move(x, need(x, 1.0f - (1.0f - fac) * (x->mw && !over ? g * 0.6f : g)), 0.02f, over && (i ? gs >= cs_ && (!dc.d || dc.cur <= dc.base) : !gpu && (!dg.d || light || (cs_ > gs && (dg.mw || dg.cur <= dg.base)))));
         } else move(x, need(x, 1.0f + (fac - 1.0f) * (0.4f + 0.1f * (float)g_auto.raise_aggr)), 0.02f, 0);
     }
     return 1;
@@ -1670,6 +1683,9 @@ static void leave(const wchar_t *exe, int target, int at_full, int brief, uint64
     lstrcpynW(m->exe, exe, PH_ARRAY(m->exe));
     m->target = target;
     m->t = now;
+    m->fails = fails;
+    m->holds = holds;
+    m->brake_next = brake_next;
     /* gone at once: it may have drawn so slowly with these clocks that it no longer looked like a game */
     if (brief && dc.d) m->p[0].cur = IMAX(m->p[0].cur, dc.soft);
     if (brief && dg.d) m->p[1].cur = IMAX(m->p[1].cur, dg.soft);
@@ -1693,6 +1709,10 @@ static void enter(const wchar_t *exe, int target, uint64_t now)
     for (int i = 0; i < 2; i++)
         if (away[i].t && now - away[i].t < AWAY_MS && away[i].target == target && !lstrcmpiW(away[i].exe, exe)) {
             mark_load(&away[i]);
+            /* what gave nothing before the pause gives nothing after it */
+            fails = away[i].fails;
+            holds = away[i].holds;
+            brake_next = away[i].brake_next;
             return;
         }
     memo_get(exe, target);

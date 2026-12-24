@@ -615,12 +615,13 @@ static int gfix_send(int mhz, int rests)
 }
 static int gfix_max(ph_clk *d, int mhz) { return gfix_send(mhz, 0); }
 
+static int gfix_own(void) { return ctls[C_GCLK].active && !gfix_clk.off && !(ctls[C_GCLK].flags & CF_HIDDEN); }
+static int gfix_idle(ph_clk *d) { return gfix_own() ? ctls[C_GCLK].val : gfix_rest(); }
+
 static int gfix_reset(ph_clk *d)
 {
-    ph_ctl *c = &ctls[C_GCLK];
-    int own = c->active && !d->off && !(c->flags & CF_HIDDEN);
     if (!(wrote & (1u << S_GFX_CLK))) return 0;
-    return gfix_send(own ? c->val : gfix_rest(), !own);
+    return gfix_send(gfix_idle(d), !gfix_own());
 }
 
 /* the charger came or went between games */
@@ -705,7 +706,7 @@ static void gfix_refused(ph_clk *d)
 }
 
 static ph_clk gfix_clk = {
-    .name = L"iGPU (fixed clock)", .min_mhz = 400, .step_mhz = 50, .fine_mhz = 10, .set_max = gfix_max, .reset = gfix_reset,
+    .name = L"iGPU (fixed clock)", .min_mhz = 400, .step_mhz = 50, .fine_mhz = 10, .set_max = gfix_max, .reset = gfix_reset, .rest = gfix_idle,
     .cur = gfix_cur, .util = gfix_util, .prio = 15, .off = 1, .fixed = 1,
     .vendor = 0x1002, .igpu = 1, .refused = gfix_refused
 };

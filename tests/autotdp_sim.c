@@ -213,6 +213,8 @@ static int gpu_set_max(ph_clk *d, int mhz)
     return 0;
 }
 static int gpu_reset(ph_clk *d) { return gpu_set_max(d, d->max_mhz); }
+static int rest_mhz;
+static int gpu_rest(ph_clk *d) { (void)d; return rest_mhz; }
 
 static ph_clk cpu_clk = { .name = L"CPU", .min_mhz = 400, .max_mhz = 4800, .step_mhz = 100, .fine_mhz = 50, .set_max = cpu_set_max,
                           .reset = cpu_reset };
@@ -404,7 +406,7 @@ typedef struct {
        what a limiter allows), the average frame rate against AutoTDP off, the time short of 95 %
        of the target in all and in one go. 0 = not checked. */
     int   from, to, like;
-    float over, off, sht, fmin; /* fmin: frames a second, counted */
+    float over, off, sht, fmin, fmax;   /* fmin, fmax: frames a second, counted */
     int   gap_s;
     int   unc;                  /* the machine has an uncore clock */
     float unc_c, unc_g;         /* how much longer the CPU's and the GPU's part take at half of it */
@@ -1044,6 +1046,8 @@ static const scen scens[] = {
     { "V-Sync at 40 Hz, hybrid", 1, 9, 16, 24, 4, 40, 40, 2000, 1, 1, 0, 1, 0, 700, 1, .vsync = 1, .miss = 15, .from = 240, .over = 0.19f },
     { "a light game, target 30: well below a quarter of the GPU's range", 0, 5, 9, 10, 4, 0, 30, 2000, 1, 1, 0, 1, 0, 600, 1, .from = 240,
       .over = 0.1f },
+    { "a very light game, target 40: the GPU at its lowest clock, the CPU below its floor", 0, 8, 5, 4.3f, 2, 0, 40, 2000, 1, 1, 0, 1, 0, 600, 1, .from = 120,
+      .fmax = 56, .sht = 0.03f },
     { "a GPU ceiling that is too low for the target", 0, 9, 16, 24, 4, 0, 60, 2000, 1, 1, 0, 1, 0, 300, 0, .gceil = 900, .from = 60 },
     { "the same ceiling, found under another TDP", 0, 9, 16, 24, 4, 0, 60, 2000, 1, 1, 0, 1, 0, 500, 1, .gceil = 900, .stale = 1,
       .from = 240, .over = 0.12f },
@@ -1140,7 +1144,7 @@ static int judge(const scen *s, int ok, int mode)
     double over = b.c ? p / b.p - 1 : 0, rel = f / off.fps;
     int f_over = s->over > 0 && over > s->over, f_off = s->off > 0 && rel < s->off, f_sht = s->sht > 0 && sh > s->sht,
         f_gap = s->gap_s && w_gap > s->gap_s * 1000.0, f_seen = s->other_s && !s->no_game && !s->stops && (seen_ms < 0 || seen_ms > 1200),
-        f_min = s->fmin > 0 && fc < s->fmin, f_user = s->user_s && max_p > s->user_p, f_tries = s->broken_s && (untold || broken_tries > s->broken_len * 3 / 2);
+        f_min = (s->fmin > 0 && fc < s->fmin) || (s->fmax > 0 && fc > s->fmax), f_user = s->user_s && max_p > s->user_p, f_tries = s->broken_s && (untold || broken_tries > s->broken_len * 3 / 2);
     double miss = w_miss / n * 60000;
     int f_miss = s->vsync && miss > s->miss;
     ok &= !f_miss;
@@ -1161,7 +1165,7 @@ static int judge(const scen *s, int ok, int mode)
     if (f_sht) printf("    FAIL seed %d: frames short %.1f%% of the time\n", seed, sh * 100);
     if (f_seen) printf("    FAIL seed %d: the game was seen %d ms after it came back\n", seed, seen_ms);
     if (s->pause_s && pause_restored != 1) printf("    FAIL seed %d: the user's settings were not back during the pause\n", seed);
-    if (f_min) printf("    FAIL seed %d: %.1f frames a second, not %.1f\n", seed, fc, s->fmin);
+    if (f_min) printf("    FAIL seed %d: %.1f frames a second, not %.1f\n", seed, fc, s->fmax > 0 ? s->fmax : s->fmin);
     if (f_user) printf("    FAIL seed %d: %d P-cores in use, the profile allows %d\n", seed, max_p, s->user_p);
     if (f_tries) printf("    FAIL seed %d: %d tries to set the clock in %d s%s\n", seed, broken_tries, s->broken_len,
                         untold ? ", and it was shown as set" : "");
@@ -1565,6 +1569,13 @@ static int targets(void)
     dg.cur = 600; dom_apply(&dg, 0); ok &= cap_gpu == 600;
     full_speed(); dom_idle(&dg, 0); ok &= cap_gpu == gpu_clk.max_mhz;
     gm->active = 1; gm->val = 1200; dom_limits(&dg, 0, 1500); full_speed(); dom_idle(&dg, 0); ok &= cap_gpu == 1200;
+    /* fixed at it, though, only where the driver's own clock for that time is higher, as on the charger */
+    gpu_clk.rest = gpu_rest;
+    rest_mhz = 1400; full_speed(); dom_idle(&dg, 0); ok &= cap_gpu == 1200;
+    rest_mhz = 900; full_speed(); dom_idle(&dg, 0); ok &= cap_gpu == 900;
+    dom_limits(&dg, 0, 1500); full_speed(); dom_idle(&dg, 0); ok &= cap_gpu == 900 && dg.ceil == 1200;
+    rest_mhz = 2000; full_speed(); dom_idle(&dg, 0); ok &= cap_gpu == 1200;
+    gpu_clk.rest = NULL;
     gm->active = gm->val = 0; dom_limits(&dg, 0, 0); dom_release(&dg); gpu_clk.fixed = 0;
     /* a TDP that goes up, as on the charger: the lever that was at the top goes with it, one below stays */
     has_tdp = 1;
@@ -1590,6 +1601,19 @@ static int targets(void)
         end = brake_next - t;
         ok &= g ? end <= 5000 : end > 300000;
     }
+    /* a pause or alt-tab is no other game, and another one between does not mix them up */
+    kn_reset();
+    fails = 4; holds = 2; brake_next = T + 320000;
+    leave(L"a.exe", 60, 0, 0, T);
+    enter(L"b.exe", 60, T + 1000);
+    ok &= !fails && !holds && !brake_next;
+    leave(L"b.exe", 60, 0, 0, T + 3000);
+    enter(L"a.exe", 60, T + 4000);
+    ok &= fails == 4 && holds == 2 && brake_next == T + 320000;
+    leave(L"a.exe", 60, 0, 0, T + 5000);
+    enter(L"a.exe", 40, T + 6000);
+    ok &= !fails && !holds && !brake_next;
+    memset(away, 0, sizeof away);
     kn_reset();
     has_tdp = 0;
     InterlockedExchange(&running, 0);
